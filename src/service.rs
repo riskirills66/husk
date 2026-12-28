@@ -1080,16 +1080,16 @@ impl ServiceCore {
                 "identity mode applies only to isolated profiles",
             );
         }
-        if self
+        let instance_exists = self
             .instances
             .iter()
-            .any(|instance| instance.record.profile_id == profile_id)
-        {
-            return Response::error(
-                request.id,
-                ErrorCode::Conflict,
-                "identity mode cannot change while the sandbox instance exists",
-            );
+            .any(|instance| instance.record.profile_id == profile_id);
+        if let Err(error) = crate::identity::validate_identity_change(
+            self.config.profiles[index].identity_mode,
+            identity_mode,
+            instance_exists,
+        ) {
+            return Response::error(request.id, error.code, error.message);
         }
         self.config.profiles[index].identity_mode = Some(identity_mode);
         let profile = self.config.profiles[index].clone();
@@ -1121,7 +1121,7 @@ impl ServiceCore {
         else {
             return Response::error(request.id, ErrorCode::Invalid, "session_id is required");
         };
-        let profile = match self
+        let mut profile = match self
             .config
             .profiles
             .iter()
@@ -1143,6 +1143,35 @@ impl ServiceCore {
                 );
             }
             return Response::ok(request.id, json!({"instance": existing}));
+        }
+        if profile.launch_mode == crate::model::LaunchMode::Isolated
+            && profile.identity_mode == Some(IdentityMode::DedicatedUser)
+            && profile.dedicated_user_sid.is_none()
+        {
+            match crate::identity::provision_dedicated_user(&self.store, &mut profile) {
+                Ok(_) => {
+                    if let Some(stored) = self
+                        .config
+                        .profiles
+                        .iter_mut()
+                        .find(|item| item.id == profile.id)
+                    {
+                        stored.dedicated_user_name = profile.dedicated_user_name.clone();
+                        stored.dedicated_user_sid = profile.dedicated_user_sid.clone();
+                    }
+                    if let Err(error) = self.store.save_config(&self.config) {
+                        let _ = crate::identity::remove_dedicated_user(&self.store, &profile);
+                        return Self::error_response(
+                            request.id,
+                            ServiceError::internal(error.to_string()),
+                        );
+                    }
+                }
+                Err(error) => {
+                    self.audit_policy_failure(profile_id, &error.message);
+                    return Response::error(request.id, error.code, error.message);
+                }
+            }
         }
         let instance_number = self
             .instances
@@ -1171,7 +1200,11 @@ impl ServiceCore {
                 return Response::error(request.id, error.code, error.message);
             }
         };
-        let launched = match launcher::launch_launcher_only(&plan) {
+        let launched = match if profile.launch_mode == crate::model::LaunchMode::Isolated {
+            launcher::launch_isolated(&plan, &profile, &context, &self.store)
+        } else {
+            launcher::launch_launcher_only(&plan)
+        } {
             Ok(launched) => launched,
             Err(error) => {
                 self.audit_policy_failure(profile_id, &error.message);

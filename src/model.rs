@@ -186,6 +186,10 @@ pub struct Profile {
     #[serde(default)]
     pub sandbox_guid: Option<String>,
     #[serde(default)]
+    pub dedicated_user_name: Option<String>,
+    #[serde(default)]
+    pub dedicated_user_sid: Option<String>,
+    #[serde(default)]
     pub cleanup_required: bool,
 }
 
@@ -394,6 +398,8 @@ mod tests {
             network_endpoints: vec![],
             applock: AppLockConfig::default(),
             sandbox_guid: None,
+            dedicated_user_name: None,
+            dedicated_user_sid: None,
             cleanup_required: false,
         }
     }

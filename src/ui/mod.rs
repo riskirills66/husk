@@ -99,6 +99,8 @@ pub fn network_policy_label(policy: NetworkPolicy) -> &'static str {
 pub struct ProfileForm {
     pub id: Option<String>,
     pub sandbox_guid: Option<String>,
+    pub dedicated_user_name: Option<String>,
+    pub dedicated_user_sid: Option<String>,
     pub name: String,
     pub executable: String,
     pub app_id: String,
@@ -125,6 +127,8 @@ impl ProfileForm {
         Self {
             id: None,
             sandbox_guid: None,
+            dedicated_user_name: None,
+            dedicated_user_sid: None,
             name: String::new(),
             executable: String::new(),
             app_id: String::new(),
@@ -145,6 +149,8 @@ impl ProfileForm {
         Self {
             id: Some(profile.id.clone()),
             sandbox_guid: profile.sandbox_guid.clone(),
+            dedicated_user_name: profile.dedicated_user_name.clone(),
+            dedicated_user_sid: profile.dedicated_user_sid.clone(),
             name: profile.name.clone(),
             executable: profile.executable.clone(),
             app_id: profile.app_id.clone(),
@@ -263,6 +269,8 @@ impl ProfileForm {
                 idle_timeout_ms: u64::from(self.idle_timeout_minutes) * 60_000,
             },
             sandbox_guid: self.sandbox_guid.clone(),
+            dedicated_user_name: self.dedicated_user_name.clone(),
+            dedicated_user_sid: self.dedicated_user_sid.clone(),
             cleanup_required: self.cleanup_required,
         };
         match profile.validate() {
@@ -669,6 +677,8 @@ mod tests {
             network_endpoints: vec![],
             applock: AppLockConfig::default(),
             sandbox_guid: None,
+            dedicated_user_name: None,
+            dedicated_user_sid: None,
             cleanup_required: false,
         };
         assert_eq!(profile_mode_badge(&profile), "Not isolated");

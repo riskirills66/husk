@@ -14,6 +14,8 @@ pub const GRACEFUL_TERMINATE_TIMEOUT_MS: u64 = 3_000;
 pub enum IdentitySource {
     /// The requesting user's interactive session token (`WTSQueryUserToken`).
     RequestingUserToken,
+    /// The dedicated non-administrator sandbox user (`LogonUser`).
+    DedicatedUser,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -193,9 +195,52 @@ pub fn plan_launch(profile: &Profile, context: &LaunchContext) -> Result<LaunchP
                 instance_number: context.instance_number,
             })
         }
-        LaunchMode::Isolated => Err(LaunchError::policy(
-            "isolated launch planning is not implemented yet",
-        )),
+        LaunchMode::Isolated => {
+            let identity_mode = profile.identity_mode.ok_or_else(|| {
+                LaunchError::policy("isolated profile requires an explicit identity mode")
+            })?;
+            let sandbox_guid = profile
+                .sandbox_guid
+                .as_deref()
+                .filter(|guid| !guid.is_empty())
+                .unwrap_or(&profile.id);
+            let paths = crate::identity::sandbox_environment_paths(sandbox_guid);
+            let environment_overrides = crate::identity::environment_overrides(&paths);
+            let desktop_name = format!("HuskSandbox-{sandbox_guid}-{}", context.instance_number);
+            let (identity_source, identity_sid, identity_name) = match identity_mode {
+                IdentityMode::ExistingUser => (
+                    IdentitySource::RequestingUserToken,
+                    context.owner_sid.clone(),
+                    None,
+                ),
+                IdentityMode::DedicatedUser => (
+                    IdentitySource::DedicatedUser,
+                    profile.dedicated_user_sid.clone().ok_or_else(|| {
+                        LaunchError::identity("dedicated user is not provisioned")
+                    })?,
+                    profile.dedicated_user_name.clone(),
+                ),
+            };
+            Ok(LaunchPlan {
+                profile_id: profile.id.clone(),
+                launch_mode: LaunchMode::Isolated,
+                identity_mode: Some(identity_mode),
+                identity_source,
+                identity_sid,
+                identity_name,
+                appcontainer_package_sid: None,
+                executable: profile.executable.clone(),
+                desktop_name,
+                working_directory: paths.user_profile.clone(),
+                environment_overrides,
+                job: JobPlan::isolated(),
+                applock_idle_timeout_ms: profile.applock.idle_timeout_ms,
+                session_id: context.session_id,
+                owner_sid: context.owner_sid.clone(),
+                instance_id: context.instance_id.clone(),
+                instance_number: context.instance_number,
+            })
+        }
     }
 }
 
@@ -346,7 +391,7 @@ pub fn request_graceful_close(pid: u32) {
     }
 }
 
-fn token_sid(token: HANDLE) -> Result<String, LaunchError> {
+pub(crate) fn token_sid(token: HANDLE) -> Result<String, LaunchError> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_USER, TokenUser};
@@ -392,7 +437,7 @@ fn token_sid(token: HANDLE) -> Result<String, LaunchError> {
     Ok(sid)
 }
 
-fn token_session_id(token: HANDLE) -> Result<u32, LaunchError> {
+pub(crate) fn token_session_id(token: HANDLE) -> Result<u32, LaunchError> {
     use windows_sys::Win32::Security::{GetTokenInformation, TokenSessionId};
     let mut session_id: u32 = u32::MAX;
     let mut returned: u32 = 0;
@@ -412,7 +457,7 @@ fn token_session_id(token: HANDLE) -> Result<u32, LaunchError> {
     Ok(session_id)
 }
 
-fn query_session_token(session_id: u32) -> Result<OwnedHandle, LaunchError> {
+pub(crate) fn query_session_token(session_id: u32) -> Result<OwnedHandle, LaunchError> {
     use windows_sys::Win32::System::RemoteDesktop::WTSQueryUserToken;
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: token is a valid out pointer; WTSQueryUserToken requires SYSTEM privilege.
@@ -446,7 +491,9 @@ pub fn requesting_user_token(
     Ok(token)
 }
 
-fn token_environment_block(token: HANDLE) -> Result<*mut core::ffi::c_void, LaunchError> {
+pub(crate) fn token_environment_block(
+    token: HANDLE,
+) -> Result<*mut core::ffi::c_void, LaunchError> {
     use windows_sys::Win32::System::Environment::CreateEnvironmentBlock;
     let mut block: *mut core::ffi::c_void = std::ptr::null_mut();
     // SAFETY: token is open; block is an out pointer; inherit=false builds the identity env.
@@ -556,11 +603,6 @@ fn create_job(plan: &JobPlan) -> Result<OwnedHandle, LaunchError> {
 
 /// Creates the suspended process on the planned desktop, assigns it to the job, and resumes it.
 pub fn launch_launcher_only(plan: &LaunchPlan) -> Result<LaunchedProcess, LaunchError> {
-    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
-    use windows_sys::Win32::System::Threading::{
-        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, PROCESS_INFORMATION,
-        ResumeThread, STARTUPINFOW,
-    };
     if plan.launch_mode != LaunchMode::LauncherOnly {
         return Err(LaunchError::policy(
             "launcher-only execution requires a launcher-only plan",
@@ -593,7 +635,133 @@ pub fn launch_launcher_only(plan: &LaunchPlan) -> Result<LaunchedProcess, Launch
             return Err(error);
         }
     };
+    let result = spawn_process_in_job(token.raw(), plan, environment, job);
+    // SAFETY: environment block came from CreateEnvironmentBlock.
+    unsafe {
+        windows_sys::Win32::System::Environment::DestroyEnvironmentBlock(environment);
+    }
+    result
+}
 
+/// Launches an isolated plan using the resolved profile identity and overridden environment.
+pub fn launch_isolated(
+    plan: &LaunchPlan,
+    profile: &Profile,
+    context: &LaunchContext,
+    store: &crate::config::Store,
+) -> Result<LaunchedProcess, LaunchError> {
+    if plan.launch_mode != LaunchMode::Isolated {
+        return Err(LaunchError::policy(
+            "isolated execution requires an isolated plan",
+        ));
+    }
+    if !plan.desktop_name.starts_with("HuskSandbox-") {
+        return Err(LaunchError::policy(
+            "isolated plans must use a per-sandbox desktop",
+        ));
+    }
+    if !Path::new(&plan.executable).is_file() {
+        return Err(LaunchError::policy(
+            "the configured executable does not exist",
+        ));
+    }
+    let identity = crate::identity::resolve_identity(store, profile, context)
+        .map_err(|error| LaunchError::new(error.code, error.message))?;
+    let raw_environment = token_environment_block(identity.token.raw())?;
+    let merged = merge_environment_block(raw_environment, &plan.environment_overrides);
+    // SAFETY: raw_environment came from CreateEnvironmentBlock.
+    unsafe {
+        windows_sys::Win32::System::Environment::DestroyEnvironmentBlock(raw_environment);
+    }
+    let environment_block = merged?;
+    let job = create_job(&plan.job)?;
+    spawn_process_in_job(
+        identity.token.raw(),
+        plan,
+        environment_block.as_ptr() as *const core::ffi::c_void,
+        job,
+    )
+}
+
+/// Parses a double-NUL-terminated UTF-16 environment block into key/value pairs.
+pub fn environment_block_to_entries(block: &[u16]) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    let mut index = 0;
+    while index < block.len() && block[index] != 0 {
+        let start = index;
+        while index < block.len() && block[index] != 0 {
+            index += 1;
+        }
+        let entry = String::from_utf16_lossy(&block[start..index]);
+        if let Some((key, value)) = entry.split_once('=') {
+            entries.push((key.to_string(), value.to_string()));
+        }
+        index += 1;
+    }
+    entries
+}
+
+/// Serializes sorted key/value pairs into a double-NUL-terminated UTF-16 environment block.
+pub fn entries_to_environment_block(entries: &[(String, String)]) -> Vec<u16> {
+    let mut sorted = entries.to_vec();
+    sorted.sort_by(|left, right| {
+        left.0
+            .to_ascii_uppercase()
+            .cmp(&right.0.to_ascii_uppercase())
+    });
+    let mut block = Vec::new();
+    for (key, value) in sorted {
+        block.extend(format!("{key}={value}").encode_utf16());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+/// Clones the identity environment block and applies the sandbox overrides.
+pub fn merge_environment_block(
+    raw: *const core::ffi::c_void,
+    overrides: &[(String, String)],
+) -> Result<Vec<u16>, LaunchError> {
+    if raw.is_null() {
+        return Err(LaunchError::identity("environment block is missing"));
+    }
+    let mut length = 0usize;
+    // SAFETY: environment blocks are double-NUL-terminated UTF-16 sequences.
+    unsafe {
+        loop {
+            let unit = *(raw as *const u16).add(length);
+            length += 1;
+            if unit == 0 {
+                // A second consecutive NUL ends the block.
+                let previous = if length >= 2 {
+                    *(raw as *const u16).add(length - 2)
+                } else {
+                    0
+                };
+                if previous == 0 {
+                    break;
+                }
+            }
+        }
+        let block = std::slice::from_raw_parts(raw as *const u16, length);
+        let entries = environment_block_to_entries(block);
+        let merged = crate::identity::apply_environment_overrides(&entries, overrides);
+        Ok(entries_to_environment_block(&merged))
+    }
+}
+
+fn spawn_process_in_job(
+    token: HANDLE,
+    plan: &LaunchPlan,
+    environment: *const core::ffi::c_void,
+    job: OwnedHandle,
+) -> Result<LaunchedProcess, LaunchError> {
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, PROCESS_INFORMATION,
+        ResumeThread, STARTUPINFOW,
+    };
     let executable_wide = crate::wide(&plan.executable);
     let mut command_line = crate::wide(&format!("\"{}\"", plan.executable));
     let mut desktop_wide = crate::wide(&plan.desktop_name);
@@ -607,7 +775,7 @@ pub fn launch_launcher_only(plan: &LaunchPlan) -> Result<LaunchedProcess, Launch
     // SAFETY: token, strings, environment block, and out structure are valid for the call.
     let created = unsafe {
         CreateProcessAsUserW(
-            token.raw(),
+            token,
             executable_wide.as_ptr(),
             command_line.as_mut_ptr(),
             std::ptr::null(),
@@ -620,14 +788,10 @@ pub fn launch_launcher_only(plan: &LaunchPlan) -> Result<LaunchedProcess, Launch
             &mut process_info,
         )
     };
-    let create_error = io::Error::last_os_error();
-    // SAFETY: environment block came from CreateEnvironmentBlock.
-    unsafe {
-        windows_sys::Win32::System::Environment::DestroyEnvironmentBlock(environment);
-    }
     if created == 0 {
         return Err(LaunchError::identity(format!(
-            "cannot start the application: {create_error}"
+            "cannot start the application: {}",
+            io::Error::last_os_error()
         )));
     }
     let Some(process) = (unsafe { OwnedHandle::from_raw(process_info.hProcess) }) else {
@@ -696,6 +860,8 @@ mod tests {
             network_endpoints: vec![],
             applock: AppLockConfig::default(),
             sandbox_guid: Some("guid-1".into()),
+            dedicated_user_name: None,
+            dedicated_user_sid: None,
             cleanup_required: false,
         }
     }
@@ -840,13 +1006,77 @@ mod tests {
     }
 
     #[test]
-    fn isolated_launch_never_falls_back_to_launcher_only() {
+    fn isolated_plan_never_falls_back_to_launcher_only() {
         let mut profile = launcher_only_profile();
         profile.launch_mode = LaunchMode::Isolated;
         profile.identity_mode = Some(IdentityMode::ExistingUser);
+        let plan = plan_launch(&profile, &context()).unwrap();
+        assert_eq!(plan.launch_mode, LaunchMode::Isolated);
+        assert_eq!(plan.identity_mode, Some(IdentityMode::ExistingUser));
+        assert_eq!(plan.identity_source, IdentitySource::RequestingUserToken);
+        assert_eq!(plan.identity_sid, "S-1-5-21-1");
+        assert_ne!(plan.desktop_name, DEFAULT_DESKTOP);
+        assert_eq!(plan.desktop_name, "HuskSandbox-guid-1-1");
+        assert_eq!(plan.job, JobPlan::isolated());
+        assert_eq!(plan.environment_overrides.len(), 5);
+        assert_eq!(plan.applock_idle_timeout_ms, 300_000);
+        assert_ne!(plan.working_directory, r"C:\Users\owner");
+        assert!(plan.working_directory.ends_with(r"guid-1\package\home"));
+
+        // Dedicated user requires stored identity details and never falls back to owner.
+        profile.identity_mode = Some(IdentityMode::DedicatedUser);
+        profile.dedicated_user_name = Some("HuskSbx0aff007b".into());
+        profile.dedicated_user_sid = Some("S-1-5-21-77".into());
+        let plan = plan_launch(&profile, &context()).unwrap();
+        assert_eq!(plan.identity_source, IdentitySource::DedicatedUser);
+        assert_eq!(plan.identity_sid, "S-1-5-21-77");
+        assert_eq!(plan.identity_name.as_deref(), Some("HuskSbx0aff007b"));
+        profile.dedicated_user_sid = None;
         let error = plan_launch(&profile, &context()).unwrap_err();
-        assert_eq!(error.code, ErrorCode::PolicyFailed);
-        assert!(error.message.contains("isolated"));
+        assert_eq!(error.code, ErrorCode::IdentityFailed);
+    }
+
+    #[test]
+    fn environment_block_merges_overrides() {
+        let block: Vec<u16> = "USERPROFILE=C:\\Users\\owner\0TEMP=C:\\Temp\0PATH=C:\\Windows\0\0"
+            .encode_utf16()
+            .collect();
+        let entries = environment_block_to_entries(&block);
+        assert_eq!(entries.len(), 3);
+        let overrides = vec![
+            ("USERPROFILE".to_string(), r"C:\Sbx\home".to_string()),
+            ("APPDATA".to_string(), r"C:\Sbx\appdata".to_string()),
+        ];
+        let merged =
+            merge_environment_block(block.as_ptr() as *const core::ffi::c_void, &overrides)
+                .unwrap();
+        let merged_entries = environment_block_to_entries(&merged);
+        assert_eq!(
+            merged_entries
+                .iter()
+                .find(|(key, _)| key == "USERPROFILE")
+                .unwrap()
+                .1,
+            r"C:\Sbx\home"
+        );
+        assert!(
+            merged_entries
+                .iter()
+                .any(|(key, value)| key == "APPDATA" && value == r"C:\Sbx\appdata")
+        );
+        assert!(
+            merged_entries
+                .iter()
+                .any(|(key, value)| key == "TEMP" && value == r"C:\Temp")
+        );
+        assert!(
+            merged_entries
+                .iter()
+                .any(|(key, value)| key == "PATH" && value == r"C:\Windows")
+        );
+        // Serialized blocks end with a double NUL.
+        assert_eq!(*merged.last().unwrap(), 0);
+        assert_eq!(merged[merged.len() - 2], 0);
     }
 
     #[test]

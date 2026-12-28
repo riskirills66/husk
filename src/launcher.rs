@@ -93,6 +93,7 @@ pub struct LaunchPlan {
     pub environment_overrides: Vec<(String, String)>,
     pub job: JobPlan,
     pub applock_idle_timeout_ms: u64,
+    pub applock_enabled: bool,
     pub session_id: u32,
     pub owner_sid: String,
     pub instance_id: String,
@@ -187,6 +188,7 @@ pub fn plan_launch(profile: &Profile, context: &LaunchContext) -> Result<LaunchP
                 environment_overrides: Vec::new(),
                 job: JobPlan::launcher_only(),
                 applock_idle_timeout_ms: 0,
+                applock_enabled: false,
                 session_id: context.session_id,
                 owner_sid: context.owner_sid.clone(),
                 instance_id: context.instance_id.clone(),
@@ -204,7 +206,10 @@ pub fn plan_launch(profile: &Profile, context: &LaunchContext) -> Result<LaunchP
                 .unwrap_or(&profile.id);
             let paths = crate::identity::sandbox_environment_paths(sandbox_guid);
             let environment_overrides = crate::identity::environment_overrides(&paths);
-            let desktop_name = format!("HuskSandbox-{sandbox_guid}-{}", context.instance_number);
+            let desktop_name = format!(
+                "WinSta0\\HuskSandbox-{sandbox_guid}-{}",
+                context.instance_number
+            );
             let (identity_source, identity_sid, identity_name) = match identity_mode {
                 IdentityMode::ExistingUser => (
                     IdentitySource::RequestingUserToken,
@@ -233,6 +238,7 @@ pub fn plan_launch(profile: &Profile, context: &LaunchContext) -> Result<LaunchP
                 environment_overrides,
                 job: JobPlan::isolated(),
                 applock_idle_timeout_ms: profile.applock.idle_timeout_ms,
+                applock_enabled: profile.applock.enabled,
                 session_id: context.session_id,
                 owner_sid: context.owner_sid.clone(),
                 instance_id: context.instance_id.clone(),
@@ -258,6 +264,7 @@ pub fn build_launch_record(plan: &LaunchPlan, pid: u32) -> LaunchRecord {
         appcontainer_sid: plan.appcontainer_package_sid.clone(),
         desktop_name: plan.desktop_name.clone(),
         applock_idle_timeout_ms: plan.applock_idle_timeout_ms,
+        applock_enabled: plan.applock_enabled,
         state: InstanceState::Running,
         terminal_status: None,
     }
@@ -332,6 +339,8 @@ pub struct LaunchedProcess {
     pub process: OwnedHandle,
     pub appcontainer_package_sid: Option<String>,
     pub wfp_filter_ids: Vec<u64>,
+    /// Keeps the dedicated profile loaded and token alive until the process tree exits.
+    pub identity: Option<crate::identity::ResolvedIdentity>,
 }
 
 impl LaunchedProcess {
@@ -339,6 +348,26 @@ impl LaunchedProcess {
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
         // SAFETY: process is an open process handle; zero timeout polls completion.
         unsafe { WaitForSingleObject(self.process.raw(), 0) != WAIT_OBJECT_0 }
+    }
+
+    /// True while any process remains assigned to this launch's job object.
+    pub fn tree_running(&self) -> bool {
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+            QueryInformationJobObject,
+        };
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: job is open; info is a valid accounting structure.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.job.raw(),
+                JobObjectBasicAccountingInformation,
+                &mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION as *mut core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        ok != 0 && info.ActiveProcesses > 0
     }
 
     /// Closes top-level windows, waits up to the grace period, then terminates the job tree.
@@ -472,25 +501,34 @@ pub(crate) fn query_session_token(session_id: u32) -> Result<OwnedHandle, Launch
         .ok_or_else(|| LaunchError::session("session token handle is invalid"))
 }
 
-/// Queries the requesting user's token for `session_id` and validates its SID and session.
+/// Queries the requesting user's token for `session_id`, validates the session and owner,
+/// and returns an independent duplicated primary token.
 pub fn requesting_user_token(
     session_id: u32,
     expected_owner_sid: &str,
 ) -> Result<OwnedHandle, LaunchError> {
-    let token = query_session_token(session_id)?;
-    let sid = token_sid(token.raw())?;
+    if session_id == 0 || !crate::session::active_session_ids().contains(&session_id) {
+        return Err(LaunchError::session(
+            "requested interactive session is not active",
+        ));
+    }
+    let raw = query_session_token(session_id)?;
+    let sid = token_sid(raw.raw())?;
     if sid != expected_owner_sid {
         return Err(LaunchError::identity(
             "session token does not belong to the requesting owner",
         ));
     }
-    let token_session = token_session_id(token.raw())?;
+    let token_session = token_session_id(raw.raw())?;
     if token_session != session_id {
         return Err(LaunchError::identity(
             "session token does not match the requested session",
         ));
     }
-    Ok(token)
+    let duplicate = crate::identity::duplicate_primary_token(&raw)
+        .map_err(|error| LaunchError::new(error.code, error.message))?;
+    drop(raw);
+    Ok(duplicate)
 }
 
 pub(crate) fn token_environment_block(
@@ -637,7 +675,15 @@ pub fn launch_launcher_only(plan: &LaunchPlan) -> Result<LaunchedProcess, Launch
             return Err(error);
         }
     };
-    let result = spawn_process_in_job(token.raw(), plan, environment, job, None, &plan.owner_sid);
+    let result = spawn_process_in_job(
+        token.raw(),
+        plan,
+        environment,
+        job,
+        None,
+        &plan.owner_sid,
+        &mut |_pid| Ok(()),
+    );
     // SAFETY: environment block came from CreateEnvironmentBlock.
     unsafe {
         windows_sys::Win32::System::Environment::DestroyEnvironmentBlock(environment);
@@ -646,19 +692,21 @@ pub fn launch_launcher_only(plan: &LaunchPlan) -> Result<LaunchedProcess, Launch
 }
 
 /// Launches an isolated plan using the resolved profile identity and overridden environment.
+#[allow(clippy::too_many_arguments)]
 pub fn launch_isolated(
     plan: &LaunchPlan,
     profile: &Profile,
     context: &LaunchContext,
     store: &crate::config::Store,
     on_desktop: &mut dyn FnMut(&str, &str) -> Result<(), LaunchError>,
+    before_resume: &mut dyn FnMut(u32) -> Result<(), LaunchError>,
 ) -> Result<LaunchedProcess, LaunchError> {
     if plan.launch_mode != LaunchMode::Isolated {
         return Err(LaunchError::policy(
             "isolated execution requires an isolated plan",
         ));
     }
-    if !plan.desktop_name.starts_with("HuskSandbox-") {
+    if !plan.desktop_name.contains("HuskSandbox-") {
         return Err(LaunchError::policy(
             "isolated plans must use a per-sandbox desktop",
         ));
@@ -683,27 +731,9 @@ pub fn launch_isolated(
         Ok(ids) => ids,
         Err(error) => return Err(LaunchError::new(error.code, error.message)),
     };
-    let mut granted_paths: Vec<String> = Vec::new();
-    for path in &profile.permitted_paths {
-        if let Err(error) = crate::sandbox::apply_permitted_read_grant(path, &package_sid) {
-            for granted in &granted_paths {
-                let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
-            }
-            crate::network::remove_profile_filters(&wfp_filter_ids);
-            return Err(LaunchError::new(error.code, error.message));
-        }
-        granted_paths.push(path.clone());
-    }
-    if let Err(error) = crate::sandbox::apply_low_integrity(identity.token.raw()) {
-        for granted in &granted_paths {
-            let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
-        }
-        crate::network::remove_profile_filters(&wfp_filter_ids);
-        return Err(LaunchError::new(error.code, error.message));
-    }
+    let mut effective_plan = plan.clone();
     let environment_paths =
         crate::sandbox::environment_paths_for_package_root(&storage.paths.package_root);
-    let mut effective_plan = plan.clone();
     effective_plan.working_directory = environment_paths.user_profile.clone();
     effective_plan.environment_overrides =
         crate::identity::environment_overrides(&environment_paths);
@@ -712,20 +742,83 @@ pub fn launch_isolated(
         crate::sandbox::registry_broker_pipe_name(&crate::sandbox::normalize_profile_guid(profile)),
     ));
     effective_plan.appcontainer_package_sid = Some(package_sid.clone());
-    if let Err(error) = on_desktop(&effective_plan.desktop_name, &package_sid) {
+
+    let mut grant_directories: Vec<String> = Vec::new();
+    let push_grant = |path: &str,
+                      grants: &mut Vec<String>,
+                      granted: &mut Vec<String>|
+     -> Result<(), LaunchError> {
+        if grants
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(path))
+        {
+            return Ok(());
+        }
+        crate::sandbox::validate_permitted_path(path, &restricted)
+            .map_err(|error| LaunchError::new(error.code, error.message))?;
+        crate::sandbox::apply_permitted_read_grant(path, &package_sid)
+            .map_err(|error| LaunchError::new(error.code, error.message))?;
+        grants.push(path.to_string());
+        granted.push(path.to_string());
+        Ok(())
+    };
+    let mut granted_paths: Vec<String> = Vec::new();
+    if let Some(executable_dir) = Path::new(&profile.executable)
+        .parent()
+        .map(|parent| parent.to_string_lossy().into_owned())
+        && let Err(error) = push_grant(&executable_dir, &mut grant_directories, &mut granted_paths)
+    {
+        crate::network::remove_profile_filters(&wfp_filter_ids);
         for granted in &granted_paths {
             let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
         }
+        return Err(error);
+    }
+    for path in &profile.permitted_paths {
+        if let Err(error) = push_grant(path, &mut grant_directories, &mut granted_paths) {
+            crate::network::remove_profile_filters(&wfp_filter_ids);
+            for granted in &granted_paths {
+                let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
+            }
+            return Err(error);
+        }
+    }
+    if let Some(metadata) = crate::sandbox::read_sandbox_metadata(
+        store,
+        &crate::sandbox::normalize_profile_guid(profile),
+    )
+    .ok()
+    .flatten()
+    {
+        let mut metadata = metadata;
+        metadata.granted_paths = granted_paths.clone();
+        let _ = crate::sandbox::write_sandbox_metadata(
+            store,
+            &crate::sandbox::normalize_profile_guid(profile),
+            &metadata,
+        );
+    }
+    if let Err(error) = crate::sandbox::apply_low_integrity(identity.token.raw()) {
         crate::network::remove_profile_filters(&wfp_filter_ids);
+        for granted in &granted_paths {
+            let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
+        }
+        return Err(LaunchError::new(error.code, error.message));
+    }
+    if let Err(error) = on_desktop(&effective_plan.desktop_name, &package_sid) {
+        crate::network::remove_profile_filters(&wfp_filter_ids);
+        for granted in &granted_paths {
+            let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
+        }
         return Err(error);
     }
     let raw_environment = match token_environment_block(identity.token.raw()) {
         Ok(block) => block,
         Err(error) => {
+            crate::network::remove_profile_filters(&wfp_filter_ids);
             for granted in &granted_paths {
                 let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
             }
-            crate::network::remove_profile_filters(&wfp_filter_ids);
             return Err(error);
         }
     };
@@ -737,20 +830,20 @@ pub fn launch_isolated(
     let environment_block = match merged {
         Ok(block) => block,
         Err(error) => {
+            crate::network::remove_profile_filters(&wfp_filter_ids);
             for granted in &granted_paths {
                 let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
             }
-            crate::network::remove_profile_filters(&wfp_filter_ids);
             return Err(error);
         }
     };
     let job = match create_job(&effective_plan.job) {
         Ok(job) => job,
         Err(error) => {
+            crate::network::remove_profile_filters(&wfp_filter_ids);
             for granted in &granted_paths {
                 let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
             }
-            crate::network::remove_profile_filters(&wfp_filter_ids);
             return Err(error);
         }
     };
@@ -761,10 +854,13 @@ pub fn launch_isolated(
         job,
         Some(&package_sid),
         &identity.sid,
+        before_resume,
     );
     match result {
         Ok(mut launched) => {
             launched.wfp_filter_ids = wfp_filter_ids;
+            launched.appcontainer_package_sid = Some(package_sid);
+            launched.identity = Some(identity);
             Ok(launched)
         }
         Err(error) => {
@@ -827,7 +923,6 @@ pub fn merge_environment_block(
             let unit = *(raw as *const u16).add(length);
             length += 1;
             if unit == 0 {
-                // A second consecutive NUL ends the block.
                 let previous = if length >= 2 {
                     *(raw as *const u16).add(length - 2)
                 } else {
@@ -845,6 +940,7 @@ pub fn merge_environment_block(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_process_in_job(
     token: HANDLE,
     plan: &LaunchPlan,
@@ -852,10 +948,12 @@ fn spawn_process_in_job(
     job: OwnedHandle,
     package_sid: Option<&str>,
     expected_user_sid: &str,
+    before_resume: &mut dyn FnMut(u32) -> Result<(), LaunchError>,
 ) -> Result<LaunchedProcess, LaunchError> {
     use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
+    use windows_sys::Win32::Security::{SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES};
     use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    use windows_sys::Win32::System::SystemServices::SE_GROUP_ENABLED;
     use windows_sys::Win32::System::Threading::{
         CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
         DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
@@ -874,6 +972,7 @@ fn spawn_process_in_job(
     let mut attribute_list: LPPROC_THREAD_ATTRIBUTE_LIST = std::ptr::null_mut();
     let mut attribute_buffer: Vec<u8> = Vec::new();
     let mut package_psid: windows_sys::Win32::Security::PSID = std::ptr::null_mut();
+    let mut capability_sids: Vec<windows_sys::Win32::Security::PSID> = Vec::new();
     let mut creation_flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
     if let Some(package_sid) = package_sid {
         startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -896,13 +995,27 @@ fn spawn_process_in_job(
         }
         package_psid = crate::sandbox::string_sid_to_psid(package_sid)
             .map_err(|error| LaunchError::new(error.code, error.message))?;
+        capability_sids =
+            crate::sandbox::capability_sids(&crate::network::appcontainer_capabilities())
+                .map_err(|error| LaunchError::new(error.code, error.message))?;
+        let mut capability_entries: Vec<SID_AND_ATTRIBUTES> = capability_sids
+            .iter()
+            .map(|sid| SID_AND_ATTRIBUTES {
+                Sid: *sid,
+                Attributes: SE_GROUP_ENABLED as u32,
+            })
+            .collect();
         let capabilities = SECURITY_CAPABILITIES {
             AppContainerSid: package_psid,
-            Capabilities: std::ptr::null_mut(),
-            CapabilityCount: 0,
+            Capabilities: if capability_entries.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                capability_entries.as_mut_ptr()
+            },
+            CapabilityCount: capability_entries.len() as u32,
             Reserved: 0,
         };
-        // SAFETY: capabilities is valid for the duration of the call.
+        // SAFETY: capabilities and capability entries are valid during UpdateProcThreadAttribute.
         let updated = unsafe {
             UpdateProcThreadAttribute(
                 attribute_list,
@@ -919,6 +1032,10 @@ fn spawn_process_in_job(
             // SAFETY: attribute_list was initialized above.
             unsafe {
                 DeleteProcThreadAttributeList(attribute_list);
+                LocalFree(package_psid);
+                for sid in &capability_sids {
+                    LocalFree(*sid);
+                }
             }
             return Err(LaunchError::policy(format!(
                 "cannot configure AppContainer process attributes: {error}"
@@ -962,6 +1079,12 @@ fn spawn_process_in_job(
             LocalFree(package_psid);
         }
     }
+    for sid in &capability_sids {
+        // SAFETY: capability SIDs were allocated by DeriveCapabilitySidsFromName.
+        unsafe {
+            LocalFree(*sid);
+        }
+    }
     if created == 0 {
         return Err(LaunchError::identity(format!(
             "cannot start the application: {create_error}"
@@ -982,8 +1105,14 @@ fn spawn_process_in_job(
             "cannot assign process to job: {error}"
         )));
     }
-    if let Err(error) = verify_process_token(process.raw(), expected_user_sid, package_sid) {
-        // SAFETY: process is suspended in the job; close kills the tree.
+    if let Err(error) = verify_process_token(
+        process.raw(),
+        process_info.dwProcessId,
+        expected_user_sid,
+        package_sid,
+        plan.session_id,
+    ) {
+        // SAFETY: process is suspended in the job.
         unsafe {
             windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), 1);
         }
@@ -992,7 +1121,14 @@ fn spawn_process_in_job(
     if package_sid.is_some()
         && let Err(error) = inject_registry_shim(process.raw())
     {
-        // SAFETY: process is suspended in the job; close kills the tree.
+        // SAFETY: process is suspended in the job.
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), 1);
+        }
+        return Err(error);
+    }
+    if let Err(error) = before_resume(process_info.dwProcessId) {
+        // SAFETY: process is still suspended in the job.
         unsafe {
             windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), 1);
         }
@@ -1024,6 +1160,7 @@ fn spawn_process_in_job(
         process,
         appcontainer_package_sid: package_sid.map(str::to_string),
         wfp_filter_ids: Vec::new(),
+        identity: None,
     })
 }
 
@@ -1153,8 +1290,10 @@ fn inject_registry_shim(process: HANDLE) -> Result<(), LaunchError> {
 
 fn verify_process_token(
     process: HANDLE,
+    pid: u32,
     expected_user_sid: &str,
     package_sid: Option<&str>,
+    expected_session: u32,
 ) -> Result<(), LaunchError> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::Security::{
@@ -1169,6 +1308,30 @@ fn verify_process_token(
         ));
     }
     let result = (|| -> Result<(), LaunchError> {
+        let mut process_session: u32 = 0;
+        // SAFETY: pid is the created process id and process_session is an out pointer.
+        if unsafe {
+            windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+                pid,
+                &mut process_session,
+            )
+        } == 0
+        {
+            return Err(LaunchError::identity(
+                "cannot read created process session id",
+            ));
+        }
+        if process_session != expected_session {
+            return Err(LaunchError::identity(
+                "created process session does not match the requested interactive session",
+            ));
+        }
+        let token_session = token_session_id(token)?;
+        if token_session != expected_session {
+            return Err(LaunchError::identity(
+                "created process token session does not match the requested session",
+            ));
+        }
         let actual_sid = token_sid(token)?;
         if actual_sid != expected_user_sid {
             return Err(LaunchError::identity(
@@ -1374,6 +1537,7 @@ mod tests {
         assert_eq!(record.appcontainer_sid, None);
         assert_eq!(record.desktop_name, r"WinSta0\Default");
         assert_eq!(record.applock_idle_timeout_ms, 0);
+        assert!(!record.applock_enabled);
         assert_eq!(record.state, InstanceState::Running);
 
         // The JSON form carries every field.
@@ -1434,10 +1598,11 @@ mod tests {
         assert_eq!(plan.identity_source, IdentitySource::RequestingUserToken);
         assert_eq!(plan.identity_sid, "S-1-5-21-1");
         assert_ne!(plan.desktop_name, DEFAULT_DESKTOP);
-        assert_eq!(plan.desktop_name, "HuskSandbox-guid-1-1");
+        assert_eq!(plan.desktop_name, "WinSta0\\HuskSandbox-guid-1-1");
         assert_eq!(plan.job, JobPlan::isolated());
         assert_eq!(plan.environment_overrides.len(), 5);
         assert_eq!(plan.applock_idle_timeout_ms, 300_000);
+        assert!(plan.applock_enabled);
         assert_ne!(plan.working_directory, r"C:\Users\owner");
         assert!(plan.working_directory.ends_with(r"guid-1\package\home"));
 

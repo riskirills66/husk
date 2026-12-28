@@ -739,28 +739,54 @@ pub fn provision_dedicated_user(
 
 /// Removes the dedicated user's Windows profile directory when possible.
 pub fn delete_dedicated_profile(profile: &Profile) -> Result<(), IdentityError> {
-    if profile.identity_mode != Some(IdentityMode::DedicatedUser) {
+    let has_account = profile.dedicated_user_name.is_some() || profile.dedicated_user_sid.is_some();
+    if !has_account {
         return Ok(());
     }
     let Some(sid) = &profile.dedicated_user_sid else {
-        return Ok(());
+        return Err(IdentityError::identity(
+            "dedicated user SID is missing for profile cleanup",
+        ));
     };
     let sid_wide = crate::wide(sid);
     // SAFETY: sid_wide is a NUL-terminated UTF-16 SID string; null profile path means default.
-    unsafe {
+    let ok = unsafe {
         windows_sys::Win32::UI::Shell::DeleteProfileW(
             sid_wide.as_ptr(),
             std::ptr::null(),
             std::ptr::null(),
-        );
+        )
+    };
+    if ok == 0 {
+        let error = io::Error::last_os_error();
+        // ERROR_FILE_NOT_FOUND means the profile was never created; anything else is a failure.
+        if error.raw_os_error() != Some(2) {
+            return Err(IdentityError::internal(format!(
+                "DeleteProfileW failed for {}: {error}",
+                profile.id
+            )));
+        }
     }
     Ok(())
 }
 
-/// Removes the dedicated user and its stored secret (used by delete_sandbox).
+/// Removes the dedicated user account and its stored secret (used by delete_sandbox).
 pub fn remove_dedicated_user(store: &Store, profile: &Profile) -> Result<(), IdentityError> {
     if let Some(name) = &profile.dedicated_user_name {
-        delete_local_user(name);
+        let name_wide = wide_mut(name);
+        // SAFETY: null server targets the local machine and name is valid UTF-16.
+        let status = unsafe {
+            windows_sys::Win32::NetworkManagement::NetManagement::NetUserDel(
+                std::ptr::null(),
+                name_wide.as_ptr(),
+            )
+        };
+        // NERR_UserNotFound (2221) means the account is already absent.
+        if status != 0 && status != 2221 {
+            return Err(IdentityError::internal(format!(
+                "NetUserDel failed for {name}: status {status}"
+            )));
+        }
     }
     SecretsStore::new(store).remove_password(&profile.id)
 }
@@ -772,6 +798,10 @@ pub struct ResolvedIdentity {
     pub name: Option<String>,
     profile_handle: Option<windows_sys::Win32::Foundation::HANDLE>,
 }
+
+// SAFETY: handles are owned exclusively by ResolvedIdentity and only used from the
+// service-owned launch state under its mutex.
+unsafe impl Send for ResolvedIdentity {}
 
 impl Drop for ResolvedIdentity {
     fn drop(&mut self) {
@@ -785,6 +815,51 @@ impl Drop for ResolvedIdentity {
     }
 }
 
+fn map_launch_error(error: crate::launcher::LaunchError) -> IdentityError {
+    IdentityError::new(error.code, error.message)
+}
+
+/// Duplicates a token into an independent primary token so the original is never modified.
+pub fn duplicate_primary_token(token: &OwnedHandle) -> Result<OwnedHandle, IdentityError> {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, TOKEN_ALL_ACCESS, TokenPrimary,
+    };
+    let mut duplicate: HANDLE = std::ptr::null_mut();
+    // SAFETY: token is an open token handle and duplicate is an out pointer.
+    let ok = unsafe {
+        DuplicateTokenEx(
+            token.raw(),
+            TOKEN_ALL_ACCESS,
+            std::ptr::null(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut duplicate,
+        )
+    };
+    if ok == 0 {
+        return Err(IdentityError::identity(format!(
+            "cannot duplicate identity token: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: duplicate is a newly opened handle owned by the returned wrapper.
+    unsafe { OwnedHandle::from_raw(duplicate) }
+        .ok_or_else(|| IdentityError::identity("duplicated token handle is invalid"))
+}
+
+fn validate_active_owner_session(session_id: u32, owner_sid: &str) -> Result<(), IdentityError> {
+    if session_id == 0 || !crate::session::active_session_ids().contains(&session_id) {
+        return Err(IdentityError::session(
+            "requested interactive session is not active",
+        ));
+    }
+    let probe = crate::launcher::query_session_token(session_id).map_err(map_launch_error)?;
+    let sid = crate::launcher::token_sid(probe.raw()).map_err(map_launch_error)?;
+    let token_session = crate::launcher::token_session_id(probe.raw()).map_err(map_launch_error)?;
+    validate_existing_user_token(&sid, token_session, owner_sid, session_id)
+}
+
 /// Resolves and validates the identity selected by the profile for an isolated launch.
 pub fn resolve_identity(
     store: &Store,
@@ -793,18 +868,21 @@ pub fn resolve_identity(
 ) -> Result<ResolvedIdentity, IdentityError> {
     match profile.identity_mode {
         Some(IdentityMode::ExistingUser) => {
-            let token = crate::launcher::query_session_token(context.session_id)
-                .map_err(|error| IdentityError::new(error.code, error.message))?;
-            let token_sid = crate::launcher::token_sid(token.raw())
-                .map_err(|error| IdentityError::new(error.code, error.message))?;
-            let token_session = crate::launcher::token_session_id(token.raw())
-                .map_err(|error| IdentityError::new(error.code, error.message))?;
+            validate_active_owner_session(context.session_id, &context.owner_sid)?;
+            let raw = crate::launcher::query_session_token(context.session_id)
+                .map_err(map_launch_error)?;
+            let token_sid = crate::launcher::token_sid(raw.raw()).map_err(map_launch_error)?;
+            let token_session =
+                crate::launcher::token_session_id(raw.raw()).map_err(map_launch_error)?;
             validate_existing_user_token(
                 &token_sid,
                 token_session,
                 &context.owner_sid,
                 context.session_id,
             )?;
+            // Never mutate the WTS session token: duplicate into an independent primary token.
+            let token = duplicate_primary_token(&raw)?;
+            drop(raw);
             Ok(ResolvedIdentity {
                 token,
                 sid: token_sid,
@@ -813,6 +891,7 @@ pub fn resolve_identity(
             })
         }
         Some(IdentityMode::DedicatedUser) => {
+            validate_active_owner_session(context.session_id, &context.owner_sid)?;
             let name = profile
                 .dedicated_user_name
                 .clone()
@@ -823,11 +902,37 @@ pub fn resolve_identity(
                 .ok_or_else(|| IdentityError::identity("dedicated user SID is not recorded"))?;
             let secrets = SecretsStore::new(store);
             let mut password = secrets.load_password(&profile.id)?;
-            let token = logon_user(&name, &password);
+            let raw = logon_user(&name, &password);
             wipe_string(&mut password);
-            let token = token?;
-            let actual_sid = crate::launcher::token_sid(token.raw())
-                .map_err(|error| IdentityError::new(error.code, error.message))?;
+            let raw = raw?;
+            let token = duplicate_primary_token(&raw)?;
+            drop(raw);
+            // Bind the duplicated dedicated token to the validated requesting session.
+            use windows_sys::Win32::Security::{SetTokenInformation, TokenSessionId};
+            // SAFETY: token is an independent duplicated token; session id is a valid u32.
+            let set_session = unsafe {
+                SetTokenInformation(
+                    token.raw(),
+                    TokenSessionId,
+                    &context.session_id as *const u32 as *const core::ffi::c_void,
+                    std::mem::size_of::<u32>() as u32,
+                )
+            };
+            if set_session == 0 {
+                return Err(IdentityError::session(format!(
+                    "cannot bind dedicated user token to session {}: {}",
+                    context.session_id,
+                    io::Error::last_os_error()
+                )));
+            }
+            let bound_session =
+                crate::launcher::token_session_id(token.raw()).map_err(map_launch_error)?;
+            if bound_session != context.session_id {
+                return Err(IdentityError::identity(
+                    "dedicated user token session binding did not apply",
+                ));
+            }
+            let actual_sid = crate::launcher::token_sid(token.raw()).map_err(map_launch_error)?;
             validate_dedicated_sid(&stored_sid, &actual_sid)?;
             let is_admin = token_is_administrator(token.raw())?;
             ensure_not_administrator(is_admin)?;

@@ -219,9 +219,13 @@ pub fn evaluate_process(event: &ProcessEvent, context: &MonitorDecisionContext) 
         .trusted_paths
         .iter()
         .any(|trusted| path_eq(trusted, image_path))
-        && event.signature_verified
     {
-        return MonitorDecision::AuthorizedTrustedBinary;
+        if event.signature_verified {
+            return MonitorDecision::AuthorizedTrustedBinary;
+        }
+        return MonitorDecision::Unverified {
+            reason: "installed binary signature could not be verified".into(),
+        };
     }
 
     // 2. Active launch record: job membership, root PID/start time, or active profile helper rule.
@@ -562,6 +566,49 @@ fn terminate_process_tree(pid: u32, process: windows_sys::Win32::Foundation::HAN
     }
 }
 
+/// Verifies the Authenticode signature of one executable with WinVerifyTrust.
+pub fn verify_file_signature(path: &str) -> bool {
+    use windows_sys::Win32::Security::WinTrust::{
+        WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
+        WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+        WinVerifyTrust,
+    };
+    if path.trim().is_empty() {
+        return false;
+    }
+    let wide_path = crate::wide(path);
+    let mut file_info: WINTRUST_FILE_INFO = unsafe { std::mem::zeroed() };
+    file_info.cbStruct = std::mem::size_of::<WINTRUST_FILE_INFO>() as u32;
+    file_info.pcwszFilePath = wide_path.as_ptr();
+    let mut data: WINTRUST_DATA = unsafe { std::mem::zeroed() };
+    data.cbStruct = std::mem::size_of::<WINTRUST_DATA>() as u32;
+    data.dwUIChoice = WTD_UI_NONE;
+    data.fdwRevocationChecks = WTD_REVOKE_NONE;
+    data.dwUnionChoice = WTD_CHOICE_FILE;
+    data.Anonymous.pFile = &mut file_info;
+    data.dwStateAction = WTD_STATEACTION_VERIFY;
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // SAFETY: all structures are initialized and live for the call.
+    let status = unsafe {
+        WinVerifyTrust(
+            std::ptr::null_mut(),
+            &mut action,
+            &mut data as *mut WINTRUST_DATA as *mut core::ffi::c_void,
+        )
+    };
+    // Release the verification state regardless of result.
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    // SAFETY: closes the WVT state handle opened by the verify call.
+    unsafe {
+        WinVerifyTrust(
+            std::ptr::null_mut(),
+            &mut action,
+            &mut data as *mut WINTRUST_DATA as *mut core::ffi::c_void,
+        );
+    }
+    status == 0
+}
+
 fn trusted_binary_paths() -> Vec<String> {
     let Ok(executable) = std::env::current_exe() else {
         return Vec::new();
@@ -647,6 +694,70 @@ pub fn start_process_monitor(core: Arc<Mutex<ServiceCore>>) {
         }
         loop {
             thread::sleep(Duration::from_millis(MONITOR_POLL_INTERVAL_MS));
+            // Reap sandbox instances whose process tree has exited.
+            if let Ok(mut guard) = core.lock() {
+                let exited: Vec<String> = guard
+                    .processes
+                    .iter()
+                    .filter(|(_, launched)| !launched.tree_running())
+                    .map(|(profile_id, _)| profile_id.clone())
+                    .collect();
+                for profile_id in exited {
+                    let Some(process) = guard.processes.remove(&profile_id) else {
+                        continue;
+                    };
+                    let instance_cleanup = if let Some(pos) = guard
+                        .instances
+                        .iter()
+                        .position(|instance| instance.record.profile_id == profile_id)
+                    {
+                        let mut instance = guard.instances.remove(pos);
+                        instance.record.state = crate::model::InstanceState::Stopped;
+                        instance.record.terminal_status = Some("exited".into());
+                        let _ = guard.append_history(&instance);
+                        Some((
+                            instance.record.session_id,
+                            instance.record.desktop_name.clone(),
+                            instance.record.launch_mode == crate::model::LaunchMode::Isolated,
+                            instance.record.profile_id.clone(),
+                            instance.record.pid,
+                        ))
+                    } else {
+                        None
+                    };
+                    drop(process);
+                    if let Some((session_id, desktop_name, isolated, profile_id, pid)) =
+                        instance_cleanup
+                    {
+                        if isolated {
+                            let _ = guard.send_session_command(
+                                session_id,
+                                "stop_registry_broker",
+                                json!({"profile_id": profile_id}),
+                            );
+                            let _ =
+                                guard.send_session_command(session_id, "switch_default", json!({}));
+                            let _ = guard.send_session_command(
+                                session_id,
+                                "destroy_desktop",
+                                json!({"name": desktop_name}),
+                            );
+                        }
+                        guard.applock.remove(&profile_id);
+                        let _ = guard.save_instances();
+                        let audit = AuditEvent::new(AuditEventKind::Terminate, "system", "exited")
+                            .profile(&profile_id)
+                            .session(session_id)
+                            .pid(pid)
+                            .detail("sandbox process tree exited");
+                        let _ = guard.record_audit(audit);
+                        guard.broadcast_event(
+                            crate::ipc::EVENT_INSTANCE_CHANGED,
+                            json!({"profile_id": profile_id, "state": "stopped", "terminal_status": "exited"}),
+                        );
+                    }
+                }
+            }
             let snapshot = snapshot_processes();
             let current_pids: HashSet<u32> = snapshot.iter().map(|(pid, _, _)| *pid).collect();
             state.seen.retain(|pid| current_pids.contains(pid));
@@ -658,8 +769,15 @@ pub fn start_process_monitor(core: Arc<Mutex<ServiceCore>>) {
                     continue;
                 }
                 state.seen.insert(*pid);
-                let owner_sid = match core.lock() {
-                    Ok(guard) => guard.owner_sid.clone(),
+                let (owner_sid, allowed_identity_sids) = match core.lock() {
+                    Ok(guard) => (
+                        guard.owner_sid.clone(),
+                        guard
+                            .instances
+                            .iter()
+                            .filter_map(|instance| instance.record.identity_sid.clone())
+                            .collect::<Vec<_>>(),
+                    ),
                     Err(_) => continue,
                 };
                 let probed = probe_process(*pid);
@@ -680,8 +798,13 @@ pub fn start_process_monitor(core: Arc<Mutex<ServiceCore>>) {
                     event.image_path = probe.image_path.clone();
                     event.session_id = probe.session_id;
                     event.start_time = probe.start_time;
-                    let in_owner_session = probe.user_sid.as_deref() == Some(owner_sid.as_str())
-                        && probe.session_id.is_some_and(|session| session != 0);
+                    let in_owner_session =
+                        probe.user_sid.as_deref().is_some_and(|sid| {
+                            sid == owner_sid
+                                || allowed_identity_sids
+                                    .iter()
+                                    .any(|allowed| allowed.eq_ignore_ascii_case(sid))
+                        }) && probe.session_id.is_some_and(|session| session != 0);
                     if !in_owner_session {
                         // SAFETY: handle was opened by probe_process.
                         unsafe {
@@ -727,14 +850,13 @@ pub fn start_process_monitor(core: Arc<Mutex<ServiceCore>>) {
                             }
                         }
                     }
-                    if let Some(image) = &event.image_path {
-                        // shortcut: trusted binary signature verification uses the exact installed
-                        // image path; upgrade to WinVerifyTrust if binaries can be replaced outside
-                        // the installer.
-                        event.signature_verified = context
+                    if let Some(image) = &event.image_path
+                        && context
                             .trusted_paths
                             .iter()
-                            .any(|trusted| trusted.eq_ignore_ascii_case(image));
+                            .any(|trusted| trusted.eq_ignore_ascii_case(image))
+                    {
+                        event.signature_verified = verify_file_signature(image);
                     }
                     let decision = evaluate_process(&event, &context);
                     match &decision {
@@ -876,7 +998,7 @@ mod tests {
         // Exact installed path without a verified signature is not trusted.
         assert!(matches!(
             evaluate_process(&trusted, &context),
-            MonitorDecision::Unauthorized { .. }
+            MonitorDecision::Unverified { .. }
         ));
         trusted.signature_verified = true;
         assert_eq!(

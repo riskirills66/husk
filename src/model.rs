@@ -5,6 +5,17 @@ use std::path::Path;
 /// Version written by this build. Unknown future versions are refused, never guessed.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// Profile IDs and sandbox GUIDs become directory names; require one safe component.
+pub fn is_safe_component(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value != "."
+        && value != ".."
+        && value.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '-' || character == '_'
+        })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LaunchMode {
@@ -103,6 +114,10 @@ impl EndpointRule {
 
 pub const DEFAULT_APPLOCK_TIMEOUT_MS: u64 = 5 * 60 * 1000;
 
+fn default_applock_enabled_bool() -> bool {
+    true
+}
+
 fn default_applock_enabled() -> bool {
     true
 }
@@ -198,6 +213,14 @@ impl Profile {
     pub fn validate(&self) -> Result<(), String> {
         if self.id.trim().is_empty() {
             return Err("profile identifier is required".into());
+        }
+        if !is_safe_component(&self.id) {
+            return Err("profile identifier must be a safe single path component".into());
+        }
+        if let Some(guid) = &self.sandbox_guid
+            && !is_safe_component(guid)
+        {
+            return Err("sandbox GUID must be a safe single path component".into());
         }
         if self.name.trim().is_empty() {
             return Err("profile name is required".into());
@@ -300,6 +323,8 @@ pub struct LaunchRecord {
     pub appcontainer_sid: Option<String>,
     pub desktop_name: String,
     pub applock_idle_timeout_ms: u64,
+    #[serde(default = "default_applock_enabled_bool")]
+    pub applock_enabled: bool,
     pub state: InstanceState,
     #[serde(default)]
     pub terminal_status: Option<String>,
@@ -528,6 +553,7 @@ mod tests {
             appcontainer_sid: Some("S-1-15-2-1".into()),
             desktop_name: "HuskSandbox-abc-1".into(),
             applock_idle_timeout_ms: 300_000,
+            applock_enabled: true,
             state: InstanceState::Locked,
             terminal_status: None,
         };

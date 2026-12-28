@@ -796,7 +796,8 @@ pub extern "system" fn HuskRegistryInit() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(_module: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
     if reason == 1 {
-        let _ = install_hooks();
+        // Loader attach fails closed when hooks cannot be installed.
+        return i32::from(install_hooks());
     }
     1
 }

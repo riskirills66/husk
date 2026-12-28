@@ -81,6 +81,7 @@ const PF_APPLOCK: i32 = 36;
 const PF_TIMEOUT: i32 = 37;
 const PF_WARNING: i32 = 38;
 const PF_ERROR: i32 = 39;
+const PF_ENDPOINTS: i32 = 40;
 
 const VFS_PATH: i32 = 40;
 const VFS_SOURCE: i32 = 41;
@@ -1423,7 +1424,7 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, form: ProfileForm) -> Op
     } else {
         ADD_APPLICATION
     };
-    let hwnd = create_dialog(parent, PROFILE_CLASS, title, s(780), s(650), 0).ok()?;
+    let hwnd = create_dialog(parent, PROFILE_CLASS, title, s(780), s(750), 0).ok()?;
     label(hwnd, "Application name", s(16), s(12), s(400), s(20));
     edit(hwnd, PF_NAME, s(16), s(32), s(732), s(24), false, false);
     label(hwnd, "Executable", s(16), s(64), s(400), s(20));
@@ -1546,18 +1547,36 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, form: ProfileForm) -> Op
         false,
         true,
     );
-    checkbox(hwnd, APPLOCK, PF_APPLOCK, s(16), s(496), s(110), s(22));
-    label(hwnd, IDLE_TIMEOUT_MINUTES, s(150), s(498), s(180), s(20));
-    edit(hwnd, PF_TIMEOUT, s(340), s(496), s(80), s(24), false, false);
-    label_id(hwnd, "", PF_WARNING, s(16), s(528), s(732), s(42));
-    label_id(hwnd, "", PF_ERROR, s(16), s(572), s(732), s(34));
-    button(hwnd, "Save", DLG_OK, s(546), s(608), s(100), s(28), true);
+    label(
+        hwnd,
+        "Network endpoints (protocol,address,port per line)",
+        s(16),
+        s(492),
+        s(600),
+        s(20),
+    );
+    edit(
+        hwnd,
+        PF_ENDPOINTS,
+        s(16),
+        s(512),
+        s(732),
+        s(48),
+        false,
+        true,
+    );
+    checkbox(hwnd, APPLOCK, PF_APPLOCK, s(16), s(572), s(110), s(22));
+    label(hwnd, IDLE_TIMEOUT_MINUTES, s(150), s(574), s(180), s(20));
+    edit(hwnd, PF_TIMEOUT, s(340), s(572), s(80), s(24), false, false);
+    label_id(hwnd, "", PF_WARNING, s(16), s(604), s(732), s(42));
+    label_id(hwnd, "", PF_ERROR, s(16), s(650), s(732), s(34));
+    button(hwnd, "Save", DLG_OK, s(546), s(690), s(100), s(28), true);
     button(
         hwnd,
         "Cancel",
         DLG_CANCEL,
         s(656),
-        s(608),
+        s(690),
         s(92),
         s(28),
         false,
@@ -1588,6 +1607,10 @@ fn apply_profile_form_to_controls(hwnd: HWND, form: &ProfileForm) {
     win::set_text(
         win::hwnd_from_id(hwnd, PF_PERMITTED),
         &form.permitted_paths_text,
+    );
+    win::set_text(
+        win::hwnd_from_id(hwnd, PF_ENDPOINTS),
+        &form.network_endpoints_text,
     );
     win::set_text(
         win::hwnd_from_id(hwnd, PF_TIMEOUT),
@@ -1627,6 +1650,7 @@ fn profile_sync_controls(hwnd: HWND, form: &mut ProfileForm) {
     form.process_names_text = win::get_text(win::hwnd_from_id(hwnd, PF_PROCESS_NAMES));
     form.helper_rules_text = win::get_text(win::hwnd_from_id(hwnd, PF_HELPERS));
     form.permitted_paths_text = win::get_text(win::hwnd_from_id(hwnd, PF_PERMITTED));
+    form.network_endpoints_text = win::get_text(win::hwnd_from_id(hwnd, PF_ENDPOINTS));
     form.launch_mode = if is_checked(win::hwnd_from_id(hwnd, PF_MODE_ISOLATED)) {
         Some(LaunchMode::Isolated)
     } else if is_checked(win::hwnd_from_id(hwnd, PF_MODE_LAUNCHER)) {

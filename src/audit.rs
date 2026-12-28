@@ -251,59 +251,72 @@ impl AuditLog {
         let event = event.clone().sanitized();
         let mut line = serde_json::to_vec(&event)?;
         line.push(b'\n');
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        self.rotate_if_needed(line.len() as u64)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        file.write_all(&line)?;
-        file.sync_data()?;
+        append_jsonl_rotated(&self.path, &line, self.max_bytes, self.keep_files)?;
         Ok(())
     }
+}
 
-    fn rotate_if_needed(&self, incoming: u64) -> io::Result<()> {
-        let Ok(metadata) = fs::metadata(&self.path) else {
-            return Ok(());
-        };
-        if metadata.len().saturating_add(incoming) <= self.max_bytes {
-            return Ok(());
-        }
-        let oldest = self.rotated_path(self.keep_files - 1);
-        if oldest.exists() {
-            let _ = fs::remove_file(&oldest);
-        }
-        for index in (1..self.keep_files.saturating_sub(1)).rev() {
-            let from = self.rotated_path(index);
-            let to = self.rotated_path(index + 1);
-            if from.exists() {
-                let _ = fs::remove_file(&to);
-                fs::rename(&from, &to)?;
-            }
-        }
-        if self.keep_files > 1 {
-            let first = self.rotated_path(1);
-            if first.exists() {
-                let _ = fs::remove_file(&first);
-            }
-            fs::rename(&self.path, &first)?;
-        } else {
-            fs::remove_file(&self.path)?;
-        }
-        Ok(())
+/// Appends one complete JSONL line with size-based rotation, keeping `keep_files` rotated
+/// files beside the active path. Used for the audit log and instance history.
+pub fn append_jsonl_rotated(
+    path: &Path,
+    line: &[u8],
+    max_bytes: u64,
+    keep_files: usize,
+) -> io::Result<()> {
+    let keep_files = keep_files.max(1);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
     }
+    rotate_if_needed(path, line.len() as u64, max_bytes, keep_files)?;
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(line)?;
+    file.sync_data()?;
+    Ok(())
+}
 
-    fn rotated_path(&self, index: usize) -> PathBuf {
-        let mut name = self
-            .path
+fn rotate_if_needed(
+    path: &Path,
+    incoming: u64,
+    max_bytes: u64,
+    keep_files: usize,
+) -> io::Result<()> {
+    let Ok(metadata) = fs::metadata(path) else {
+        return Ok(());
+    };
+    if metadata.len().saturating_add(incoming) <= max_bytes {
+        return Ok(());
+    }
+    let rotated_path = |index: usize| -> PathBuf {
+        let mut name = path
             .file_name()
             .map(|name| name.to_os_string())
             .unwrap_or_default();
         name.push(format!(".{index}"));
-        self.path.with_file_name(name)
+        path.with_file_name(name)
+    };
+    let oldest = rotated_path(keep_files - 1);
+    if oldest.exists() {
+        let _ = fs::remove_file(&oldest);
     }
+    for index in (1..keep_files.saturating_sub(1)).rev() {
+        let from = rotated_path(index);
+        let to = rotated_path(index + 1);
+        if from.exists() {
+            let _ = fs::remove_file(&to);
+            fs::rename(&from, &to)?;
+        }
+    }
+    if keep_files > 1 {
+        let first = rotated_path(1);
+        if first.exists() {
+            let _ = fs::remove_file(&first);
+        }
+        fs::rename(path, &first)?;
+    } else {
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -429,6 +442,26 @@ mod tests {
         assert!(current.contains("event-number-11"));
         let oldest = fs::read_to_string(temp.0.join("audit.jsonl.4")).unwrap();
         assert!(!oldest.contains("event-number-11"));
+    }
+
+    #[test]
+    fn jsonl_rotation_helper_rotates_and_trims_history() {
+        let temp = TempDir::new("history-rotate");
+        let path = temp.0.join("history.jsonl");
+        for index in 0..10 {
+            let line = format!("{{\"index\":{index}}}\n");
+            append_jsonl_rotated(&path, line.as_bytes(), 40, 3).unwrap();
+        }
+        let mut files: Vec<String> = fs::read_dir(&temp.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        assert_eq!(
+            files,
+            vec!["history.jsonl", "history.jsonl.1", "history.jsonl.2"]
+        );
+        assert!(fs::read_to_string(&path).unwrap().contains("\"index\":9"));
     }
 
     #[test]

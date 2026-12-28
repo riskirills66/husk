@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -10,6 +11,7 @@ use crate::config::Store;
 use crate::ipc::{self, ErrorCode, Request, Response};
 use crate::model::Profile;
 use crate::sandbox;
+use crate::service::PipeStream;
 
 pub const NONCE_HEX_LEN: usize = 64;
 pub const SESSION_HELLO_METHOD: &str = "session_hello";
@@ -174,11 +176,6 @@ pub fn run_session_host() -> Result<(), String> {
         return Err("husk-session is only supported on Windows".into());
     }
     #[cfg(windows)]
-    let mut desktop_handles: HashMap<
-        String,
-        windows_sys::Win32::System::StationsAndDesktops::HDESK,
-    > = HashMap::new();
-    #[cfg(windows)]
     {
         let handshake = handshake_request(&args.nonce);
         crate::ipc::write_frame(&mut stream, &handshake)
@@ -192,21 +189,27 @@ pub fn run_session_host() -> Result<(), String> {
                 .map(|error| error.message)
                 .unwrap_or_else(|| "session handshake rejected".into()));
         }
+        let writer_stream = stream
+            .try_clone()
+            .map_err(|error| format!("cannot duplicate session pipe: {error}"))?;
+        let writer = Arc::new(Mutex::new(writer_stream));
+        let mut runtime = SessionRuntime::new();
+        start_hotkey_thread(Arc::clone(&writer), Arc::clone(&runtime.active_profile));
         loop {
             let request: Option<Request> = crate::ipc::read_frame(&mut stream)
                 .map_err(|error| format!("session pipe read failed: {error}"))?;
             match request {
                 Some(request) => {
-                    let response = match request.method.as_str() {
-                        "start_registry_broker" => handle_start_registry_broker(&request),
-                        "create_desktop" => handle_create_desktop(&request, &mut desktop_handles),
-                        "switch_desktop" => handle_switch_desktop(&request, &mut desktop_handles),
-                        "switch_default" => handle_switch_default(&request),
-                        "destroy_desktop" => handle_destroy_desktop(&request, &mut desktop_handles),
-                        _ => handle_session_request(&request),
+                    let response = runtime.handle_request(&request);
+                    let Ok(mut writer) = writer.lock() else {
+                        return Err("session pipe writer lock poisoned".into());
                     };
-                    crate::ipc::write_frame(&mut stream, &response)
+                    crate::ipc::write_frame(&mut *writer, &response)
                         .map_err(|error| format!("session pipe write failed: {error}"))?;
+                    drop(writer);
+                    if runtime.shutdown {
+                        return Ok(());
+                    }
                 }
                 None => return Ok(()),
             }
@@ -243,6 +246,64 @@ pub fn active_session_ids() -> Vec<u32> {
 
 #[cfg(not(windows))]
 pub fn active_session_ids() -> Vec<u32> {
+    Vec::new()
+}
+
+/// Returns (session id, active, locked) for interactive sessions on the local machine.
+#[cfg(windows)]
+pub fn interactive_session_states() -> Vec<(u32, bool, bool)> {
+    use windows_sys::Win32::System::RemoteDesktop::{
+        WTS_SESSION_INFOW, WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSINFOEXW,
+        WTSQuerySessionInformationW, WTSSessionInfoEx,
+    };
+    let mut info: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+    let mut count: u32 = 0;
+    // SAFETY: null server selects the local machine; out pointers are valid.
+    let ok = unsafe { WTSEnumerateSessionsW(std::ptr::null_mut(), 0, 1, &mut info, &mut count) };
+    if ok == 0 || info.is_null() {
+        return Vec::new();
+    }
+    let mut states = Vec::new();
+    // SAFETY: WTSEnumerateSessionsW returned `count` entries at `info`.
+    unsafe {
+        for index in 0..count as usize {
+            let session = &*info.add(index);
+            if session.SessionId == 0 {
+                continue;
+            }
+            let active = session.State == WTSActive;
+            let mut buffer: *mut u16 = std::ptr::null_mut();
+            let mut bytes: u32 = 0;
+            // SAFETY: session id is valid and out pointers are valid.
+            let queried = WTSQuerySessionInformationW(
+                std::ptr::null_mut(),
+                session.SessionId,
+                WTSSessionInfoEx,
+                &mut buffer,
+                &mut bytes,
+            );
+            let mut locked = false;
+            if queried != 0
+                && !buffer.is_null()
+                && bytes as usize >= std::mem::size_of::<WTSINFOEXW>()
+            {
+                let info_ex = &*(buffer as *const WTSINFOEXW);
+                let level = &info_ex.Data.WTSInfoExLevel1;
+                // WTS_SESSIONSTATE_LOCK = 0, WTS_SESSIONSTATE_UNLOCK = 1.
+                locked = (level.SessionFlags & 1) == 0;
+            }
+            if !buffer.is_null() {
+                WTSFreeMemory(buffer as *mut core::ffi::c_void);
+            }
+            states.push((session.SessionId, active, locked));
+        }
+        WTSFreeMemory(info as *mut core::ffi::c_void);
+    }
+    states
+}
+
+#[cfg(not(windows))]
+pub fn interactive_session_states() -> Vec<(u32, bool, bool)> {
     Vec::new()
 }
 
@@ -332,6 +393,8 @@ pub fn spawn_session_host(session_id: u32, pipe: &str, nonce: &str) -> Result<()
     // SAFETY: STARTUPINFOW is a plain C struct; zeroed with cb set is the documented form.
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut desktop = crate::wide(r"WinSta0\Default");
+    startup.lpDesktop = desktop.as_mut_ptr();
     let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: token, mutable command line, and out struct are valid for the call.
     let created = unsafe {
@@ -372,26 +435,210 @@ pub fn spawn_session_host(_session_id: u32, _pipe: &str, _nonce: &str) -> Result
 
 // ---------- Sandbox desktops ----------
 
+/// Normalizes a desktop name to the bare `HuskSandbox-...` form accepted by Win32 APIs.
+pub fn normalize_desktop_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    let bare = if (trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("WinSta0\\"))
+        || (trimmed.len() > 7
+            && trimmed[..7].eq_ignore_ascii_case("WinSta0")
+            && trimmed[7..].starts_with('\\'))
+    {
+        &trimmed[8..]
+    } else {
+        trimmed
+    };
+    if bare.len() <= 128
+        && bare.starts_with("HuskSandbox-")
+        && bare.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '-' || character == '_'
+        })
+    {
+        Some(bare.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn validate_package_sid_text(package_sid: &str) -> bool {
+    package_sid.strip_prefix("S-1-").is_some_and(|rest| {
+        !rest.is_empty()
+            && package_sid.len() <= 184
+            && rest
+                .chars()
+                .all(|character| character.is_ascii_digit() || character == '-')
+    })
+}
+
+/// Minimal desktop DACL: the package can create/enumerate windows and receive input,
+/// but cannot switch the desktop or take ownership; SYSTEM keeps switch rights for the host.
+pub fn sandbox_desktop_sddl(package_sid: &str) -> Result<String, String> {
+    if !validate_package_sid_text(package_sid) {
+        return Err("invalid package SID for desktop ACL".into());
+    }
+    Ok(format!(
+        "D:PAI(A;;0x001200FF;;;S-1-5-18)(A;;0x001200CF;;;{package_sid})"
+    ))
+}
+
+const SANDBOX_DESKTOP_ACCESS: u32 = 0x0012_00FF;
+const WINSTA_PACKAGE_RIGHTS: u32 = 0x0000_0103; // enumerate desktops + read attributes + enumerate
+
 #[cfg(windows)]
-fn validate_desktop_request(name: &str, package_sid: Option<&str>) -> Result<(), String> {
-    if !name.starts_with("HuskSandbox-") || name.len() > 128 || name.contains(['\\', '/']) {
-        return Err("invalid sandbox desktop name".into());
+fn modify_window_station_ace(package_sid: &str, grant: bool) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetExplicitEntriesFromAclW,
+        GetSecurityInfo, REVOKE_ACCESS, SE_WINDOW_OBJECT, SetEntriesInAclW, SetSecurityInfo,
+        TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, EqualSid, PSECURITY_DESCRIPTOR, PSID,
+    };
+    use windows_sys::Win32::System::StationsAndDesktops::{CloseWindowStation, OpenWindowStationW};
+    if !validate_package_sid_text(package_sid) {
+        return Err("invalid package SID for WinSta0 ACE".into());
     }
-    if let Some(sid) = package_sid {
-        let valid = sid.strip_prefix("S-1-").is_some_and(|rest| {
-            !rest.is_empty()
-                && sid.len() <= 184
-                && rest
-                    .chars()
-                    .all(|character| character.is_ascii_digit() || character == '-')
-                && !sid.contains(')')
-                && !sid.contains('(')
-        });
-        if !valid {
-            return Err("invalid package SID for desktop ACL".into());
+    let station_name = crate::wide("WinSta0");
+    // READ_CONTROL | WRITE_DAC are required to read and modify the station DACL.
+    let station =
+        unsafe { OpenWindowStationW(station_name.as_ptr(), 0, 0x0002_0000 | 0x0004_0000) };
+    if station.is_null() {
+        return Err(format!(
+            "cannot open WinSta0: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let result = (|| -> Result<(), String> {
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: station handle is open and out pointers are valid.
+        let status = unsafe {
+            GetSecurityInfo(
+                station,
+                SE_WINDOW_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!("cannot read WinSta0 DACL: status {status}"));
         }
+        let sid_wide = crate::wide(package_sid);
+        let mut sid: PSID = std::ptr::null_mut();
+        // SAFETY: sid_wide is NUL-terminated UTF-16 and sid is an out pointer.
+        if unsafe { ConvertStringSidToSidW(sid_wide.as_ptr(), &mut sid) } == 0 {
+            // SAFETY: descriptor came from GetSecurityInfo.
+            unsafe { LocalFree(descriptor) };
+            return Err("cannot convert package SID".into());
+        }
+        let access = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: WINSTA_PACKAGE_RIGHTS,
+            grfAccessMode: if grant { GRANT_ACCESS } else { REVOKE_ACCESS },
+            grfInheritance: 0,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation: 0,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_UNKNOWN,
+                ptstrName: sid as windows_sys::core::PWSTR,
+            },
+        };
+        let mut new_dacl: *mut ACL = std::ptr::null_mut();
+        // SAFETY: explicit access entry, old DACL, and out pointer are valid.
+        let status = unsafe { SetEntriesInAclW(1, &access, dacl, &mut new_dacl) };
+        let mut outcome = Ok(());
+        if status != ERROR_SUCCESS {
+            outcome = Err(format!("cannot build WinSta0 DACL: status {status}"));
+        } else {
+            // SAFETY: new_dacl is valid and station handle is open.
+            let status = unsafe {
+                SetSecurityInfo(
+                    station,
+                    SE_WINDOW_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    new_dacl,
+                    std::ptr::null(),
+                )
+            };
+            if status != ERROR_SUCCESS {
+                outcome = Err(format!("cannot update WinSta0 DACL: status {status}"));
+            }
+        }
+        // Verify the ACE state after the update.
+        if outcome.is_ok() {
+            let mut verify_dacl: *mut ACL = std::ptr::null_mut();
+            let mut verify_sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            // SAFETY: station handle is open and out pointers are valid.
+            let status = unsafe {
+                GetSecurityInfo(
+                    station,
+                    SE_WINDOW_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut verify_dacl,
+                    std::ptr::null_mut(),
+                    &mut verify_sd,
+                )
+            };
+            if status != ERROR_SUCCESS {
+                outcome = Err(format!("cannot verify WinSta0 DACL: status {status}"));
+            } else {
+                let mut count: u32 = 0;
+                let mut entries: *mut EXPLICIT_ACCESS_W = std::ptr::null_mut();
+                // SAFETY: verify_dacl came from GetSecurityInfo.
+                let status =
+                    unsafe { GetExplicitEntriesFromAclW(verify_dacl, &mut count, &mut entries) };
+                let mut present = false;
+                if status == ERROR_SUCCESS {
+                    // SAFETY: entries contains `count` explicit access entries.
+                    for index in 0..count as usize {
+                        let entry = unsafe { &*entries.add(index) };
+                        if entry.Trustee.TrusteeForm == TRUSTEE_IS_SID
+                            && !entry.Trustee.ptstrName.is_null()
+                        {
+                            let trustee_sid = entry.Trustee.ptstrName as PSID;
+                            // SAFETY: both are valid SIDs.
+                            if unsafe { EqualSid(trustee_sid, sid) } != 0 {
+                                present = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !entries.is_null() {
+                        // SAFETY: entries allocated by GetExplicitEntriesFromAclW.
+                        unsafe { LocalFree(entries as *mut core::ffi::c_void) };
+                    }
+                }
+                // SAFETY: verify_sd came from GetSecurityInfo.
+                unsafe { LocalFree(verify_sd) };
+                if !present {
+                    outcome = Err("WinSta0 package ACE was not applied".into());
+                }
+                let _ = count;
+            }
+        }
+        // SAFETY: allocations came from Win32 LocalAlloc APIs.
+        unsafe {
+            if !new_dacl.is_null() {
+                LocalFree(new_dacl as *mut core::ffi::c_void);
+            }
+            LocalFree(sid);
+            LocalFree(descriptor);
+        }
+        outcome
+    })();
+    // SAFETY: station handle was opened above.
+    unsafe {
+        CloseWindowStation(station);
     }
-    Ok(())
+    result
 }
 
 #[cfg(windows)]
@@ -404,19 +651,16 @@ fn create_desktop_with_acl(
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-    use windows_sys::Win32::System::StationsAndDesktops::{
-        CreateDesktopW, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP,
-        DESKTOP_WRITEOBJECTS, OpenDesktopW,
-    };
-    validate_desktop_request(name, Some(package_sid))?;
-    let name_wide = crate::wide(name);
-    let access = windows_sys::Win32::Foundation::GENERIC_ALL;
+    use windows_sys::Win32::System::StationsAndDesktops::{CreateDesktopW, OpenDesktopW};
+    let bare =
+        normalize_desktop_name(name).ok_or_else(|| "invalid sandbox desktop name".to_string())?;
+    let sddl = sandbox_desktop_sddl(package_sid)?;
+    let name_wide = crate::wide(&bare);
     // SAFETY: name_wide is NUL-terminated; open an existing desktop if already created.
-    let existing = unsafe { OpenDesktopW(name_wide.as_ptr(), 0, 0, access) };
+    let existing = unsafe { OpenDesktopW(name_wide.as_ptr(), 0, 0, SANDBOX_DESKTOP_ACCESS) };
     if !existing.is_null() {
         return Ok(existing);
     }
-    let sddl = format!("D:PAI(A;;GA;;;S-1-5-18)(A;;GA;;;{package_sid})");
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     // SAFETY: sddl is NUL-terminated UTF-16 and descriptor is an out pointer.
     if unsafe {
@@ -438,8 +682,6 @@ fn create_desktop_with_acl(
         lpSecurityDescriptor: descriptor,
         bInheritHandle: 0,
     };
-    let _rights =
-        DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_SWITCHDESKTOP | DESKTOP_WRITEOBJECTS;
     // SAFETY: name_wide and attributes are valid during CreateDesktopW.
     let handle = unsafe {
         CreateDesktopW(
@@ -447,7 +689,7 @@ fn create_desktop_with_acl(
             std::ptr::null(),
             std::ptr::null(),
             0,
-            access,
+            SANDBOX_DESKTOP_ACCESS,
             &attributes,
         )
     };
@@ -457,7 +699,7 @@ fn create_desktop_with_acl(
     }
     if handle.is_null() {
         return Err(format!(
-            "cannot create sandbox desktop {name}: {}",
+            "cannot create sandbox desktop {bare}: {}",
             std::io::Error::last_os_error()
         ));
     }
@@ -465,77 +707,7 @@ fn create_desktop_with_acl(
 }
 
 #[cfg(windows)]
-fn handle_create_desktop(
-    request: &Request,
-    desktops: &mut HashMap<String, windows_sys::Win32::System::StationsAndDesktops::HDESK>,
-) -> Response {
-    let Some(name) = request.params.get("name").and_then(Value::as_str) else {
-        return Response::error(request.id, ErrorCode::Invalid, "desktop name is required");
-    };
-    let Some(package_sid) = request.params.get("package_sid").and_then(Value::as_str) else {
-        return Response::error(request.id, ErrorCode::Invalid, "package_sid is required");
-    };
-    match create_desktop_with_acl(name, package_sid) {
-        Ok(handle) => {
-            if let Some(previous) = desktops.insert(name.to_string(), handle) {
-                // SAFETY: previous was opened by this session host.
-                unsafe {
-                    windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(previous);
-                }
-            }
-            Response::ok(request.id, json!({"ok": true}))
-        }
-        Err(message) => Response::error(request.id, ErrorCode::PolicyFailed, message),
-    }
-}
-
-#[cfg(windows)]
-fn handle_switch_desktop(
-    request: &Request,
-    desktops: &mut HashMap<String, windows_sys::Win32::System::StationsAndDesktops::HDESK>,
-) -> Response {
-    use windows_sys::Win32::System::StationsAndDesktops::{OpenDesktopW, SwitchDesktop};
-    let Some(name) = request.params.get("name").and_then(Value::as_str) else {
-        return Response::error(request.id, ErrorCode::Invalid, "desktop name is required");
-    };
-    let handle = if let Some(handle) = desktops.get(name) {
-        *handle
-    } else {
-        let name_wide = crate::wide(name);
-        // SAFETY: name_wide is NUL-terminated; open with switch rights.
-        unsafe { OpenDesktopW(name_wide.as_ptr(), 0, 0, 0x0100) }
-    };
-    if handle.is_null() {
-        return Response::error(
-            request.id,
-            ErrorCode::SessionUnavailable,
-            "sandbox desktop is unavailable",
-        );
-    }
-    // SAFETY: handle is an open desktop handle; SwitchDesktop activates it on WinSta0.
-    let ok = unsafe { SwitchDesktop(handle) };
-    let was_temporary = !desktops.contains_key(name);
-    if was_temporary {
-        // SAFETY: handle was opened just above.
-        unsafe {
-            windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(handle);
-        }
-    }
-    if ok == 0 {
-        return Response::error(
-            request.id,
-            ErrorCode::SessionUnavailable,
-            format!(
-                "cannot switch to sandbox desktop: {}",
-                std::io::Error::last_os_error()
-            ),
-        );
-    }
-    Response::ok(request.id, json!({"ok": true}))
-}
-
-#[cfg(windows)]
-fn handle_switch_default(request: &Request) -> Response {
+fn switch_to_default_desktop() -> Result<(), String> {
     use windows_sys::Win32::System::StationsAndDesktops::{
         CloseDesktop, OpenDesktopW, SwitchDesktop,
     };
@@ -543,11 +715,7 @@ fn handle_switch_default(request: &Request) -> Response {
     // SAFETY: default_wide is NUL-terminated; open Default with switch rights.
     let handle = unsafe { OpenDesktopW(default_wide.as_ptr(), 0, 0, 0x0100) };
     if handle.is_null() {
-        return Response::error(
-            request.id,
-            ErrorCode::SessionUnavailable,
-            "default desktop is unavailable",
-        );
+        return Err("default desktop is unavailable".into());
     }
     // SAFETY: handle is an open desktop handle.
     let ok = unsafe { SwitchDesktop(handle) };
@@ -556,33 +724,366 @@ fn handle_switch_default(request: &Request) -> Response {
         CloseDesktop(handle);
     }
     if ok == 0 {
-        return Response::error(
-            request.id,
-            ErrorCode::SessionUnavailable,
-            format!(
-                "cannot switch to default desktop: {}",
-                std::io::Error::last_os_error()
-            ),
-        );
+        return Err(format!(
+            "cannot switch to default desktop: {}",
+            std::io::Error::last_os_error()
+        ));
     }
-    Response::ok(request.id, json!({"ok": true}))
+    Ok(())
 }
 
 #[cfg(windows)]
-fn handle_destroy_desktop(
-    request: &Request,
-    desktops: &mut HashMap<String, windows_sys::Win32::System::StationsAndDesktops::HDESK>,
-) -> Response {
-    let Some(name) = request.params.get("name").and_then(Value::as_str) else {
-        return Response::error(request.id, ErrorCode::Invalid, "desktop name is required");
+fn last_input_tick() -> Result<u32, String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
     };
-    if let Some(handle) = desktops.remove(name) {
-        // SAFETY: handle was opened by this session host.
-        unsafe {
-            windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(handle);
+    // SAFETY: info is a valid LASTINPUTINFO structure.
+    if unsafe { GetLastInputInfo(&mut info) } == 0 {
+        return Err(format!(
+            "GetLastInputInfo failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(info.dwTime)
+}
+
+#[cfg(windows)]
+struct DesktopEntry {
+    handle: windows_sys::Win32::System::StationsAndDesktops::HDESK,
+    package_sid: String,
+    profile_id: Option<String>,
+}
+
+#[cfg(windows)]
+struct SessionRuntime {
+    active_profile: Arc<Mutex<Option<String>>>,
+    desktops: HashMap<String, DesktopEntry>,
+    brokers: HashMap<String, BrokerHandle>,
+    active_desktop: Option<String>,
+    shutdown: bool,
+}
+
+#[cfg(windows)]
+impl SessionRuntime {
+    fn new() -> Self {
+        Self {
+            active_profile: Arc::new(Mutex::new(None)),
+            desktops: HashMap::new(),
+            brokers: HashMap::new(),
+            active_desktop: None,
+            shutdown: false,
         }
     }
-    Response::ok(request.id, json!({"ok": true}))
+
+    fn handle_request(&mut self, request: &Request) -> Response {
+        match request.method.as_str() {
+            "start_registry_broker" => self.start_broker(request),
+            "stop_registry_broker" => self.stop_broker(request),
+            "create_desktop" => self.create_desktop(request),
+            "switch_desktop" => self.switch_desktop(request),
+            "switch_default" => match switch_to_default_desktop() {
+                Ok(()) => {
+                    self.active_desktop = None;
+                    if let Ok(mut active) = self.active_profile.lock() {
+                        *active = None;
+                    }
+                    Response::ok(request.id, json!({"ok": true}))
+                }
+                Err(message) => Response::error(request.id, ErrorCode::SessionUnavailable, message),
+            },
+            "destroy_desktop" => self.destroy_desktop(request),
+            "idle_snapshot" => self.idle_snapshot(request),
+            "shutdown" => {
+                self.shutdown = true;
+                Response::ok(request.id, json!({"ok": true}))
+            }
+            SESSION_HELLO_METHOD => Response::ok(request.id, json!({"ok": true})),
+            other => Response::error(
+                request.id,
+                ErrorCode::Invalid,
+                format!("unknown session command: {other}"),
+            ),
+        }
+    }
+
+    fn start_broker(&mut self, request: &Request) -> Response {
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        if let Some(mut previous) = self.brokers.remove(profile_id) {
+            previous.stop();
+        }
+        let store = Store::open_default();
+        let profile = match store.load_config() {
+            Ok(config) => config
+                .profiles
+                .into_iter()
+                .find(|profile| profile.id == profile_id),
+            Err(error) => {
+                return Response::error(
+                    request.id,
+                    ErrorCode::Internal,
+                    format!("cannot load config: {error}"),
+                );
+            }
+        };
+        let Some(profile) = profile else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
+        };
+        match start_broker(&store, &profile) {
+            Ok(broker) => {
+                let pipe = broker.pipe_name.clone();
+                self.brokers.insert(profile_id.to_string(), broker);
+                Response::ok(request.id, json!({"ok": true, "pipe": pipe}))
+            }
+            Err(error) => Response::error(request.id, error.code, error.message),
+        }
+    }
+
+    fn stop_broker(&mut self, request: &Request) -> Response {
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        if let Some(mut broker) = self.brokers.remove(profile_id) {
+            broker.stop();
+        }
+        Response::ok(request.id, json!({"ok": true}))
+    }
+
+    fn create_desktop(&mut self, request: &Request) -> Response {
+        let Some(raw_name) = request.params.get("name").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "desktop name is required");
+        };
+        let Some(package_sid) = request.params.get("package_sid").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "package_sid is required");
+        };
+        let Some(name) = normalize_desktop_name(raw_name) else {
+            return Response::error(request.id, ErrorCode::Invalid, "invalid desktop name");
+        };
+        match create_desktop_with_acl(&name, package_sid) {
+            Ok(handle) => {
+                if let Err(message) = modify_window_station_ace(package_sid, true) {
+                    // SAFETY: handle was created above.
+                    unsafe {
+                        windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(handle);
+                    }
+                    return Response::error(request.id, ErrorCode::PolicyFailed, message);
+                }
+                if let Some(previous) = self.desktops.remove(&name) {
+                    // SAFETY: previous handle was owned by this runtime.
+                    unsafe {
+                        windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(
+                            previous.handle,
+                        );
+                    }
+                }
+                self.desktops.insert(
+                    name,
+                    DesktopEntry {
+                        handle,
+                        package_sid: package_sid.to_string(),
+                        profile_id: request
+                            .params
+                            .get("profile_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    },
+                );
+                Response::ok(request.id, json!({"ok": true}))
+            }
+            Err(message) => Response::error(request.id, ErrorCode::PolicyFailed, message),
+        }
+    }
+
+    fn switch_desktop(&mut self, request: &Request) -> Response {
+        use windows_sys::Win32::System::StationsAndDesktops::{OpenDesktopW, SwitchDesktop};
+        let Some(raw_name) = request.params.get("name").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "desktop name is required");
+        };
+        let Some(name) = normalize_desktop_name(raw_name) else {
+            return Response::error(request.id, ErrorCode::Invalid, "invalid desktop name");
+        };
+        let (handle, temporary, profile_id) = if let Some(entry) = self.desktops.get(&name) {
+            (entry.handle, false, entry.profile_id.clone())
+        } else {
+            let name_wide = crate::wide(&name);
+            // SAFETY: name_wide is NUL-terminated; open with switch rights.
+            (
+                unsafe { OpenDesktopW(name_wide.as_ptr(), 0, 0, 0x0100) },
+                true,
+                None,
+            )
+        };
+        if handle.is_null() {
+            return Response::error(
+                request.id,
+                ErrorCode::SessionUnavailable,
+                "sandbox desktop is unavailable",
+            );
+        }
+        // SAFETY: handle is an open desktop handle.
+        let ok = unsafe { SwitchDesktop(handle) };
+        if temporary {
+            // SAFETY: handle was opened above.
+            unsafe {
+                windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(handle);
+            }
+        }
+        if ok == 0 {
+            return Response::error(
+                request.id,
+                ErrorCode::SessionUnavailable,
+                format!(
+                    "cannot switch to sandbox desktop: {}",
+                    std::io::Error::last_os_error()
+                ),
+            );
+        }
+        self.active_desktop = Some(name);
+        if let Ok(mut active) = self.active_profile.lock() {
+            *active = profile_id;
+        }
+        Response::ok(request.id, json!({"ok": true}))
+    }
+
+    fn destroy_desktop(&mut self, request: &Request) -> Response {
+        let Some(raw_name) = request.params.get("name").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "desktop name is required");
+        };
+        let Some(name) = normalize_desktop_name(raw_name) else {
+            return Response::error(request.id, ErrorCode::Invalid, "invalid desktop name");
+        };
+        if self.active_desktop.as_deref() == Some(name.as_str()) {
+            if let Err(message) = switch_to_default_desktop() {
+                return Response::error(request.id, ErrorCode::SessionUnavailable, message);
+            }
+            self.active_desktop = None;
+            if let Ok(mut active) = self.active_profile.lock() {
+                *active = None;
+            }
+        }
+        let Some(entry) = self.desktops.remove(&name) else {
+            return Response::ok(request.id, json!({"ok": true}));
+        };
+        // SAFETY: handle is owned by this runtime.
+        unsafe {
+            windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(entry.handle);
+        }
+        let still_used = self
+            .desktops
+            .values()
+            .any(|other| other.package_sid.eq_ignore_ascii_case(&entry.package_sid));
+        if !still_used && let Err(message) = modify_window_station_ace(&entry.package_sid, false) {
+            return Response::error(request.id, ErrorCode::PolicyFailed, message);
+        }
+        Response::ok(request.id, json!({"ok": true}))
+    }
+
+    fn idle_snapshot(&self, request: &Request) -> Response {
+        let Some(raw_name) = request.params.get("desktop_name").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "desktop_name is required");
+        };
+        let Some(name) = normalize_desktop_name(raw_name) else {
+            return Response::error(request.id, ErrorCode::Invalid, "invalid desktop name");
+        };
+        match last_input_tick() {
+            Ok(last_input_ms) => {
+                let active = self.active_desktop.as_deref() == Some(name.as_str());
+                // SAFETY: GetTickCount has no preconditions and returns milliseconds since boot.
+                let now_ms =
+                    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() };
+                Response::ok(
+                    request.id,
+                    json!({"active": active, "last_input_ms": last_input_ms, "now_ms": now_ms}),
+                )
+            }
+            Err(message) => Response::error(request.id, ErrorCode::Internal, message),
+        }
+    }
+
+    /// Stops all brokers and releases desktops when the session pipe closes.
+    fn shutdown(&mut self) {
+        for (_, mut broker) in self.brokers.drain() {
+            broker.stop();
+        }
+        for (_, entry) in self.desktops.drain() {
+            // SAFETY: handle is owned by this runtime.
+            unsafe {
+                windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(entry.handle);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SessionRuntime {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(windows)]
+fn start_hotkey_thread(writer: Arc<Mutex<PipeStream>>, active_profile: Arc<Mutex<Option<String>>>) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_CONTROL, RegisterHotKey, UnregisterHotKey,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+    const HOTKEY_LOCK: i32 = 1;
+    const HOTKEY_HOME: i32 = 2;
+    thread::spawn(move || {
+        // SAFETY: thread message queue hotkey registration with null window.
+        let lock_registered = unsafe {
+            RegisterHotKey(
+                std::ptr::null_mut(),
+                HOTKEY_LOCK,
+                MOD_CONTROL | MOD_ALT,
+                0x4C,
+            )
+        };
+        let home_registered = unsafe {
+            RegisterHotKey(
+                std::ptr::null_mut(),
+                HOTKEY_HOME,
+                MOD_CONTROL | MOD_ALT,
+                0x24,
+            )
+        };
+        if lock_registered == 0 && home_registered == 0 {
+            return;
+        }
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        loop {
+            // SAFETY: thread message loop for WM_HOTKEY delivery.
+            let result =
+                unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), WM_HOTKEY, WM_HOTKEY) };
+            if result <= 0 {
+                break;
+            }
+            let method = if msg.wParam as i32 == HOTKEY_LOCK {
+                "hotkey_lock"
+            } else {
+                "hotkey_home"
+            };
+            let profile_id = active_profile.lock().ok().and_then(|active| active.clone());
+            let request = Request::new(1_000_000, method, json!({"profile_id": profile_id}));
+            if let Ok(mut writer) = writer.lock()
+                && crate::ipc::write_frame(&mut *writer, &request).is_err()
+            {
+                break;
+            }
+        }
+        // SAFETY: release registered hotkeys on thread exit.
+        unsafe {
+            if lock_registered != 0 {
+                UnregisterHotKey(std::ptr::null_mut(), HOTKEY_LOCK);
+            }
+            if home_registered != 0 {
+                UnregisterHotKey(std::ptr::null_mut(), HOTKEY_HOME);
+            }
+        }
+    });
 }
 
 // ---------- Registry broker ----------
@@ -843,6 +1344,58 @@ impl Drop for RegistryBroker {
     }
 }
 
+static HIVE_INIT_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn create_empty_hive_file(path: &Path) -> Result<(), RegistryError> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, REG_OPTION_NON_VOLATILE, RegCloseKey,
+        RegCreateKeyExW, RegDeleteKeyW, RegSaveKeyW,
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            RegistryError::internal(format!("cannot create registry directory: {error}"))
+        })?;
+    }
+    let sequence = HIVE_INIT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let subkey = format!("Software\\HuskHiveInit-{}-{sequence}", std::process::id());
+    let subkey_wide = crate::wide(&subkey);
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: subkey_wide is NUL-terminated UTF-16 and key is an out pointer.
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_wide.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_ALL_ACCESS,
+            std::ptr::null(),
+            &mut key,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 {
+        return Err(RegistryError::internal(format!(
+            "cannot create temporary hive seed key: status {status}"
+        )));
+    }
+    let path_wide = crate::wide(&path.to_string_lossy());
+    // SAFETY: key is open and path_wide is NUL-terminated; null security attributes.
+    let save_status = unsafe { RegSaveKeyW(key, path_wide.as_ptr(), std::ptr::null()) };
+    // SAFETY: key was created above; delete temporary seed key and close handle.
+    unsafe {
+        RegCloseKey(key);
+        RegDeleteKeyW(HKEY_CURRENT_USER, subkey_wide.as_ptr());
+    }
+    if save_status != 0 {
+        let _ = fs::remove_file(path);
+        return Err(RegistryError::internal(format!(
+            "cannot initialize sandbox registry hive file: status {save_status}"
+        )));
+    }
+    Ok(())
+}
+
 impl RegistryBroker {
     pub fn open(store: &Store, profile: &Profile) -> Result<Self, RegistryError> {
         use windows_sys::Win32::System::Registry::{
@@ -868,6 +1421,9 @@ impl RegistryBroker {
                 fs::create_dir_all(parent).map_err(|error| {
                     RegistryError::internal(format!("cannot create registry directory: {error}"))
                 })?;
+            }
+            if !hive.is_file() {
+                create_empty_hive_file(hive)?;
             }
             let hive_wide = crate::wide(&hive.to_string_lossy());
             // SAFETY: hive_wide is NUL-terminated and root is an out pointer.
@@ -1357,8 +1913,83 @@ impl RegistryBroker {
     }
 }
 
-/// Starts the package-SID-ACL'd registry broker pipe for one sandbox in the session host.
-pub fn start_registry_broker(store: &Store, profile: &Profile) -> Result<String, RegistryError> {
+/// Running registry broker owned by a session host; stop closes its hive handle.
+pub struct BrokerHandle {
+    pub pipe_name: String,
+    stop_flag: Arc<AtomicBool>,
+    accept_thread: Option<thread::JoinHandle<()>>,
+    connections: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+}
+
+impl BrokerHandle {
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        // Wake a blocked ConnectNamedPipe with a dummy client connection.
+        let _ = crate::service::connect_pipe(&self.pipe_name);
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+        if let Ok(mut connections) = self.connections.lock() {
+            for handle in connections.drain(..) {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Drop for BrokerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn serve_broker_connection(
+    mut stream: PipeStream,
+    broker: Arc<Mutex<RegistryBroker>>,
+    stop: Arc<AtomicBool>,
+) {
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+    while !stop.load(Ordering::SeqCst) {
+        let mut available: u32 = 0;
+        // SAFETY: stream is an open pipe handle; only the available byte count is queried.
+        let peek = unsafe {
+            PeekNamedPipe(
+                stream.handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut available,
+                std::ptr::null_mut(),
+            )
+        };
+        if peek == 0 {
+            break;
+        }
+        if available == 0 {
+            thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        }
+        match ipc::read_frame::<_, Request>(&mut stream) {
+            Ok(Some(request)) => {
+                let response = match broker.lock() {
+                    Ok(mut guard) => guard.handle_request(&request),
+                    Err(_) => Response::error(
+                        request.id,
+                        ErrorCode::Internal,
+                        "registry broker lock poisoned",
+                    ),
+                };
+                if ipc::write_frame(&mut stream, &response).is_err() {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Starts one broker and confirms its pipe is listening before returning.
+pub fn start_broker(store: &Store, profile: &Profile) -> Result<BrokerHandle, RegistryError> {
     let broker = RegistryBroker::open(store, profile)?;
     let profile_guid = sandbox::normalize_profile_guid(profile);
     let metadata = sandbox::read_sandbox_metadata(store, &profile_guid)
@@ -1374,65 +2005,47 @@ pub fn start_registry_broker(store: &Store, profile: &Profile) -> Result<String,
             message: error.message,
         }
     })?;
+    // Bind the first pipe instance synchronously so the broker is confirmed listening.
+    let first_pipe = crate::service::create_pipe_with_sddl(&pipe_name, &sddl).map_err(|error| {
+        RegistryError::internal(format!("cannot create registry broker pipe: {error}"))
+    })?;
     let broker = Arc::new(Mutex::new(broker));
-    let server_pipe_name = pipe_name.clone();
-    thread::spawn(move || {
-        loop {
-            let pipe = match crate::service::create_pipe_with_sddl(&server_pipe_name, &sddl) {
-                Ok(pipe) => pipe,
-                Err(_) => break,
-            };
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let connections: Arc<Mutex<Vec<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+    let accept_stop = Arc::clone(&stop_flag);
+    let accept_connections = Arc::clone(&connections);
+    let accept_broker = Arc::clone(&broker);
+    let accept_pipe_name = pipe_name.clone();
+    let accept_sddl = sddl.clone();
+    let accept_thread = thread::spawn(move || {
+        let mut next_pipe = Some(first_pipe);
+        while let Some(pipe) = next_pipe.take() {
             if crate::service::accept_pipe(&pipe).is_err() {
+                if accept_stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                next_pipe =
+                    crate::service::create_pipe_with_sddl(&accept_pipe_name, &accept_sddl).ok();
                 continue;
             }
-            let broker = Arc::clone(&broker);
-            let mut stream = pipe;
-            thread::spawn(move || {
-                while let Ok(Some(request)) = ipc::read_frame::<_, Request>(&mut stream) {
-                    let response = match broker.lock() {
-                        Ok(mut guard) => guard.handle_request(&request),
-                        Err(_) => Response::error(
-                            request.id,
-                            ErrorCode::Internal,
-                            "registry broker lock poisoned",
-                        ),
-                    };
-                    if ipc::write_frame(&mut stream, &response).is_err() {
-                        break;
-                    }
-                }
-            });
+            let broker = Arc::clone(&accept_broker);
+            let stop = Arc::clone(&accept_stop);
+            let handle = thread::spawn(move || serve_broker_connection(pipe, broker, stop));
+            if let Ok(mut list) = accept_connections.lock() {
+                list.push(handle);
+            }
+            if accept_stop.load(Ordering::SeqCst) {
+                break;
+            }
+            next_pipe = crate::service::create_pipe_with_sddl(&accept_pipe_name, &accept_sddl).ok();
         }
     });
-    Ok(pipe_name)
-}
-
-/// Session command handler for `start_registry_broker`.
-pub fn handle_start_registry_broker(request: &Request) -> Response {
-    let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
-        return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
-    };
-    let store = Store::open_default();
-    let profile = match store.load_config() {
-        Ok(config) => config
-            .profiles
-            .into_iter()
-            .find(|profile| profile.id == profile_id),
-        Err(error) => {
-            return Response::error(
-                request.id,
-                ErrorCode::Internal,
-                format!("cannot load config: {error}"),
-            );
-        }
-    };
-    let Some(profile) = profile else {
-        return Response::error(request.id, ErrorCode::NotFound, "profile not found");
-    };
-    match start_registry_broker(&store, &profile) {
-        Ok(pipe_name) => Response::ok(request.id, json!({"ok": true, "pipe": pipe_name})),
-        Err(error) => Response::error(request.id, error.code, error.message),
-    }
+    Ok(BrokerHandle {
+        pipe_name,
+        stop_flag,
+        accept_thread: Some(accept_thread),
+        connections,
+    })
 }
 
 #[cfg(test)]

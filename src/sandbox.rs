@@ -355,6 +355,38 @@ pub fn grant_covers_restricted(path: &str, restricted_roots: &[String]) -> bool 
     })
 }
 
+fn canonical_path_string(path: &Path) -> String {
+    match fs::canonicalize(path) {
+        Ok(canonical) => {
+            let text = canonical.to_string_lossy().into_owned();
+            text.strip_prefix(r"\\?\")
+                .map(str::to_string)
+                .unwrap_or(text)
+        }
+        Err(_) => path.to_string_lossy().into_owned(),
+    }
+}
+
+fn path_has_reparse_component(path: &Path) -> bool {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        if is_reparse_path(&current) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_trailing_dot_or_space_component(path: &str) -> bool {
+    path.split(['\\', '/']).any(|segment| {
+        !segment.is_empty()
+            && (segment.ends_with('.') || segment.ends_with(' '))
+            && segment != "."
+            && segment != ".."
+    })
+}
+
 pub fn validate_permitted_path(
     path: &str,
     restricted_roots: &[String],
@@ -378,9 +410,40 @@ pub fn validate_permitted_path(
             "permitted directories must not contain parent traversal",
         ));
     }
+    if has_trailing_dot_or_space_component(trimmed) {
+        return Err(SandboxError::policy(
+            "permitted directories must not contain trailing dots or spaces",
+        ));
+    }
     if grant_covers_restricted(trimmed, restricted_roots) {
         return Err(SandboxError::policy(
             "permitted directory is restricted or covers a restricted root",
+        ));
+    }
+    let path_ref = Path::new(trimmed);
+    if path_has_reparse_component(path_ref) {
+        return Err(SandboxError::policy(
+            "permitted directory must not contain reparse points, junctions, or symlinks",
+        ));
+    }
+    let metadata = fs::symlink_metadata(path_ref).map_err(|error| {
+        SandboxError::invalid(format!(
+            "permitted directory does not exist or is inaccessible: {error}"
+        ))
+    })?;
+    if !metadata.is_dir() {
+        return Err(SandboxError::invalid(
+            "permitted directory must be a real directory",
+        ));
+    }
+    let canonical = canonical_path_string(path_ref);
+    let mut expanded_roots: Vec<String> = restricted_roots.to_vec();
+    for root in restricted_roots {
+        expanded_roots.push(canonical_path_string(Path::new(root)));
+    }
+    if grant_covers_restricted(&canonical, &expanded_roots) {
+        return Err(SandboxError::policy(
+            "permitted directory resolves to a restricted location",
         ));
     }
     Ok(())
@@ -751,6 +814,62 @@ pub fn revoke_permitted_read_grant(path: &str, package_sid: &str) -> Result<(), 
     modify_permitted_dacl(path_ref, package_sid, true)
 }
 
+pub fn store_acl_plan(path: &Path) -> AclPlan {
+    AclPlan {
+        path: path.to_path_buf(),
+        owner_sid: Some(SYSTEM_SID.to_string()),
+        protected: true,
+        entries: vec![
+            AclEntry {
+                principal: SYSTEM_SID.to_string(),
+                rights: AclRights::FullControl,
+                inheritance: AclInheritance::ContainerAndObject,
+            },
+            AclEntry {
+                principal: ADMINISTRATORS_SID.to_string(),
+                rights: AclRights::FullControl,
+                inheritance: AclInheritance::ContainerAndObject,
+            },
+        ],
+        low_integrity: false,
+    }
+}
+
+/// Applies a protected SYSTEM + Administrators DACL to the store and its subdirectories.
+pub fn secure_store_directories(store: &Store) -> Result<(), SandboxError> {
+    store
+        .ensure_layout()
+        .map_err(|error| SandboxError::internal(format!("cannot create store layout: {error}")))?;
+    for path in [
+        store.root().to_path_buf(),
+        store.root().join("state"),
+        store.root().join("logs"),
+        store.root().join("sandboxes"),
+    ] {
+        apply_sddl_plan(&store_acl_plan(&path))?;
+    }
+    // Existing files at the store root and inside state/logs must not keep inherited ACLs.
+    for directory in [
+        store.root().to_path_buf(),
+        store.root().join("state"),
+        store.root().join("logs"),
+    ] {
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.is_file() {
+                apply_sddl_plan(&store_acl_plan(&path))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------- AppContainer profile and sandbox preparation ----------
 
 struct ImpersonationGuard;
@@ -823,7 +942,7 @@ pub(crate) fn string_sid_to_psid(
     Ok(pointer)
 }
 
-fn capability_sids(
+pub(crate) fn capability_sids(
     capabilities: &[String],
 ) -> Result<Vec<windows_sys::Win32::Security::PSID>, SandboxError> {
     use windows_sys::Win32::Foundation::LocalFree;
@@ -1055,6 +1174,8 @@ pub struct SandboxMetadata {
     pub appcontainer_name: String,
     pub package_sid: String,
     pub package_root: String,
+    #[serde(default)]
+    pub granted_paths: Vec<String>,
 }
 
 pub fn write_sandbox_metadata(
@@ -1124,6 +1245,7 @@ pub fn prepare_sandbox(
         appcontainer_name: appcontainer.name.clone(),
         package_sid: appcontainer.package_sid.clone(),
         package_root: appcontainer.folder.to_string_lossy().into_owned(),
+        granted_paths: Vec::new(),
     };
     write_sandbox_metadata(store, &profile_guid, &metadata)?;
     Ok(SandboxStorage {
@@ -1241,7 +1363,13 @@ pub enum CleanupStep {
     DeleteWindowsUser,
 }
 
-pub fn cleanup_steps(mode: CleanupMode, identity_mode: Option<IdentityMode>) -> Vec<CleanupStep> {
+pub fn cleanup_steps(
+    mode: CleanupMode,
+    identity_mode: Option<IdentityMode>,
+    has_dedicated_account: bool,
+    delete_user: bool,
+) -> Vec<CleanupStep> {
+    let _ = identity_mode;
     let mut steps = vec![
         CleanupStep::TerminateProcessTree,
         CleanupStep::StopRegistryBroker,
@@ -1250,9 +1378,9 @@ pub fn cleanup_steps(mode: CleanupMode, identity_mode: Option<IdentityMode>) -> 
         CleanupStep::DeletePackageFolder,
         CleanupStep::DeleteAppContainerProfile,
     ];
-    if identity_mode == Some(IdentityMode::DedicatedUser) {
+    if has_dedicated_account {
         steps.push(CleanupStep::DeleteDedicatedUserProfile);
-        if mode == CleanupMode::Delete {
+        if mode == CleanupMode::Delete && delete_user {
             steps.push(CleanupStep::DeleteWindowsUser);
         }
     }
@@ -1289,49 +1417,6 @@ where
     report.success = true;
     report.cleanup_required = false;
     report
-}
-
-/// Removes sandbox storage, metadata, AppContainer profile, and (for Dedicated) user data.
-pub fn remove_sandbox_data(
-    store: &Store,
-    profile: &Profile,
-    mode: CleanupMode,
-) -> Result<(), SandboxError> {
-    let profile_guid = normalize_profile_guid(profile);
-    let metadata = read_sandbox_metadata(store, &profile_guid)?;
-    let package_sid = metadata
-        .as_ref()
-        .map(|metadata| metadata.package_sid.clone());
-    if let Some(package_sid) = &package_sid {
-        for path in &profile.permitted_paths {
-            let _ = revoke_permitted_read_grant(path, package_sid);
-        }
-    }
-    if let Some(metadata) = &metadata
-        && !metadata.package_root.is_empty()
-    {
-        let folder = Path::new(&metadata.package_root);
-        if folder.is_dir() {
-            fs::remove_dir_all(folder).map_err(|error| {
-                SandboxError::internal(format!("cannot remove sandbox package folder: {error}"))
-            })?;
-        }
-    }
-    let metadata_root = store.sandbox_dir(&profile_guid);
-    if metadata_root.is_dir() {
-        fs::remove_dir_all(&metadata_root).map_err(|error| {
-            SandboxError::internal(format!("cannot remove sandbox metadata: {error}"))
-        })?;
-    }
-    delete_appcontainer_profile(&profile_guid)?;
-    if profile.identity_mode == Some(IdentityMode::DedicatedUser) {
-        let _ = crate::identity::delete_dedicated_profile(profile);
-        if mode == CleanupMode::Delete {
-            crate::identity::remove_dedicated_user(store, profile)
-                .map_err(|error| SandboxError::internal(error.message))?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1472,7 +1557,7 @@ mod tests {
 
     #[test]
     fn restricted_root_grants_are_rejected() {
-        let restricted = default_restricted_roots(r"C:\Users\owner", r"C:\Users");
+        let restricted = default_restricted_roots(r"C:\Users\owner", r"C:\Users\other");
         // Restricted locations themselves and anything inside them are rejected.
         for path in [
             r"C:\Users\owner\AppData",
@@ -1500,9 +1585,22 @@ mod tests {
             );
         }
         // Approved read-only app/data directories outside restricted roots are accepted.
-        for path in [r"C:\Program Files\Vendor\Shared", r"D:\Shared\Docs"] {
-            validate_permitted_path(path, &restricted).unwrap();
-        }
+        let temp = TempDir::new("permitted");
+        let allowed = temp.0.join("vendor").join("shared");
+        fs::create_dir_all(&allowed).unwrap();
+        let allowed_text = allowed.to_string_lossy().into_owned();
+        validate_permitted_path(&allowed_text, &restricted).unwrap();
+        let trailing = format!("{}/", allowed.to_string_lossy());
+        validate_permitted_path(&trailing, &restricted).unwrap();
+        let file = temp.0.join("not-a-directory.txt");
+        fs::write(&file, b"x").unwrap();
+        assert!(validate_permitted_path(&file.to_string_lossy(), &restricted).is_err());
+        let missing = temp.0.join("missing");
+        assert!(validate_permitted_path(&missing.to_string_lossy(), &restricted).is_err());
+        assert!(
+            validate_permitted_path(&format!("{}.", temp.0.join("dot").display()), &restricted)
+                .is_err()
+        );
         // Relative and UNC paths are never permitted.
         assert!(validate_permitted_path(r"Shared\Docs", &restricted).is_err());
         assert!(validate_permitted_path(r"\\server\share", &restricted).is_err());
@@ -1513,16 +1611,12 @@ mod tests {
 
         // Launch-time verification fails closed for any restricted grant.
         let grants = vec![
-            r"C:\Program Files\Vendor\Shared".to_string(),
+            allowed_text.clone(),
             r"C:\Users\owner\Documents".to_string(),
         ];
         let error = validate_no_restricted_grants(&grants, &restricted).unwrap_err();
         assert_eq!(error.code, ErrorCode::PolicyFailed);
-        validate_no_restricted_grants(
-            &[r"C:\Program Files\Vendor\Shared".to_string()],
-            &restricted,
-        )
-        .unwrap();
+        validate_no_restricted_grants(&[allowed_text], &restricted).unwrap();
     }
 
     #[test]
@@ -1707,14 +1801,23 @@ mod tests {
 
     #[test]
     fn reset_and_delete_step_lists_and_rollback() {
-        let reset_dedicated = cleanup_steps(CleanupMode::Reset, Some(IdentityMode::DedicatedUser));
+        let reset_dedicated = cleanup_steps(
+            CleanupMode::Reset,
+            Some(IdentityMode::DedicatedUser),
+            true,
+            false,
+        );
         assert!(reset_dedicated.contains(&CleanupStep::DeleteDedicatedUserProfile));
         assert!(!reset_dedicated.contains(&CleanupStep::DeleteWindowsUser));
         assert!(reset_dedicated.contains(&CleanupStep::DeleteRegistryHive));
         assert!(reset_dedicated.contains(&CleanupStep::DeletePackageFolder));
 
-        let delete_dedicated =
-            cleanup_steps(CleanupMode::Delete, Some(IdentityMode::DedicatedUser));
+        let delete_dedicated = cleanup_steps(
+            CleanupMode::Delete,
+            Some(IdentityMode::DedicatedUser),
+            true,
+            true,
+        );
         assert!(delete_dedicated.contains(&CleanupStep::DeleteWindowsUser));
         assert!(delete_dedicated.windows(2).any(|pair| pair
             == [
@@ -1722,7 +1825,32 @@ mod tests {
                 CleanupStep::DeleteWindowsUser
             ]));
 
-        let shared = cleanup_steps(CleanupMode::Delete, Some(IdentityMode::ExistingUser));
+        // Delete without the explicit delete_user request preserves the Windows user.
+        let delete_keep_user = cleanup_steps(
+            CleanupMode::Delete,
+            Some(IdentityMode::DedicatedUser),
+            true,
+            false,
+        );
+        assert!(!delete_keep_user.contains(&CleanupStep::DeleteWindowsUser));
+        assert!(delete_keep_user.contains(&CleanupStep::DeleteDedicatedUserProfile));
+
+        // No dedicated account provisioned: no dedicated profile removal or user deletion.
+        let reset_shared = cleanup_steps(
+            CleanupMode::Reset,
+            Some(IdentityMode::ExistingUser),
+            false,
+            false,
+        );
+        assert!(!reset_shared.contains(&CleanupStep::DeleteDedicatedUserProfile));
+        assert!(!reset_shared.contains(&CleanupStep::DeleteWindowsUser));
+
+        let shared = cleanup_steps(
+            CleanupMode::Delete,
+            Some(IdentityMode::ExistingUser),
+            false,
+            true,
+        );
         assert!(!shared.contains(&CleanupStep::DeleteWindowsUser));
         assert!(!shared.contains(&CleanupStep::DeleteDedicatedUserProfile));
         assert!(shared.contains(&CleanupStep::DeleteAppContainerProfile));

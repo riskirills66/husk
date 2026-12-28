@@ -120,6 +120,13 @@ impl AppLockMachine {
         self.session_available = true;
     }
 
+    /// Synchronizes the machine with an externally recorded Locked state (lock/terminate/UI).
+    pub fn force_locked(&mut self) {
+        self.state = LockState::Locked;
+        self.active = false;
+        self.baseline_tick_ms = None;
+    }
+
     /// Samples the idle timer once per second while that sandbox desktop is active and unlocked.
     pub fn tick(&mut self, now_tick_ms: u64, last_input_tick_ms: u64) -> TickOutcome {
         if self.state == LockState::Locked
@@ -317,6 +324,7 @@ mod tests {
                 appcontainer_sid: None,
                 desktop_name: "HuskSandbox-g-1".into(),
                 applock_idle_timeout_ms: 300_000,
+                applock_enabled: true,
                 state,
                 terminal_status: None,
             },

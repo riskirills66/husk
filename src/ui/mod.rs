@@ -110,7 +110,7 @@ pub struct ProfileForm {
     pub launch_mode: Option<LaunchMode>,
     pub identity_mode: Option<IdentityMode>,
     pub network_policy: NetworkPolicy,
-    pub network_endpoints: Vec<EndpointRule>,
+    pub network_endpoints_text: String,
     pub permitted_paths_text: String,
     pub applock_enabled: bool,
     pub idle_timeout_minutes: u32,
@@ -138,7 +138,7 @@ impl ProfileForm {
             launch_mode: None,
             identity_mode: None,
             network_policy: NetworkPolicy::Allow,
-            network_endpoints: Vec::new(),
+            network_endpoints_text: String::new(),
             permitted_paths_text: String::new(),
             applock_enabled: true,
             idle_timeout_minutes: 5,
@@ -168,7 +168,22 @@ impl ProfileForm {
             launch_mode: Some(profile.launch_mode),
             identity_mode: profile.identity_mode,
             network_policy: profile.network_policy,
-            network_endpoints: profile.network_endpoints.clone(),
+            network_endpoints_text: profile
+                .network_endpoints
+                .iter()
+                .map(|rule| {
+                    format!(
+                        "{},{},{}",
+                        match rule.protocol {
+                            crate::model::TransportProtocol::Tcp => "tcp",
+                            crate::model::TransportProtocol::Udp => "udp",
+                        },
+                        rule.remote,
+                        rule.port
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
             permitted_paths_text: profile.permitted_paths.join("\n"),
             applock_enabled: profile.applock.enabled,
             idle_timeout_minutes: (profile.applock.idle_timeout_ms / 60_000) as u32,
@@ -220,6 +235,59 @@ impl ProfileForm {
             .collect()
     }
 
+    /// Parses endpoint lines formatted as `protocol,address/port` (`tcp` or `udp`).
+    pub fn network_endpoints(&self) -> Result<Vec<EndpointRule>, Vec<String>> {
+        let mut rules = Vec::new();
+        let mut errors = Vec::new();
+        for (index, line) in self.network_endpoints_text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+            if parts.len() != 3 {
+                errors.push(format!(
+                    "Network endpoint line {} must be protocol,address,port.",
+                    index + 1
+                ));
+                continue;
+            }
+            let protocol = match parts[0].to_ascii_lowercase().as_str() {
+                "tcp" => crate::model::TransportProtocol::Tcp,
+                "udp" => crate::model::TransportProtocol::Udp,
+                _ => {
+                    errors.push(format!(
+                        "Network endpoint line {} protocol must be tcp or udp.",
+                        index + 1
+                    ));
+                    continue;
+                }
+            };
+            let Ok(port) = parts[2].parse::<u16>() else {
+                errors.push(format!(
+                    "Network endpoint line {} port must be 1-65535.",
+                    index + 1
+                ));
+                continue;
+            };
+            let rule = EndpointRule {
+                protocol,
+                remote: parts[1].to_string(),
+                port,
+            };
+            if let Err(message) = rule.validate() {
+                errors.push(format!("Network endpoint line {}: {message}", index + 1));
+                continue;
+            }
+            rules.push(rule);
+        }
+        if errors.is_empty() {
+            Ok(rules)
+        } else {
+            Err(errors)
+        }
+    }
+
     /// Validation rules mirrored by the Save button state.
     pub fn validate(&self) -> Result<Profile, Vec<String>> {
         let mut errors = Vec::new();
@@ -250,6 +318,13 @@ impl ProfileForm {
         if self.applock_enabled && self.idle_timeout_minutes == 0 {
             errors.push("Idle timeout must be at least 1 minute.".to_string());
         }
+        let network_endpoints = match self.network_endpoints() {
+            Ok(endpoints) => endpoints,
+            Err(endpoint_errors) => {
+                errors.extend(endpoint_errors);
+                Vec::new()
+            }
+        };
         if !errors.is_empty() {
             return Err(errors);
         }
@@ -264,7 +339,7 @@ impl ProfileForm {
             identity_mode,
             permitted_paths: self.permitted_paths(),
             network_policy: self.network_policy,
-            network_endpoints: self.network_endpoints.clone(),
+            network_endpoints,
             applock: AppLockConfig {
                 enabled: self.applock_enabled,
                 idle_timeout_ms: u64::from(self.idle_timeout_minutes) * 60_000,
@@ -801,6 +876,35 @@ mod tests {
         let mut no_mode = valid_isolated_form();
         no_mode.launch_mode = None;
         assert!(!no_mode.save_enabled());
+
+        // Network endpoints parse from text, validate, and round-trip.
+        let mut endpoint_form = valid_isolated_form();
+        endpoint_form.network_endpoints_text = "tcp,10.0.0.0/8,443\nudp,192.168.1.10,53".into();
+        let endpoint_profile = endpoint_form.validate().unwrap();
+        assert_eq!(endpoint_profile.network_endpoints.len(), 2);
+        assert_eq!(endpoint_profile.network_endpoints[0].remote, "10.0.0.0/8");
+        assert_eq!(endpoint_profile.network_endpoints[0].port, 443);
+        assert_eq!(
+            ProfileForm::from_profile(&endpoint_profile).network_endpoints_text,
+            "tcp,10.0.0.0/8,443\nudp,192.168.1.10,53"
+        );
+        for bad in [
+            "tcp,10.0.0.1,0",
+            "icmp,10.0.0.1,443",
+            "tcp,not-an-address,443",
+            "tcp,10.0.0.1",
+        ] {
+            let mut invalid = valid_isolated_form();
+            invalid.network_endpoints_text = bad.into();
+            assert!(!invalid.save_enabled(), "endpoint text should fail: {bad}");
+            assert!(
+                invalid
+                    .validate()
+                    .unwrap_err()
+                    .iter()
+                    .any(|message| message.contains("Network endpoint"))
+            );
+        }
     }
 
     #[test]

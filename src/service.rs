@@ -78,9 +78,30 @@ pub struct ClientIdentity {
     pub session_id: u32,
 }
 
-/// Only the designated owner SID, a non-AppContainer token, and the installed UI image may use
-/// the management pipe.
+/// Installed UI image path: `husk.exe` beside the running service binary.
+pub fn installed_ui_path() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|executable| {
+            executable
+                .parent()
+                .map(|directory| directory.join("husk.exe"))
+        })
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Only the designated owner SID, a non-AppContainer token, and the canonical installed UI
+/// image may use the management pipe.
 pub fn authorize_client(owner_sid: &str, client: &ClientIdentity) -> Result<(), ServiceError> {
+    authorize_client_against(owner_sid, client, &installed_ui_path())
+}
+
+pub fn authorize_client_against(
+    owner_sid: &str,
+    client: &ClientIdentity,
+    installed_ui_path: &str,
+) -> Result<(), ServiceError> {
     if client.is_appcontainer {
         return Err(ServiceError::new(
             ErrorCode::PolicyFailed,
@@ -92,7 +113,7 @@ pub fn authorize_client(owner_sid: &str, client: &ClientIdentity) -> Result<(), 
             "client is not the designated owner",
         ));
     }
-    if !is_ui_image(&client.image_path) {
+    if !is_installed_ui_image(&client.image_path, installed_ui_path) {
         return Err(ServiceError::new(
             ErrorCode::PolicyFailed,
             "client image is not the installed husk UI",
@@ -101,19 +122,25 @@ pub fn authorize_client(owner_sid: &str, client: &ClientIdentity) -> Result<(), 
     Ok(())
 }
 
-fn is_ui_image(image_path: &str) -> bool {
-    let trimmed = image_path.trim();
-    if trimmed.is_empty() {
+fn is_installed_ui_image(image_path: &str, installed_ui_path: &str) -> bool {
+    let client = image_path.trim();
+    let installed = installed_ui_path.trim();
+    if client.is_empty() || installed.is_empty() {
         return false;
     }
-    let path = std::path::Path::new(trimmed);
-    if !path.is_absolute() {
+    if !std::path::Path::new(client).is_absolute() || !std::path::Path::new(installed).is_absolute()
+    {
         return false;
     }
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .map(|name| name.eq_ignore_ascii_case("husk.exe"))
-        .unwrap_or(false)
+    match (
+        std::fs::canonicalize(client),
+        std::fs::canonicalize(installed),
+    ) {
+        (Ok(client_path), Ok(installed_path)) => client_path
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&installed_path.to_string_lossy()),
+        _ => false,
+    }
 }
 
 /// Validates a string SID before it is interpolated into SDDL.
@@ -588,6 +615,65 @@ pub enum UiOutgoing {
     Event(crate::ipc::Event),
 }
 
+/// Duplex session-host connection with response routing and unsolicited hotkey requests.
+pub struct SessionConn {
+    writer: Mutex<PipeStream>,
+    pending: Mutex<HashMap<u64, mpsc::Sender<Response>>>,
+    next_id: AtomicU64,
+}
+
+impl SessionConn {
+    fn new(stream: PipeStream) -> io::Result<Arc<Self>> {
+        let writer = stream.try_clone()?;
+        Ok(Arc::new(Self {
+            writer: Mutex::new(writer),
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+        }))
+    }
+
+    fn send_command(&self, method: &str, params: Value) -> Result<Value, ServiceError> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (sender, receiver) = mpsc::channel();
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .map_err(|_| ServiceError::internal("session response map lock poisoned"))?;
+            pending.insert(id, sender);
+        }
+        let request = Request::new(id, method, params);
+        {
+            let mut writer = self
+                .writer
+                .lock()
+                .map_err(|_| ServiceError::internal("session pipe writer lock poisoned"))?;
+            ipc::write_frame(&mut *writer, &request).map_err(|error| {
+                ServiceError::new(ErrorCode::SessionUnavailable, error.to_string())
+            })?;
+        }
+        match receiver.recv_timeout(std::time::Duration::from_secs(15)) {
+            Ok(response) if response.ok => Ok(response.result.unwrap_or(Value::Null)),
+            Ok(response) => {
+                let (code, message) = response
+                    .error
+                    .map(|error| (error.code, error.message))
+                    .unwrap_or((ErrorCode::Internal, "session host returned an error".into()));
+                Err(ServiceError::new(code, message))
+            }
+            Err(_) => {
+                if let Ok(mut pending) = self.pending.lock() {
+                    pending.remove(&id);
+                }
+                Err(ServiceError::new(
+                    ErrorCode::SessionUnavailable,
+                    "session host did not respond",
+                ))
+            }
+        }
+    }
+}
+
 /// Shared in-memory service state.
 pub struct ServiceCore {
     pub owner_sid: String,
@@ -598,8 +684,9 @@ pub struct ServiceCore {
     pub config: Config,
     pub instances: Vec<Instance>,
     pub processes: HashMap<String, LaunchedProcess>,
-    #[cfg(windows)]
-    pub session_hosts: HashMap<u32, PipeStream>,
+    pub session_hosts: HashMap<u32, Arc<SessionConn>>,
+    pub connections: HashMap<u64, ClientIdentity>,
+    pub applock: HashMap<String, applock::AppLockMachine>,
     session_nonces: HashMap<u32, String>,
     ui_senders: HashMap<u64, mpsc::Sender<UiOutgoing>>,
     event_version: u64,
@@ -654,8 +741,9 @@ impl ServiceCore {
             config,
             instances,
             processes: HashMap::new(),
-            #[cfg(windows)]
             session_hosts: HashMap::new(),
+            connections: HashMap::new(),
+            applock: HashMap::new(),
             session_nonces: HashMap::new(),
             ui_senders: HashMap::new(),
             event_version: 0,
@@ -723,11 +811,11 @@ impl ServiceCore {
                 self.handle_set_permitted_paths(connection_id, request, now_ms)
             }
             "set_network" => self.handle_set_network(connection_id, request, now_ms),
-            "launch" => self.handle_launch(request),
-            "terminate" => self.handle_terminate(request),
-            "lock" => self.handle_lock(request),
-            "unlock" => self.handle_unlock(request, now_ms),
-            "switch" => self.handle_switch(request),
+            "launch" => self.handle_launch(connection_id, request),
+            "terminate" => self.handle_terminate(connection_id, request),
+            "lock" => self.handle_lock(connection_id, request),
+            "unlock" => self.handle_unlock(connection_id, request, now_ms),
+            "switch" => self.handle_switch(connection_id, request),
             "vfs_list" => self.handle_vfs_list(connection_id, request, now_ms),
             "vfs_import" => self.handle_vfs_import(connection_id, request, now_ms),
             "vfs_delete" => self.handle_vfs_delete(connection_id, request, now_ms),
@@ -947,6 +1035,83 @@ impl ServiceCore {
         self.record_audit(event)
     }
 
+    fn restricted_roots_for_service() -> Vec<String> {
+        crate::sandbox::default_restricted_roots(r"C:\Users\default", r"C:\Users")
+    }
+
+    fn validate_permitted_paths_list(paths: &[String]) -> Result<(), ServiceError> {
+        let restricted = Self::restricted_roots_for_service();
+        for path in paths {
+            crate::sandbox::validate_permitted_path(path, &restricted)
+                .map_err(|error| ServiceError::new(error.code, error.message))?;
+        }
+        Ok(())
+    }
+
+    fn kept_grant_paths(profile: &Profile) -> Vec<String> {
+        let mut kept = profile.permitted_paths.clone();
+        if let Some(parent) = std::path::Path::new(&profile.executable).parent() {
+            kept.push(parent.to_string_lossy().into_owned());
+        }
+        for rule in &profile.helper_rules {
+            if let Some(path) = &rule.path
+                && let Some(parent) = std::path::Path::new(path).parent()
+            {
+                kept.push(parent.to_string_lossy().into_owned());
+            }
+        }
+        kept
+    }
+
+    fn provision_profile_identity(&self, profile: &mut Profile) -> Result<bool, ServiceError> {
+        if profile.is_isolated()
+            && profile.identity_mode == Some(IdentityMode::DedicatedUser)
+            && (profile.dedicated_user_name.is_none() || profile.dedicated_user_sid.is_none())
+        {
+            crate::identity::provision_dedicated_user(&self.store, profile)
+                .map_err(|error| ServiceError::new(error.code, error.message))?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn revoke_stale_grants(
+        &self,
+        profile: &Profile,
+        keep_paths: &[String],
+    ) -> Result<(), ServiceError> {
+        let profile_guid = sandbox::normalize_profile_guid(profile);
+        let Some(mut metadata) = sandbox::read_sandbox_metadata(&self.store, &profile_guid)
+            .map_err(|error| ServiceError::new(error.code, error.message))?
+        else {
+            return Ok(());
+        };
+        let mut stale = Vec::new();
+        for granted in &metadata.granted_paths {
+            if !keep_paths
+                .iter()
+                .any(|keep| keep.eq_ignore_ascii_case(granted))
+            {
+                stale.push(granted.clone());
+            }
+        }
+        for path in &stale {
+            crate::sandbox::revoke_permitted_read_grant(path, &metadata.package_sid)
+                .map_err(|error| ServiceError::new(error.code, error.message))?;
+        }
+        if !stale.is_empty() {
+            metadata.granted_paths.retain(|granted| {
+                keep_paths
+                    .iter()
+                    .any(|keep| keep.eq_ignore_ascii_case(granted))
+            });
+            sandbox::write_sandbox_metadata(&self.store, &profile_guid, &metadata)
+                .map_err(|error| ServiceError::new(error.code, error.message))?;
+        }
+        Ok(())
+    }
+
     fn handle_add_profile(
         &mut self,
         connection_id: u64,
@@ -972,14 +1137,19 @@ impl ServiceCore {
                 Err(error) => return Self::error_response(request.id, error),
             }
         }
-        if profile.sandbox_guid.is_none() {
-            match new_guid() {
-                Ok(guid) => profile.sandbox_guid = Some(guid),
-                Err(error) => return Self::error_response(request.id, error),
-            }
+        // Server owns the sandbox GUID and dedicated identity fields on registration.
+        match new_guid() {
+            Ok(guid) => profile.sandbox_guid = Some(guid),
+            Err(error) => return Self::error_response(request.id, error),
         }
+        profile.dedicated_user_name = None;
+        profile.dedicated_user_sid = None;
+        profile.cleanup_required = false;
         if let Err(message) = profile.validate() {
             return Response::error(request.id, ErrorCode::Invalid, message);
+        }
+        if let Err(error) = Self::validate_permitted_paths_list(&profile.permitted_paths) {
+            return Self::error_response(request.id, error);
         }
         if self
             .config
@@ -989,12 +1159,34 @@ impl ServiceCore {
         {
             return Response::error(request.id, ErrorCode::Conflict, "profile already exists");
         }
+        if let Some(guid) = &profile.sandbox_guid
+            && self.config.profiles.iter().any(|item| {
+                item.sandbox_guid
+                    .as_deref()
+                    .map(|existing| existing.eq_ignore_ascii_case(guid))
+                    .unwrap_or(false)
+            })
+        {
+            return Response::error(
+                request.id,
+                ErrorCode::Conflict,
+                "sandbox GUID is already in use",
+            );
+        }
+        let newly_provisioned = match self.provision_profile_identity(&mut profile) {
+            Ok(provisioned) => provisioned,
+            Err(error) => return Self::error_response(request.id, error),
+        };
         let id = profile.id.clone();
         self.config.profiles.push(profile.clone());
         let event = AuditEvent::new(AuditEventKind::ProfileChange, self.owner_sid.clone(), "ok")
             .profile(id)
             .detail("profile added");
         if let Err(error) = self.persist_config(event) {
+            self.config.profiles.pop();
+            if newly_provisioned {
+                let _ = crate::identity::remove_dedicated_user(&self.store, &profile);
+            }
             return Self::error_response(request.id, error);
         }
         Response::ok(request.id, json!({"profile": profile}))
@@ -1009,7 +1201,7 @@ impl ServiceCore {
         if let Err(error) = self.grants.check(connection_id, now_ms) {
             return Self::error_response(request.id, error);
         }
-        let profile: Profile = match request
+        let mut profile: Profile = match request
             .params
             .get("profile")
             .cloned()
@@ -1025,9 +1217,6 @@ impl ServiceCore {
                 );
             }
         };
-        if let Err(message) = profile.validate() {
-            return Response::error(request.id, ErrorCode::Invalid, message);
-        }
         let Some(index) = self
             .config
             .profiles
@@ -1036,19 +1225,44 @@ impl ServiceCore {
         else {
             return Response::error(request.id, ErrorCode::NotFound, "profile not found");
         };
-        let existing = &self.config.profiles[index];
-        if existing.identity_mode != profile.identity_mode
-            && self
-                .instances
-                .iter()
-                .any(|instance| instance.record.profile_id == profile.id)
-        {
-            return Response::error(
-                request.id,
-                ErrorCode::Conflict,
-                "identity mode cannot change while the sandbox instance exists",
-            );
+        let existing = self.config.profiles[index].clone();
+        // Preserve server-owned immutable fields.
+        profile.id = existing.id.clone();
+        profile.sandbox_guid = existing.sandbox_guid.clone();
+        profile.dedicated_user_name = existing.dedicated_user_name.clone();
+        profile.dedicated_user_sid = existing.dedicated_user_sid.clone();
+        profile.cleanup_required = existing.cleanup_required;
+        if let Err(message) = profile.validate() {
+            return Response::error(request.id, ErrorCode::Invalid, message);
         }
+        if let Err(error) = Self::validate_permitted_paths_list(&profile.permitted_paths) {
+            return Self::error_response(request.id, error);
+        }
+        let identity_changed = existing.identity_mode != profile.identity_mode;
+        let instance_exists = self
+            .instances
+            .iter()
+            .any(|instance| instance.record.profile_id == profile.id);
+        if identity_changed && profile.is_isolated() {
+            let Some(requested_mode) = profile.identity_mode else {
+                return Response::error(
+                    request.id,
+                    ErrorCode::Invalid,
+                    "isolated profile requires an identity mode",
+                );
+            };
+            if let Err(error) = crate::identity::validate_identity_change(
+                existing.identity_mode,
+                requested_mode,
+                instance_exists,
+            ) {
+                return Response::error(request.id, error.code, error.message);
+            }
+        }
+        let newly_provisioned = match self.provision_profile_identity(&mut profile) {
+            Ok(provisioned) => provisioned,
+            Err(error) => return Self::error_response(request.id, error),
+        };
         let id = profile.id.clone();
         self.config.profiles[index] = profile.clone();
         let mut marked_restart = false;
@@ -1059,12 +1273,37 @@ impl ServiceCore {
             }
         }
         if marked_restart && let Err(error) = self.save_instances() {
+            self.config.profiles[index] = existing;
+            if newly_provisioned {
+                let _ = crate::identity::remove_dedicated_user(&self.store, &profile);
+            }
             return Self::error_response(request.id, error);
         }
         let event = AuditEvent::new(AuditEventKind::ProfileChange, self.owner_sid.clone(), "ok")
-            .profile(id)
+            .profile(id.clone())
             .detail("profile updated");
         if let Err(error) = self.persist_config(event) {
+            self.config.profiles[index] = existing;
+            if newly_provisioned {
+                let _ = crate::identity::remove_dedicated_user(&self.store, &profile);
+            }
+            return Self::error_response(request.id, error);
+        }
+        if identity_changed && let Some(mode) = profile.identity_mode {
+            let event =
+                AuditEvent::new(AuditEventKind::IdentityChange, self.owner_sid.clone(), "ok")
+                    .profile(id.clone())
+                    .detail(format!("identity mode set to {}", mode.label()));
+            if let Err(error) = self.record_audit(event) {
+                return Self::error_response(request.id, error);
+            }
+        }
+        let keep_paths = Self::kept_grant_paths(&profile);
+        if let Err(error) = self.revoke_stale_grants(&profile, &keep_paths) {
+            if let Some(stored) = self.config.profiles.get_mut(index) {
+                stored.cleanup_required = true;
+            }
+            let _ = self.store.save_config(&self.config);
             return Self::error_response(request.id, error);
         }
         Response::ok(request.id, json!({"profile": profile}))
@@ -1090,17 +1329,22 @@ impl ServiceCore {
         else {
             return Response::error(request.id, ErrorCode::NotFound, "profile not found");
         };
-        if self.config.profiles[index].is_isolated()
-            && self
-                .instances
-                .iter()
-                .any(|instance| instance.record.profile_id == profile_id)
+        if self
+            .instances
+            .iter()
+            .any(|instance| instance.record.profile_id == profile_id)
         {
             return Response::error(
                 request.id,
                 ErrorCode::Conflict,
-                "terminate the sandbox before removing its profile",
+                "terminate the profile before removing it",
             );
+        }
+        let profile = self.config.profiles[index].clone();
+        if profile.is_isolated()
+            && let Err(error) = self.perform_sandbox_cleanup(index, CleanupMode::Delete, true)
+        {
+            return Self::error_response(request.id, error);
         }
         let removed = self.config.profiles.remove(index);
         self.config.removed_profiles.push(RemovedProfile {
@@ -1167,18 +1411,27 @@ impl ServiceCore {
         ) {
             return Response::error(request.id, error.code, error.message);
         }
-        self.config.profiles[index].identity_mode = Some(identity_mode);
+        let mut profile = self.config.profiles[index].clone();
+        profile.identity_mode = Some(identity_mode);
+        let newly_provisioned = match self.provision_profile_identity(&mut profile) {
+            Ok(provisioned) => provisioned,
+            Err(error) => return Self::error_response(request.id, error),
+        };
+        self.config.profiles[index] = profile;
         let profile = self.config.profiles[index].clone();
         let event = AuditEvent::new(AuditEventKind::IdentityChange, self.owner_sid.clone(), "ok")
             .profile(profile_id)
             .detail(format!("identity mode set to {}", identity_mode.label()));
         if let Err(error) = self.persist_config(event) {
+            if newly_provisioned {
+                let _ = crate::identity::remove_dedicated_user(&self.store, &profile);
+            }
             return Self::error_response(request.id, error);
         }
         Response::ok(request.id, json!({"profile": profile}))
     }
 
-    fn handle_lock(&mut self, request: &Request) -> Response {
+    fn handle_lock(&mut self, connection_id: u64, request: &Request) -> Response {
         let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
             return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
         };
@@ -1192,6 +1445,13 @@ impl ServiceCore {
                 "AppLock applies only to isolated profiles",
             );
         }
+        if !profile.applock.enabled {
+            return Response::error(
+                request.id,
+                ErrorCode::Invalid,
+                "AppLock is disabled for this profile",
+            );
+        }
         let Some(index) = self
             .instances
             .iter()
@@ -1203,41 +1463,16 @@ impl ServiceCore {
                 "no running sandbox for profile",
             );
         };
-        if self.instances[index].record.state == InstanceState::Locked {
-            return Response::ok(request.id, json!({"ok": true}));
-        }
-        self.instances[index].record.state = InstanceState::Locked;
-        let session_id = self.instances[index].record.session_id;
-        let pid = self.instances[index].record.pid;
-        if let Err(error) = self.save_instances() {
+        if let Err(error) = self.require_instance_session(connection_id, &self.instances[index]) {
             return Self::error_response(request.id, error);
         }
-        let switched = self.send_session_command(session_id, "switch_default", json!({}));
-        if let Err(error) = switched {
-            let event = applock::lock_audit_event(
-                &self.owner_sid,
-                profile_id,
-                session_id,
-                pid,
-                None,
-                "failed",
-            );
-            let _ = self.record_audit(event);
-            return Self::error_response(request.id, error);
+        match self.lock_instance_at(index, None) {
+            Ok(()) => Response::ok(request.id, json!({"ok": true})),
+            Err(error) => Self::error_response(request.id, error),
         }
-        let event =
-            applock::lock_audit_event(&self.owner_sid, profile_id, session_id, pid, None, "ok");
-        if let Err(error) = self.record_audit(event) {
-            return Self::error_response(request.id, error);
-        }
-        self.broadcast_event(
-            crate::ipc::EVENT_LOCK_CHANGED,
-            applock::lock_changed_payload(profile_id, applock::LockState::Locked),
-        );
-        Response::ok(request.id, json!({"ok": true}))
     }
 
-    fn handle_unlock(&mut self, request: &Request, now_ms: u64) -> Response {
+    fn handle_unlock(&mut self, connection_id: u64, request: &Request, now_ms: u64) -> Response {
         let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
             return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
         };
@@ -1255,6 +1490,9 @@ impl ServiceCore {
                 "no running sandbox for profile",
             );
         };
+        if let Err(error) = self.require_instance_session(connection_id, &self.instances[index]) {
+            return Self::error_response(request.id, error);
+        }
         if self.instances[index].record.state != InstanceState::Locked {
             return Response::error(request.id, ErrorCode::Invalid, "the sandbox is not locked");
         }
@@ -1317,7 +1555,7 @@ impl ServiceCore {
         Response::ok(request.id, json!({"ok": true}))
     }
 
-    fn handle_switch(&mut self, request: &Request) -> Response {
+    fn handle_switch(&mut self, connection_id: u64, request: &Request) -> Response {
         let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
             return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
         };
@@ -1332,6 +1570,16 @@ impl ServiceCore {
                 "no running sandbox for profile",
             );
         };
+        if let Err(error) = self.require_instance_session(connection_id, &self.instances[index]) {
+            return Self::error_response(request.id, error);
+        }
+        if self.instances[index].record.launch_mode != crate::model::LaunchMode::Isolated {
+            return Response::error(
+                request.id,
+                ErrorCode::Invalid,
+                "switching applies only to isolated sandboxes",
+            );
+        }
         match self.instances[index].record.state {
             InstanceState::Locked => Response::error(
                 request.id,
@@ -1387,37 +1635,155 @@ impl ServiceCore {
         locked
     }
 
-    fn send_session_command(
+    pub(crate) fn send_session_command(
         &mut self,
         session_id: u32,
         method: &str,
         params: Value,
     ) -> Result<Value, ServiceError> {
-        let Some(stream) = self.session_hosts.get_mut(&session_id) else {
+        let Some(conn) = self.session_hosts.get(&session_id).cloned() else {
             return Err(ServiceError::new(
                 ErrorCode::SessionUnavailable,
                 "session host is unavailable",
             ));
         };
-        let request = Request::new(0, method, params);
-        ipc::write_frame(stream, &request)
-            .map_err(|error| ServiceError::new(ErrorCode::SessionUnavailable, error.to_string()))?;
-        let response: Option<Response> = ipc::read_frame(stream)
-            .map_err(|error| ServiceError::new(ErrorCode::SessionUnavailable, error.to_string()))?;
-        match response {
-            Some(response) if response.ok => Ok(response.result.unwrap_or(Value::Null)),
-            Some(response) => {
-                let (code, message) = response
-                    .error
-                    .map(|error| (error.code, error.message))
-                    .unwrap_or((ErrorCode::Internal, "session host returned an error".into()));
-                Err(ServiceError::new(code, message))
-            }
-            None => Err(ServiceError::new(
-                ErrorCode::SessionUnavailable,
-                "session host disconnected",
-            )),
+        conn.send_command(method, params)
+    }
+
+    fn client_session(&self, connection_id: u64) -> Option<u32> {
+        self.connections
+            .get(&connection_id)
+            .map(|client| client.session_id)
+    }
+
+    fn require_instance_session(
+        &self,
+        connection_id: u64,
+        instance: &Instance,
+    ) -> Result<(), ServiceError> {
+        if let Some(session_id) = self.client_session(connection_id)
+            && instance.record.session_id != session_id
+        {
+            return Err(ServiceError::auth_required(
+                "sandbox instance belongs to another session",
+            ));
         }
+        Ok(())
+    }
+
+    /// Locks the instance at `index`, switches to the default desktop and audits the event.
+    pub fn lock_instance_at(
+        &mut self,
+        index: usize,
+        idle_ms: Option<u64>,
+    ) -> Result<(), ServiceError> {
+        let Some(instance) = self.instances.get(index) else {
+            return Err(ServiceError::new(
+                ErrorCode::NotFound,
+                "no running sandbox for profile",
+            ));
+        };
+        if !instance.record.launch_mode.is_isolated() {
+            return Err(ServiceError::invalid(
+                "AppLock applies only to isolated profiles",
+            ));
+        }
+        if instance.record.state == InstanceState::Locked {
+            return Ok(());
+        }
+        let profile_id = instance.record.profile_id.clone();
+        let session_id = instance.record.session_id;
+        let pid = instance.record.pid;
+        self.instances[index].record.state = InstanceState::Locked;
+        self.save_instances()?;
+        if let Some(machine) = self.applock.get_mut(&profile_id) {
+            machine.force_locked();
+        }
+        let switched = self.send_session_command(session_id, "switch_default", json!({}));
+        if let Err(error) = switched {
+            let event = applock::lock_audit_event(
+                &self.owner_sid,
+                &profile_id,
+                session_id,
+                pid,
+                idle_ms,
+                "failed",
+            );
+            let _ = self.record_audit(event);
+            return Err(error);
+        }
+        let event =
+            applock::lock_audit_event(&self.owner_sid, &profile_id, session_id, pid, idle_ms, "ok");
+        self.record_audit(event)?;
+        self.broadcast_event(
+            crate::ipc::EVENT_LOCK_CHANGED,
+            applock::lock_changed_payload(&profile_id, applock::LockState::Locked),
+        );
+        Ok(())
+    }
+
+    /// Locks every running isolated instance of one session (disconnect/logoff/lock events).
+    pub fn lock_instances_for_session(&mut self, session_id: u32) -> usize {
+        let indexes: Vec<usize> = self
+            .instances
+            .iter()
+            .enumerate()
+            .filter(|(_, instance)| {
+                instance.record.session_id == session_id
+                    && instance.record.launch_mode.is_isolated()
+                    && instance.record.state == InstanceState::Running
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let mut locked = 0;
+        for index in indexes {
+            if self.lock_instance_at(index, None).is_ok() {
+                locked += 1;
+            }
+        }
+        if locked > 0 {
+            let event = AuditEvent::new(AuditEventKind::SessionLock, &self.owner_sid, "ok")
+                .session(session_id)
+                .detail(format!("{locked} instance(s) locked on session change"));
+            let _ = self.record_audit(event);
+        }
+        locked
+    }
+
+    /// Handles Ctrl+Alt+L / Ctrl+Alt+Home requests coming from the session host.
+    pub fn hotkey_lock(&mut self, profile_id: Option<&str>, home: bool) -> bool {
+        let target = profile_id
+            .and_then(|profile_id| {
+                self.instances.iter().position(|instance| {
+                    instance.record.profile_id == profile_id
+                        && instance.record.launch_mode.is_isolated()
+                        && instance.record.state == InstanceState::Running
+                })
+            })
+            .or_else(|| {
+                self.instances.iter().position(|instance| {
+                    instance.record.launch_mode.is_isolated()
+                        && instance.record.state == InstanceState::Running
+                })
+            });
+        let Some(index) = target else {
+            return false;
+        };
+        let enabled = self
+            .config
+            .find_profile(&self.instances[index].record.profile_id)
+            .map(|profile| profile.applock.enabled)
+            .unwrap_or(self.instances[index].record.applock_enabled);
+        if enabled {
+            return self.lock_instance_at(index, None).is_ok();
+        }
+        if home {
+            let profile_id = self.instances[index].record.profile_id.clone();
+            let session_id = self.instances[index].record.session_id;
+            let _ = self.send_session_command(session_id, "switch_default", json!({}));
+            let _ = profile_id;
+        }
+        false
     }
 
     fn mark_restart_required(&mut self, profile_id: &str) -> Result<(), ServiceError> {
@@ -1459,11 +1825,8 @@ impl ServiceCore {
             },
             None => Vec::new(),
         };
-        let restricted = crate::sandbox::default_restricted_roots(r"C:\Users\default", r"C:\Users");
-        for path in &paths {
-            if let Err(error) = crate::sandbox::validate_permitted_path(path, &restricted) {
-                return Response::error(request.id, error.code, error.message);
-            }
+        if let Err(error) = Self::validate_permitted_paths_list(&paths) {
+            return Self::error_response(request.id, error);
         }
         let Some(index) = self
             .config
@@ -1473,15 +1836,26 @@ impl ServiceCore {
         else {
             return Response::error(request.id, ErrorCode::NotFound, "profile not found");
         };
+        let previous_paths = self.config.profiles[index].permitted_paths.clone();
         self.config.profiles[index].permitted_paths = paths;
         let profile = self.config.profiles[index].clone();
         if let Err(error) = self.mark_restart_required(profile_id) {
+            self.config.profiles[index].permitted_paths = previous_paths;
             return Self::error_response(request.id, error);
         }
         let event = AuditEvent::new(AuditEventKind::ProfileChange, self.owner_sid.clone(), "ok")
             .profile(profile_id)
             .detail("permitted directories updated");
         if let Err(error) = self.persist_config(event) {
+            self.config.profiles[index].permitted_paths = previous_paths;
+            return Self::error_response(request.id, error);
+        }
+        let keep_paths = Self::kept_grant_paths(&profile);
+        if let Err(error) = self.revoke_stale_grants(&profile, &keep_paths) {
+            if let Some(stored) = self.config.profiles.get_mut(index) {
+                stored.cleanup_required = true;
+            }
+            let _ = self.store.save_config(&self.config);
             return Self::error_response(request.id, error);
         }
         Response::ok(request.id, json!({"profile": profile}))
@@ -1569,7 +1943,7 @@ impl ServiceCore {
         let _ = self.record_audit(event);
     }
 
-    fn handle_launch(&mut self, request: &Request) -> Response {
+    fn handle_launch(&mut self, connection_id: u64, request: &Request) -> Response {
         let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
             return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
         };
@@ -1581,13 +1955,25 @@ impl ServiceCore {
         else {
             return Response::error(request.id, ErrorCode::Invalid, "session_id is required");
         };
-        let mut profile = match self
-            .config
-            .profiles
-            .iter()
-            .find(|profile| profile.id == profile_id)
-        {
-            Some(profile) => profile.clone(),
+        match self.client_session(connection_id) {
+            Some(client_session) if client_session == session_id => {}
+            Some(_) => {
+                return Response::error(
+                    request.id,
+                    ErrorCode::SessionUnavailable,
+                    "launch session does not match the authenticated client session",
+                );
+            }
+            None => {
+                return Response::error(
+                    request.id,
+                    ErrorCode::AuthRequired,
+                    "launch requires an authenticated client session",
+                );
+            }
+        }
+        let profile = match self.config.find_profile(profile_id).cloned() {
+            Some(profile) => profile,
             None => return Response::error(request.id, ErrorCode::NotFound, "profile not found"),
         };
         if profile.cleanup_required {
@@ -1613,32 +1999,14 @@ impl ServiceCore {
         }
         if profile.launch_mode == crate::model::LaunchMode::Isolated
             && profile.identity_mode == Some(IdentityMode::DedicatedUser)
-            && profile.dedicated_user_sid.is_none()
+            && (profile.dedicated_user_sid.is_none() || profile.dedicated_user_name.is_none())
         {
-            match crate::identity::provision_dedicated_user(&self.store, &mut profile) {
-                Ok(_) => {
-                    if let Some(stored) = self
-                        .config
-                        .profiles
-                        .iter_mut()
-                        .find(|item| item.id == profile.id)
-                    {
-                        stored.dedicated_user_name = profile.dedicated_user_name.clone();
-                        stored.dedicated_user_sid = profile.dedicated_user_sid.clone();
-                    }
-                    if let Err(error) = self.store.save_config(&self.config) {
-                        let _ = crate::identity::remove_dedicated_user(&self.store, &profile);
-                        return Self::error_response(
-                            request.id,
-                            ServiceError::internal(error.to_string()),
-                        );
-                    }
-                }
-                Err(error) => {
-                    self.audit_policy_failure(profile_id, &error.message);
-                    return Response::error(request.id, error.code, error.message);
-                }
-            }
+            self.audit_policy_failure(profile_id, "dedicated user is not provisioned");
+            return Response::error(
+                request.id,
+                ErrorCode::IdentityFailed,
+                "dedicated user is not provisioned; update the profile to provision it",
+            );
         }
         let instance_number = self
             .instances
@@ -1668,37 +2036,91 @@ impl ServiceCore {
             }
         };
         let store = self.store.clone();
-        let mut on_desktop =
-            |desktop: &str, package_sid: &str| -> Result<(), launcher::LaunchError> {
-                self.send_session_command(
-                    session_id,
-                    "create_desktop",
-                    json!({"name": desktop, "package_sid": package_sid}),
-                )
-                .map(|_| ())
-                .map_err(|error| launcher::LaunchError::new(error.code, error.message))
+        let isolated = profile.is_isolated();
+        let launch_result = {
+            let core_cell = std::cell::RefCell::new(&mut *self);
+            let profile_for_desktop = profile.id.clone();
+            let mut on_desktop =
+                |desktop: &str, package_sid: &str| -> Result<(), launcher::LaunchError> {
+                    core_cell
+                        .borrow_mut()
+                        .send_session_command(
+                            session_id,
+                            "create_desktop",
+                            json!({
+                                "name": desktop,
+                                "package_sid": package_sid,
+                                "profile_id": profile_for_desktop,
+                            }),
+                        )
+                        .map(|_| ())
+                        .map_err(|error| launcher::LaunchError::new(error.code, error.message))
+                };
+            let profile_for_broker = profile.id.clone();
+            let mut before_resume = |_pid: u32| -> Result<(), launcher::LaunchError> {
+                core_cell
+                    .borrow_mut()
+                    .send_session_command(
+                        session_id,
+                        "start_registry_broker",
+                        json!({"profile_id": profile_for_broker}),
+                    )
+                    .map(|_| ())
+                    .map_err(|error| launcher::LaunchError::new(error.code, error.message))
             };
-        let launched = match if profile.launch_mode == crate::model::LaunchMode::Isolated {
-            launcher::launch_isolated(&plan, &profile, &context, &store, &mut on_desktop)
-        } else {
-            launcher::launch_launcher_only(&plan)
-        } {
+            if isolated {
+                launcher::launch_isolated(
+                    &plan,
+                    &profile,
+                    &context,
+                    &store,
+                    &mut on_desktop,
+                    &mut before_resume,
+                )
+            } else {
+                launcher::launch_launcher_only(&plan)
+            }
+        };
+        let launched = match launch_result {
             Ok(launched) => launched,
             Err(error) => {
+                if isolated {
+                    let _ = self.send_session_command(
+                        session_id,
+                        "stop_registry_broker",
+                        json!({"profile_id": profile.id}),
+                    );
+                    let _ = self.send_session_command(
+                        session_id,
+                        "destroy_desktop",
+                        json!({"name": plan.desktop_name}),
+                    );
+                }
                 self.audit_policy_failure(profile_id, &error.message);
                 return Response::error(request.id, error.code, error.message);
             }
         };
-        if profile.is_isolated()
+        if isolated
             && let Err(error) = self.send_session_command(
                 session_id,
-                "start_registry_broker",
-                json!({"profile_id": profile.id}),
+                "switch_desktop",
+                json!({"name": plan.desktop_name}),
             )
         {
             launched.terminate_tree(launcher::GRACEFUL_TERMINATE_TIMEOUT_MS);
+            let _ = self.send_session_command(
+                session_id,
+                "stop_registry_broker",
+                json!({"profile_id": profile.id}),
+            );
+            let _ = self.send_session_command(session_id, "switch_default", json!({}));
+            let _ = self.send_session_command(
+                session_id,
+                "destroy_desktop",
+                json!({"name": plan.desktop_name}),
+            );
             self.audit_policy_failure(profile_id, &error.message);
-            return Response::error(request.id, error.code, error.message);
+            return Self::error_response(request.id, error);
         }
         let mut record = launcher::build_launch_record(&plan, launched.pid);
         record.appcontainer_sid = launched.appcontainer_package_sid.clone();
@@ -1709,19 +2131,41 @@ impl ServiceCore {
         };
         self.instances.push(instance.clone());
         self.processes.insert(profile_id.to_string(), launched);
+        self.applock.insert(
+            profile.id.clone(),
+            applock::AppLockMachine::new(
+                profile.id.clone(),
+                profile.applock.enabled,
+                profile.applock.idle_timeout_ms,
+            ),
+        );
         if let Err(error) = self.save_instances() {
             if let Some(process) = self.processes.remove(profile_id) {
                 process.terminate_tree(launcher::GRACEFUL_TERMINATE_TIMEOUT_MS);
             }
             self.instances
                 .retain(|item| item.record.profile_id != profile_id);
+            self.applock.remove(profile_id);
+            if isolated {
+                let _ = self.send_session_command(
+                    session_id,
+                    "stop_registry_broker",
+                    json!({"profile_id": profile.id}),
+                );
+                let _ = self.send_session_command(session_id, "switch_default", json!({}));
+                let _ = self.send_session_command(
+                    session_id,
+                    "destroy_desktop",
+                    json!({"name": plan.desktop_name}),
+                );
+            }
             return Self::error_response(request.id, error);
         }
         let event = AuditEvent::new(AuditEventKind::Launch, self.owner_sid.clone(), "ok")
             .profile(profile_id)
             .session(session_id)
             .pid(instance.record.pid)
-            .detail(if profile.is_isolated() {
+            .detail(if isolated {
                 "launched isolated"
             } else {
                 "launched launcher-only"
@@ -1732,13 +2176,27 @@ impl ServiceCore {
             }
             self.instances
                 .retain(|item| item.record.profile_id != profile_id);
+            self.applock.remove(profile_id);
             let _ = self.save_instances();
+            if isolated {
+                let _ = self.send_session_command(
+                    session_id,
+                    "stop_registry_broker",
+                    json!({"profile_id": profile.id}),
+                );
+                let _ = self.send_session_command(session_id, "switch_default", json!({}));
+                let _ = self.send_session_command(
+                    session_id,
+                    "destroy_desktop",
+                    json!({"name": plan.desktop_name}),
+                );
+            }
             return Self::error_response(request.id, error);
         }
         Response::ok(request.id, json!({"instance": instance}))
     }
 
-    fn handle_terminate(&mut self, request: &Request) -> Response {
+    fn handle_terminate(&mut self, connection_id: u64, request: &Request) -> Response {
         let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
             return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
         };
@@ -1754,12 +2212,24 @@ impl ServiceCore {
                 "no running instance for profile",
             );
         };
+        if let Err(error) = self.require_instance_session(connection_id, &self.instances[index]) {
+            return Self::error_response(request.id, error);
+        }
         let mut instance = self.instances.remove(index);
         if let Some(process) = self.processes.remove(&profile_id) {
             process.terminate_tree(launcher::GRACEFUL_TERMINATE_TIMEOUT_MS);
         }
+        self.applock.remove(&profile_id);
         if instance.record.launch_mode.is_isolated() {
             let desktop = instance.record.desktop_name.clone();
+            let profile_id_for_stop = instance.record.profile_id.clone();
+            let _ = self.send_session_command(
+                instance.record.session_id,
+                "stop_registry_broker",
+                json!({"profile_id": profile_id_for_stop}),
+            );
+            let _ =
+                self.send_session_command(instance.record.session_id, "switch_default", json!({}));
             let _ = self.send_session_command(
                 instance.record.session_id,
                 "destroy_desktop",
@@ -1917,38 +2387,36 @@ impl ServiceCore {
         Response::ok(request.id, json!({"ok": true}))
     }
 
-    fn handle_cleanup(
+    fn perform_sandbox_cleanup(
         &mut self,
-        connection_id: u64,
-        request: &Request,
-        now_ms: u64,
+        index: usize,
         mode: CleanupMode,
-    ) -> Response {
-        if let Err(error) = self.grants.check(connection_id, now_ms) {
-            return Self::error_response(request.id, error);
-        }
-        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
-            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        delete_user: bool,
+    ) -> Result<(), ServiceError> {
+        let Some(profile) = self.config.profiles.get(index).cloned() else {
+            return Err(ServiceError::new(ErrorCode::NotFound, "profile not found"));
         };
-        let profile_id = profile_id.to_string();
-        let Some(index) = self
-            .config
-            .profiles
-            .iter()
-            .position(|profile| profile.id == profile_id)
-        else {
-            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
-        };
-        let profile = self.config.profiles[index].clone();
-        if let Some(process) = self.processes.remove(&profile_id) {
-            process.terminate_tree(launcher::GRACEFUL_TERMINATE_TIMEOUT_MS);
-        }
+        let profile_id = profile.id.clone();
+        let profile_guid = sandbox::normalize_profile_guid(&profile);
+        let has_dedicated_account =
+            profile.dedicated_user_name.is_some() || profile.dedicated_user_sid.is_some();
+        let store = self.store.clone();
+        let mut cleanup_session: Option<(u32, String)> = None;
         if let Some(instance_index) = self
             .instances
             .iter()
             .position(|instance| instance.record.profile_id == profile_id)
         {
             let mut instance = self.instances.remove(instance_index);
+            if instance.record.launch_mode.is_isolated() {
+                cleanup_session = Some((
+                    instance.record.session_id,
+                    instance.record.desktop_name.clone(),
+                ));
+            }
+            if let Some(process) = self.processes.remove(&profile_id) {
+                process.terminate_tree(launcher::GRACEFUL_TERMINATE_TIMEOUT_MS);
+            }
             instance.record.state = InstanceState::Stopped;
             instance.record.terminal_status = Some(
                 if mode == CleanupMode::Reset {
@@ -1959,19 +2427,53 @@ impl ServiceCore {
                 .into(),
             );
             let _ = self.append_history(&instance);
+            self.applock.remove(&profile_id);
         }
-        let store = self.store.clone();
-        let profile_guid = sandbox::normalize_profile_guid(&profile);
+        let mut teardown_error: Option<String> = None;
+        if let Some((session_id, desktop)) = cleanup_session {
+            if let Err(error) = self.send_session_command(
+                session_id,
+                "stop_registry_broker",
+                json!({"profile_id": profile_id}),
+            ) {
+                teardown_error = Some(format!("stop registry broker failed: {}", error.message));
+            }
+            if let Err(error) = self.send_session_command(session_id, "switch_default", json!({})) {
+                teardown_error = Some(format!(
+                    "switch to default desktop failed: {}",
+                    error.message
+                ));
+            }
+            if let Err(error) =
+                self.send_session_command(session_id, "destroy_desktop", json!({"name": desktop}))
+            {
+                teardown_error = Some(format!("destroy sandbox desktop failed: {}", error.message));
+            }
+        }
         let metadata = sandbox::read_sandbox_metadata(&store, &profile_guid)
             .ok()
             .flatten();
-        let steps = sandbox::cleanup_steps(mode, profile.identity_mode);
+        let steps = sandbox::cleanup_steps(
+            mode,
+            profile.identity_mode,
+            has_dedicated_account,
+            delete_user,
+        );
         let report = sandbox::execute_cleanup(&steps, |step| match step {
             CleanupStep::TerminateProcessTree | CleanupStep::StopRegistryBroker => Ok(()),
             CleanupStep::RevokeReadGrants => {
                 if let Some(metadata) = &metadata {
+                    let mut paths = metadata.granted_paths.clone();
                     for path in &profile.permitted_paths {
-                        sandbox::revoke_permitted_read_grant(path, &metadata.package_sid)
+                        if !paths
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(path))
+                        {
+                            paths.push(path.clone());
+                        }
+                    }
+                    for path in paths {
+                        sandbox::revoke_permitted_read_grant(&path, &metadata.package_sid)
                             .map_err(|error| error.message)?;
                     }
                 }
@@ -2004,37 +2506,72 @@ impl ServiceCore {
                     .map_err(|error| error.message)
             }
         });
-        let _ = self.save_instances();
-        if !report.success {
+        let cleanup_failed = !report.success || teardown_error.is_some();
+        if cleanup_failed {
             if let Some(stored) = self.config.profiles.get_mut(index) {
                 stored.cleanup_required = true;
             }
             let _ = self.store.save_config(&self.config);
+            let _ = self.save_instances();
             let detail = report
                 .failed
                 .as_ref()
                 .map(|(step, message)| format!("cleanup step {step:?} failed: {message}"))
+                .or_else(|| teardown_error.clone())
                 .unwrap_or_else(|| "sandbox cleanup failed".into());
             let event = AuditEvent::new(AuditEventKind::Cleanup, self.owner_sid.clone(), "failed")
                 .profile(&profile_id)
                 .detail(&detail);
             let _ = self.record_audit(event);
-            return Response::error(
-                request.id,
+            return Err(ServiceError::new(
                 ErrorCode::Internal,
                 format!("sandbox cleanup incomplete: {detail}"),
-            );
+            ));
         }
-        let leftover = self.store.sandbox_dir(&profile_guid);
+        let leftover = store.sandbox_dir(&profile_guid);
         if leftover.is_dir() {
             let _ = fs::remove_dir_all(&leftover);
         }
+        let _ = self.save_instances();
+        Ok(())
+    }
+
+    fn handle_cleanup(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+        mode: CleanupMode,
+    ) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let delete_user = mode == CleanupMode::Delete
+            && request
+                .params
+                .get("delete_user")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let Some(index) = self
+            .config
+            .profiles
+            .iter()
+            .position(|profile| profile.id == profile_id)
+        else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
+        };
+        if let Err(error) = self.perform_sandbox_cleanup(index, mode, delete_user) {
+            return Self::error_response(request.id, error);
+        }
         if mode == CleanupMode::Delete {
-            self.config.profiles.remove(index);
+            let removed = self.config.profiles.remove(index);
             self.config.removed_profiles.push(RemovedProfile {
-                profile_id: profile.id.clone(),
-                executable: profile.executable.clone(),
-                process_names: profile.process_names.clone(),
+                profile_id: removed.id.clone(),
+                executable: removed.executable,
+                process_names: removed.process_names,
             });
         } else if let Some(stored) = self.config.profiles.get_mut(index) {
             stored.cleanup_required = false;
@@ -2043,7 +2580,7 @@ impl ServiceCore {
             return Response::error(request.id, ErrorCode::Internal, error.to_string());
         }
         let event = AuditEvent::new(AuditEventKind::Cleanup, self.owner_sid.clone(), "ok")
-            .profile(&profile_id)
+            .profile(profile_id)
             .detail(if mode == CleanupMode::Reset {
                 "sandbox data reset"
             } else {
@@ -2064,22 +2601,16 @@ impl ServiceCore {
 
     pub fn append_history(&self, instance: &Instance) -> Result<(), ServiceError> {
         let path = self.store.history_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| ServiceError::internal(error.to_string()))?;
-        }
         let mut line = serde_json::to_vec(&instance.record)
             .map_err(|error| ServiceError::internal(error.to_string()))?;
         line.push(b'\n');
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|error| ServiceError::internal(error.to_string()))?;
-        file.write_all(&line)
-            .map_err(|error| ServiceError::internal(error.to_string()))?;
-        file.sync_data()
-            .map_err(|error| ServiceError::internal(error.to_string()))
+        crate::audit::append_jsonl_rotated(
+            &path,
+            &line,
+            crate::audit::AUDIT_MAX_BYTES,
+            crate::audit::AUDIT_KEEP_FILES,
+        )
+        .map_err(|error| ServiceError::internal(error.to_string()))
     }
 }
 
@@ -2187,7 +2718,12 @@ pub fn new_guid() -> Result<String, ServiceError> {
 
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
-fn handle_connection(mut stream: PipeStream, connection_id: u64, core: Arc<Mutex<ServiceCore>>) {
+fn handle_connection(
+    mut stream: PipeStream,
+    connection_id: u64,
+    client: ClientIdentity,
+    core: Arc<Mutex<ServiceCore>>,
+) {
     let Ok(writer_stream) = stream.try_clone() else {
         return;
     };
@@ -2208,6 +2744,7 @@ fn handle_connection(mut stream: PipeStream, connection_id: u64, core: Arc<Mutex
     });
     if let Ok(mut guard) = core.lock() {
         guard.ui_senders.insert(connection_id, sender.clone());
+        guard.connections.insert(connection_id, client);
     }
     loop {
         match crate::ipc::read_frame::<_, Request>(&mut stream) {
@@ -2236,6 +2773,7 @@ fn handle_connection(mut stream: PipeStream, connection_id: u64, core: Arc<Mutex
     if let Ok(mut guard) = core.lock() {
         guard.grants.revoke(connection_id);
         guard.ui_senders.remove(&connection_id);
+        guard.connections.remove(&connection_id);
     }
     drop(sender);
     let _ = writer.join();
@@ -2275,7 +2813,8 @@ pub fn run_ui_pipe_server(core: Arc<Mutex<ServiceCore>>, owner_sid: String) -> i
         }
         let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
         let core = Arc::clone(&core);
-        std::thread::spawn(move || handle_connection(pipe, connection_id, core));
+        let client = identity;
+        std::thread::spawn(move || handle_connection(pipe, connection_id, client, core));
     }
 }
 
@@ -2329,11 +2868,80 @@ pub fn start_session_host(
             }
             _ => return,
         }
+        let Ok(conn) = SessionConn::new(
+            stream
+                .try_clone()
+                .unwrap_or_else(|_| stream.try_clone().expect("session pipe duplicate")),
+        ) else {
+            return;
+        };
         if let Ok(mut guard) = accept_core.lock() {
-            guard.session_hosts.insert(session_id, stream);
+            guard.session_hosts.insert(session_id, Arc::clone(&conn));
         }
+        session_reader_loop(stream, conn, session_id, accept_core);
     });
     session::spawn_session_host(session_id, &pipe_name, &nonce).map_err(ServiceError::internal)
+}
+
+fn session_reader_loop(
+    mut reader: PipeStream,
+    conn: Arc<SessionConn>,
+    session_id: u32,
+    core: Arc<Mutex<ServiceCore>>,
+) {
+    loop {
+        let frame: Option<Value> = match crate::ipc::read_frame(&mut reader) {
+            Ok(Some(value)) => Some(value),
+            _ => None,
+        };
+        let Some(frame) = frame else {
+            break;
+        };
+        if frame.get("method").is_some() && frame.get("ok").is_none() {
+            if let Ok(request) = serde_json::from_value::<Request>(frame)
+                && let Ok(mut guard) = core.lock()
+            {
+                match request.method.as_str() {
+                    "hotkey_lock" => {
+                        guard.hotkey_lock(
+                            request.params.get("profile_id").and_then(Value::as_str),
+                            false,
+                        );
+                    }
+                    "hotkey_home" => {
+                        guard.hotkey_lock(
+                            request.params.get("profile_id").and_then(Value::as_str),
+                            true,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        } else if let Some(id) = frame.get("id").and_then(Value::as_u64)
+            && let Ok(response) = serde_json::from_value::<Response>(frame)
+        {
+            let sender = conn
+                .pending
+                .lock()
+                .ok()
+                .and_then(|mut pending| pending.remove(&id));
+            if let Some(sender) = sender {
+                let _ = sender.send(response);
+            }
+        }
+    }
+    // Session host pipe closed/crashed: drop connection and lock its sandboxes.
+    if let Ok(mut guard) = core.lock() {
+        let still_current = guard
+            .session_hosts
+            .get(&session_id)
+            .map(|existing| Arc::ptr_eq(existing, &conn))
+            .unwrap_or(false);
+        if still_current {
+            guard.session_hosts.remove(&session_id);
+        }
+        guard.lock_instances_for_session(session_id);
+    }
 }
 
 /// Called on service startup and after crash recovery.
@@ -2344,6 +2952,159 @@ pub fn start_session_hosts(core: Arc<Mutex<ServiceCore>>) {
             eprintln!("husk service: cannot start session host for session {session_id}: {error}");
         }
     }
+}
+
+/// Polls session states: starts hosts for active interactive sessions, stops hosts for
+/// inactive sessions, and locks sandboxes when a session locks/disconnects/logs off.
+pub fn start_session_reconcile(core: Arc<Mutex<ServiceCore>>) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let states = session::interactive_session_states();
+            let mut start_sessions = Vec::new();
+            {
+                let Ok(mut guard) = core.lock() else {
+                    break;
+                };
+                let mut known = std::collections::HashSet::new();
+                for &(session_id, active, locked) in &states {
+                    known.insert(session_id);
+                    if active && !locked {
+                        if !guard.session_hosts.contains_key(&session_id) {
+                            start_sessions.push(session_id);
+                        }
+                    } else {
+                        if locked || !active {
+                            guard.lock_instances_for_session(session_id);
+                        }
+                        if !active && guard.session_hosts.contains_key(&session_id) {
+                            let _ = guard.send_session_command(session_id, "shutdown", json!({}));
+                            guard.session_hosts.remove(&session_id);
+                        }
+                    }
+                }
+                let stale: Vec<u32> = guard
+                    .session_hosts
+                    .keys()
+                    .copied()
+                    .filter(|session_id| !known.contains(session_id))
+                    .collect();
+                for session_id in stale {
+                    guard.lock_instances_for_session(session_id);
+                    let _ = guard.send_session_command(session_id, "shutdown", json!({}));
+                    guard.session_hosts.remove(&session_id);
+                }
+            }
+            for session_id in start_sessions {
+                if let Err(error) = start_session_host(session_id, Arc::clone(&core)) {
+                    eprintln!(
+                        "husk service: cannot start session host for session {session_id}: {error}"
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Idle timer runtime: queries each running sandbox desktop's activity and auto-locks idle
+/// sandboxes. Uses the session host tick domain (`GetTickCount`/`GetLastInputInfo`).
+pub fn start_applock_runtime(core: Arc<Mutex<ServiceCore>>) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let Ok(mut guard) = core.lock() else {
+                break;
+            };
+            let running: Vec<(usize, String, u32, String, bool, u64)> = guard
+                .instances
+                .iter()
+                .enumerate()
+                .filter(|(_, instance)| {
+                    instance.record.launch_mode.is_isolated()
+                        && instance.record.state == InstanceState::Running
+                })
+                .map(|(index, instance)| {
+                    let profile = guard.config.find_profile(&instance.record.profile_id);
+                    let enabled = profile
+                        .map(|profile| profile.applock.enabled)
+                        .unwrap_or(instance.record.applock_enabled);
+                    let timeout = profile
+                        .map(|profile| profile.applock.idle_timeout_ms)
+                        .unwrap_or(applock::DEFAULT_APPLOCK_TIMEOUT_MS);
+                    (
+                        index,
+                        instance.record.profile_id.clone(),
+                        instance.record.session_id,
+                        instance.record.desktop_name.clone(),
+                        enabled,
+                        timeout,
+                    )
+                })
+                .collect();
+            let mut locks = Vec::new();
+            for (index, profile_id, session_id, desktop_name, enabled, timeout) in running {
+                if !enabled {
+                    guard.applock.remove(&profile_id);
+                    continue;
+                }
+                let snapshot = match guard.send_session_command(
+                    session_id,
+                    "idle_snapshot",
+                    json!({"desktop_name": desktop_name}),
+                ) {
+                    Ok(snapshot) => snapshot,
+                    Err(_) => continue,
+                };
+                let active = snapshot
+                    .get("active")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let last_input = snapshot
+                    .get("last_input_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let now_tick = snapshot.get("now_ms").and_then(Value::as_u64).unwrap_or(0);
+                let machine = guard.applock.entry(profile_id.clone()).or_insert_with(|| {
+                    applock::AppLockMachine::new(profile_id.clone(), enabled, timeout)
+                });
+                machine.enabled = enabled;
+                machine.timeout_ms = timeout;
+                if machine.state == applock::LockState::Locked {
+                    let _ = machine.unlock(true, now_tick);
+                }
+                if !active {
+                    machine.on_desktop_deactivated();
+                    continue;
+                }
+                if !machine.active {
+                    machine.on_desktop_activated(now_tick);
+                }
+                if let applock::TickOutcome::AutoLocked { idle_ms } =
+                    machine.tick(now_tick, last_input)
+                {
+                    locks.push((index, idle_ms));
+                }
+            }
+            let active_profiles: std::collections::HashSet<String> = guard
+                .instances
+                .iter()
+                .map(|instance| instance.record.profile_id.clone())
+                .collect();
+            guard
+                .applock
+                .retain(|profile_id, _| active_profiles.contains(profile_id));
+            for (index, idle_ms) in locks {
+                if let Err(error) = guard.lock_instance_at(index, Some(idle_ms)) {
+                    eprintln!("husk service: AppLock auto-lock failed: {error}");
+                }
+            }
+        }
+    });
+}
+
+/// Secures store directories before the service starts using them.
+pub fn secure_store_permissions(store: &Store) -> Result<(), String> {
+    sandbox::secure_store_directories(store).map_err(|error| error.message)
 }
 
 // ---------- SCM service installation and lifecycle ----------
@@ -2434,6 +3195,9 @@ mod scm {
         report_status(SERVICE_START_PENDING, 0, 0);
 
         let store = Store::open_default();
+        if let Err(error) = secure_store_permissions(&store) {
+            eprintln!("husk service: cannot secure store permissions: {error}");
+        }
         let owner_sid = match store.load_config() {
             Ok(config) => config.owner_sid,
             Err(error) => {
@@ -2454,6 +3218,8 @@ mod scm {
             eprintln!("husk service: network filter reconcile failed: {error}");
         }
         start_session_hosts(Arc::clone(&core));
+        start_session_reconcile(Arc::clone(&core));
+        start_applock_runtime(Arc::clone(&core));
         crate::monitor::start_process_monitor(Arc::clone(&core));
         report_status(
             SERVICE_RUNNING,
@@ -2472,6 +3238,7 @@ mod scm {
         store
             .ensure_layout()
             .map_err(|error| format!("cannot create store layout: {error}"))?;
+        secure_store_permissions(&store)?;
         backup_config_and_auth(&store)?;
         let mut config = match store.load_config() {
             Ok(config) => config,
@@ -2756,6 +3523,7 @@ mod scm {
 
     pub fn repair() -> Result<(), String> {
         let store = Store::open_default();
+        secure_store_permissions(&store)?;
         let config = repair_preflight(&store)?;
         let _ = backup_config_and_auth(&store)?;
         let removed = cleanup_orphaned_sandboxes(&store, &config)?;
@@ -2919,24 +3687,41 @@ mod tests {
 
     #[test]
     fn owner_sid_check_and_image_check() {
-        let good = client(OWNER, false, r"C:\Program Files\Husk\husk.exe");
-        authorize_client(OWNER, &good).unwrap();
+        let temp = TempDir::new("ui-image");
+        let installed_path = temp.0.join("husk.exe");
+        fs::write(&installed_path, b"husk").unwrap();
+        let installed = installed_path.to_string_lossy().into_owned();
+        let good = client(OWNER, false, &installed);
+        authorize_client_against(OWNER, &good, &installed).unwrap();
 
-        let wrong_owner = client("S-1-5-21-999", false, r"C:\Program Files\Husk\husk.exe");
-        let error = authorize_client(OWNER, &wrong_owner).unwrap_err();
+        let case_variant = client(OWNER, false, &installed.to_ascii_uppercase());
+        authorize_client_against(OWNER, &case_variant, &installed).unwrap();
+
+        let wrong_owner = client("S-1-5-21-999", false, &installed);
+        let error = authorize_client_against(OWNER, &wrong_owner, &installed).unwrap_err();
         assert_eq!(error.code, ErrorCode::AuthRequired);
 
-        let wrong_image = client(OWNER, false, r"C:\Temp\notepad.exe");
-        let error = authorize_client(OWNER, &wrong_image).unwrap_err();
+        let decoy_path = temp.0.join("notepad.exe");
+        fs::write(&decoy_path, b"decoy").unwrap();
+        let wrong_image = client(OWNER, false, &decoy_path.to_string_lossy());
+        let error = authorize_client_against(OWNER, &wrong_image, &installed).unwrap_err();
         assert_eq!(error.code, ErrorCode::PolicyFailed);
 
         let relative_image = client(OWNER, false, "husk.exe");
-        assert!(authorize_client(OWNER, &relative_image).is_err());
+        assert!(authorize_client_against(OWNER, &relative_image, &installed).is_err());
+
+        let missing_installed = client(OWNER, false, &installed);
+        let missing_path = temp
+            .0
+            .join("missing-husk.exe")
+            .to_string_lossy()
+            .into_owned();
+        assert!(authorize_client_against(OWNER, &missing_installed, &missing_path).is_err());
     }
 
     #[test]
     fn appcontainer_client_is_rejected_even_with_owner_sid() {
-        let app = client(OWNER, true, r"C:\Program Files\Husk\husk.exe");
+        let app = client(OWNER, true, &installed_ui_path());
         let error = authorize_client(OWNER, &app).unwrap_err();
         assert_eq!(error.code, ErrorCode::PolicyFailed);
         assert!(error.message.contains("AppContainer"));

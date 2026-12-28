@@ -116,7 +116,18 @@
   Toolhelp snapshots as a documented shortcut; the registry shim covers the direct process only,
   with child HKCU writes failing closed; reset preserves the dedicated user/profile and
   `delete_sandbox{delete_user:true}` removes both.
-- Skipped: elevated Windows acceptance evidence. On this non-elevated host the WFP provider
-  install (`status 0x5`) and registry hive seed (`status 1314`) tests cannot pass; they are
-  compiled and guarded, not claimed as verified. The elevated run remains required before
-  release.
+ - Skipped: elevated Windows acceptance evidence. On this non-elevated host the WFP provider
+   install (`status 0x5`) and registry hive seed (`status 1314`) tests cannot pass; they are
+   compiled and guarded, not claimed as verified. The elevated run remains required before
+   release.
+
+### Lane B
+
+| Lane | Tasks | Commits |
+|---|---|---|
+| B | T2.1 | e24aba6 |
+
+- Lane B based on `ef437ba`; merged `ef437ba..advisor/lane-2`, no conflicts.
+- `bash scripts/check_gate.sh` → `all checks passed` (85 lib tests, 8 ignored acceptance tests, 30 loop tests).
+- Documented Lane A decisions, install/cleanup/rollback procedures, the best-effort disclaimer, and
+  the elevated acceptance command. Elevated acceptance remains skipped on this non-elevated host.

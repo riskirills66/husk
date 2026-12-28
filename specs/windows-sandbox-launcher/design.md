@@ -246,13 +246,13 @@ cross-platform toolkit.
   arbitrary HKCU writes for an unpackaged AppContainer app; it is a compatibility layer, never the
   security boundary. It is loaded only for isolated profiles and fails closed when it cannot
   initialize.
-- **Shortcut:** the registry shim hooks the common Win32 registry APIs and `CreateProcessInternalW`
-  for child injection; a child that bypasses the shim has registry writes denied by AppContainer
-  and is still confined. Upgrade to full native registry hooks only if a registered application
-  needs an unhooked API.
-- **Shortcut:** unauthorized-process monitoring uses WMI process-start trace events, not a kernel
-  callback driver; this is the accepted best-effort, post-launch control. Upgrade to ETW/kernel
-  only if detection latency becomes a requirement.
+- **Shortcut:** the registry shim hooks the common Win32 registry APIs for the direct isolated
+  process. Child processes are not injected by `CreateProcessInternalW`; their HKCU writes fail
+  closed under AppContainer instead of reaching host storage. Upgrade child injection or native
+  registry hooks only if a registered application needs child registry compatibility.
+- **Shortcut:** unauthorized-process monitoring polls Toolhelp process snapshots every 500 ms
+  instead of a kernel callback driver; this is the accepted best-effort, post-launch control.
+  Upgrade to WMI/ETW or a kernel callback only if detection latency becomes a requirement.
 - No writable shared host directories, no multi-owner support, no multi-instance profiles.
 
 ### Repository invariants
@@ -277,21 +277,25 @@ husk (owner user, medium IL, default desktop)
 huskd (LocalSystem, session 0, auto-start service)
   |  internal pipe with per-session nonce (SYSTEM + owner)
   +--> husk-session (one per interactive session, SYSTEM in that session)
-  |      - creates sandbox desktop(s) on WinSta0, desktop ACL to AppContainer SID
-  |      - creates suspended process, assigns job, injects registry shim, resumes
-  |      - SwitchDesktop, hotkeys, idle sampling, lock-screen bridge
+  |      - creates sandbox desktop(s) on WinSta0, desktop and WinSta0 ACLs
+  |      - owns registry broker, SwitchDesktop, hotkeys, idle sampling, lock-screen bridge
+  +--> service launches suspended process on the fully qualified WinSta0 sandbox desktop
+       (duplicated token, verified token/session/AppContainer SID, job, shim), then resumes
   +--> AppContainer sandbox process tree (selected identity token, Low IL, job)
-  +--> WMI process-start monitor and audit log
+  +--> Toolhelp process monitor and audit log
   +--> DPAPI secrets, dedicated local users, ACL grants, WFP filters
 ```
 
-**Why a session host:** a service in session 0 cannot obtain handles to another session's
-`WinSta0` or modify its desktop DACL; only a process running inside the session can create and
-switch launcher-owned desktops. `husk-session` is spawned by `huskd` with the service's SYSTEM
-token in the target session (using `SetTokenInformation(TokenSessionId)`), then is the only
-component that can switch desktops. It exists to enforce policy for the session, not as the
-application identity. The app token is always derived from the selected profile identity; the
-session-host token is never passed to the app.
+ **Why a session host:** a service in session 0 cannot obtain handles to another session's
+ `WinSta0` or modify its desktop DACL; only a process running inside the session can create and
+ switch launcher-owned desktops. `husk-session` is spawned by `huskd` with the service's SYSTEM
+ token in the target session (using `SetTokenInformation(TokenSessionId)`), then is the only
+ component that can switch desktops. It exists to enforce policy for the session, not as the
+ application identity. The app token is always derived from the selected profile identity; the
+ session-host token is never passed to the app. The suspended process is created by `huskd` with
+ the validated token bound to the requesting session and the fully qualified `WinSta0\<desktop>`
+ name; `huskd` verifies the created PID session, token session, user SID, and AppContainer SID
+ before resuming, while `husk-session` owns the desktop ACLs, broker, and desktop switching.
 
 **Why a registry shim:** AppContainer restricts access to a package-private registry location,
 but unpackaged applications expect `HKCU\Software\...` semantics. `husk-registry.dll` intercepts
@@ -320,10 +324,11 @@ UI; its instance record and job handle are owned by the service so reconnection 
      active session; never use the service's own token.
    - **Launcher-only:** only the existing user token path; no AppContainer, no identity user.
 3. For Isolated, create/derive the per-profile AppContainer profile and package SID under the
-   target user, create the AppContainer token from the identity token (`CreateAppContainerToken`
-   with the profile capabilities), add the per-sandbox group SID if needed for storage, set Low
-   integrity, verify `TokenIsAppContainer` and `TokenUser` SID, and set `TokenSessionId` to the
-   requested interactive session. Never grant the sandbox user Administrators or SeDebug.
+   target user, duplicate the identity token, bind its `TokenSessionId` to the requested
+   interactive session, set Low integrity, and pass the package SID plus the
+   `internetClient`/`privateNetworkClientServer` capability SIDs through
+   `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`. Verify `TokenIsAppContainer` and `TokenUser`
+   SID. Never grant the sandbox user Administrators or SeDebug.
 4. Apply policy before process creation: ensure sandbox storage and ACLs (R19), AppContainer
    folder root, read-only grants (R15), verify no read grant to restricted roots (R16), create
    persistent WFP filters for Block/Restrict (R25), ensure registry broker hive (R22-R23).
@@ -331,17 +336,18 @@ UI; its instance record and job handle are owned by the service so reconnection 
    override `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP` to per-sandbox paths (R13);
    set `HUSK_SANDBOX_ID` only as an internal marker; never pass the admin password or DPAPI secret.
 6. Ask the target session host to create a desktop named
-   `HuskSandbox-<profile-guid>-<instance-number>`, grant the AppContainer package SID + SYSTEM access
-   (and no access to the default desktop), create a job object
-   (`KILL_ON_JOB_CLOSE`, no breakaway; UI restrictions enabled), and duplicate the primary token
-   and job handle into the host.
-7. Host calls `CreateProcessAsUser` suspended on that desktop; assigns to the job; injects
-   `husk-registry.dll` for Isolated; registers the sandbox desktop; resumes. It returns PID and
-   start time.
-8. Service verifies the created process token and session (R11/R51), writes the launch record
-   (R28) and audit event, and returns the instance. If any step fails, the suspended process is
-   terminated, the job closed, filters/ACLs granted for this attempt are rolled back, and the UI
-   shows the specific error. No fallback to the user desktop, no `SYSTEM`/service token.
+   `HuskSandbox-<profile-guid>-<instance-number>` on `WinSta0`, apply its restricted DACL and a
+   minimal per-package WinSta0 ACE, and create a job object (`KILL_ON_JOB_CLOSE`, no breakaway; UI
+   restrictions enabled).
+7. Service calls `CreateProcessAsUser` suspended with the validated token and the fully qualified
+   `WinSta0\HuskSandbox-<profile-guid>-<instance-number>` desktop; assigns the process to the job;
+   injects `husk-registry.dll` for Isolated; starts and confirms the per-sandbox registry broker
+   before resume; verifies the created PID session, token session, user SID, and AppContainer SID;
+   then resumes. The session host owns desktop ACLs, broker lifecycle, and switching.
+8. Service writes the launch record (R28) and audit event and returns the instance. If any step
+   fails, the suspended process is terminated, the job closed, filters/ACLs granted for this
+   attempt are rolled back, and the UI shows the specific error. No fallback to the user desktop,
+   no `SYSTEM`/service token.
 9. The session host switches the interactive session to the sandbox desktop. The UI remains on
    the default desktop, not visible to the app.
 
@@ -410,12 +416,11 @@ isolated" and is never a fallback for a failed isolated launch.
   bytes; no host handle is exposed to the sandbox.
 - **Reset** terminates the sandbox tree, stops the registry broker, deletes the package folder,
   registry hive, ACL grants, and OS AppContainer profile (`DeleteAppContainerProfile`), then
-  recreates the AppContainer profile on next launch. Dedicated user account stays on reset; its
-  profile data is removed with `DeleteProfileW(sid, profile_path)` when possible and reset again on
-  next launch. **Delete** additionally offers `Delete Windows user and profile` for Dedicated:
-  unload profile, `DeleteProfileW`, `NetUserDel`, delete AppContainer profile. Any failure leaves
-  the profile record with `cleanup_required` and an error; no success is reported until cleanup
-  completes. R20/R24.
+  recreates the AppContainer profile on next launch. Dedicated user account and Windows profile
+  both stay on reset. **Delete** removes the Windows user and profile only when the manager
+  requests `delete_user`: unload profile, `DeleteProfileW`, `NetUserDel`, delete AppContainer
+  profile. Any failure leaves the profile record with `cleanup_required` and an error; no success is
+  reported until cleanup completes. R20/R24.
 - If a profile is running, reset/delete first terminates it (password already required for the
   management action), then cleans up. Launch is refused while reset/delete is in progress.
 
@@ -430,12 +435,13 @@ isolated" and is never a fallback for a failed isolated launch.
   applied there. Reads resolve first in the sandbox hive, then in `HKU\<owner-sid>` (read-only).
   This gives the overlay required by R23 without writing the host hive. The broker exposes only
   this sandbox's namespace.
-- `husk-registry.dll` is injected into the isolated process before resume and into children via
-  hooked `CreateProcessInternalW`; it intercepts the common Win32 `RegOpenKeyEx`, `RegCreateKeyEx`,
-  `RegQueryValueEx`, `RegSetValueEx`, `RegDeleteKeyEx`, `RegDeleteValue`, `RegEnumKeyEx`,
-  `RegEnumValue`, and `RegCloseKey` calls for `HKEY_CURRENT_USER` and forwards them over a
-  package-SID-ACL'd pipe to the broker. Handles are shim-allocated tokens, not real host handles;
-  unhooked APIs receive synthetic handles and fail closed. The shim never runs for Launcher-only.
+- `husk-registry.dll` is injected into the direct isolated process before resume; it intercepts the
+  common Win32 `RegOpenKeyEx`, `RegCreateKeyEx`, `RegQueryValueEx`, `RegSetValueEx`,
+  `RegDeleteKeyEx`, `RegDeleteValue`, `RegEnumKeyEx`, `RegEnumValue`, and `RegCloseKey` calls for
+  `HKEY_CURRENT_USER` and forwards them over a package-SID-ACL'd pipe to the broker. Handles are
+  shim-allocated tokens, not real host handles; unhooked APIs receive synthetic handles and fail
+  closed. Child processes are not injected; their HKCU writes fail closed under AppContainer. The
+  shim never runs for Launcher-only.
 - **Boundary:** AppContainer denies direct writes to host `HKCU` because the package SID has no
   write ACE; the shim is compatibility, not security. An app that bypasses it gets access denied
   from Windows, not a host write. The broker process is SYSTEM but is not the app identity and
@@ -445,8 +451,8 @@ isolated" and is never a fallback for a failed isolated launch.
   validation; an elevated acceptance test writes a sentinel under host `HKCU`, launches an
   isolated app that writes the same path, and proves the host sentinel is unchanged and the
   sandbox value is visible only inside the sandbox.
-- **Shortcut:** the shim covers common Win32 APIs and child injection via `CreateProcessInternalW`;
-  an unhooked registry call or an uninjected child is denied on writes by AppContainer. Upgrade to
+- **Shortcut:** the shim covers common Win32 APIs for the direct process only; an unhooked registry
+  call or an uninjected child is denied on writes by AppContainer. Upgrade to child injection or
   native `ntdll` hooks only if a registered app needs another API. R22-R24.
 
 ### Network and other policies
@@ -490,8 +496,10 @@ isolated" and is never a fallback for a failed isolated launch.
   launch mode, identity mode, identity SID/name, AppContainer package SID, desktop name, AppLock
   timeout, and state. Records live in `instances.json` while the tree runs and are appended to
   history when it ends (R28). A new launch of a running profile returns the existing instance and requests a switch instead of creating a second process tree; if that instance is locked, it returns `lock_required` and the UI asks for the unlock password.
-- **Monitor:** `huskd` subscribes to WMI `Win32_ProcessStartTrace` (and stop trace/ job completion
-  for status). On each start in the owner's interactive sessions it evaluates, in order:
+- **Monitor:** `huskd` polls Toolhelp process snapshots every 500 ms (shortcut: replace with WMI
+  `Win32_ProcessStartTrace`/`StopTrace` if detection latency becomes a requirement) and checks
+  launcher job completion for status. On each new process in the owner's or active dedicated
+  identity SIDs' interactive sessions it evaluates, in order:
   1. service, session host, UI, and registry broker: exact installed image path + signed binary;
   2. active launch record: PID is in the job or its parent chain/PID+start time belongs to the
      active instance, or the process matches the active profile's helper rule (profile-specific
@@ -624,7 +632,7 @@ isolated" and is never a fallback for a failed isolated launch.
 | AppLock default | enabled for isolated profiles, 300 s; manual/auto | disabled by default | the product exists to confine apps; timeout is visible/editable per profile; launcher-only ignored |
 | Multiple instances | one instance per profile | multiple concurrent windows of same profile | one sandbox storage/identity per profile; simpler lock/record semantics; launch focuses existing instance |
 | Password recovery | elevated administrator deletes `auth.json`/service config and re-runs setup | backdoor/recovery code | no backdoor; host admin already controls the machine |
-| Detection mechanism | WMI process-start trace + job completion | kernel callback driver; ETW | no driver signing; WMI meets best-effort, post-launch requirement and is documented as such |
+| Detection mechanism | 500 ms Toolhelp snapshot polling + job completion | kernel callback driver; ETW; WMI | no driver signing; polling meets the best-effort post-launch requirement pending WMI upgrade |
 | Launch token | not implemented; job/PID/start-time records | signed env token/private handshake | self-readable token is not a boundary; job containment plus token/path checks is sufficient for best-effort |
 | Sandbox key storage | DPAPI LocalMachine for dedicated-user random passwords; Argon2id for admin password | plaintext config; admin password in Windows credential store | DPAPI protects the machine secret from other users; Argon2id keeps admin password verifier one-way and independent of UAC |
 
@@ -662,7 +670,7 @@ isolated" and is never a fallback for a failed isolated launch.
   The session host adds a minimal tracked ACE; a wrong ACE could either block the app or weaken
   desktop access. Acceptance tests open the default desktop and call `SwitchDesktop` from inside
   a sandbox and expect access denied; the ACE is removed on exit/crash recovery and verified.
-- **WMI monitor race:** short-lived processes may start before termination; detection is
+- **Process monitor race:** short-lived processes may start before termination; detection is
   best-effort by requirement. UI/docs state this; no claim of prevention. A process whose identity
   cannot be read is not killed to avoid killing protected OS components; security audit records
   `unverified`.

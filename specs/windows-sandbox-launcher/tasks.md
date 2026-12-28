@@ -98,4 +98,25 @@
 - Files: `docs/operations.md`, `docs/design-notes.md`
 - Depends on: T1.11
 - Verify: `bash scripts/check_gate.sh` → `all checks passed`
-- Notes: fill `docs/operations.md` with install/uninstall commands, ProgramData paths, service identities, backup (config/auth), rollback without migration, destructive cleanup (`reset_sandbox`, `delete_sandbox`, uninstall), smoke commands, audit/log locations and rotation, and the elevated acceptance command. Fill `docs/design-notes.md` with the why/trap entries: AppContainer instead of USVFS/GPL hooks, per-sandbox desktop on `WinSta0` instead of a separate window station, selected identity vs privileged session host, registry broker as compatibility not boundary, one owner SID, best-effort WMI monitoring, no VM. Repeat the R35 disclaimer and link the spec; do not duplicate requirement text or log session narrative.
+- Notes: fill `docs/operations.md` with install/uninstall commands, ProgramData paths, service identities, backup (config/auth), rollback without migration, destructive cleanup (`reset_sandbox`, `delete_sandbox`, uninstall), smoke commands, audit/log locations and rotation, and the elevated acceptance command. Fill `docs/design-notes.md` with the why/trap entries: AppContainer instead of USVFS/GPL hooks, per-sandbox desktop on `WinSta0` instead of a separate window station, selected identity vs privileged session host, registry broker as compatibility not boundary, one owner SID, best-effort monitoring, no VM. Repeat the R35 disclaimer and link the spec; do not duplicate requirement text or log session narrative.
+
+## Execution log — 2026-12-28
+
+### Lane A
+
+| Lane | Tasks | Commits |
+|---|---|---|
+| A | T1.1 → T1.11 + review remediation + residual fixes | 454fb3f, ac483e6, 2afda82, 1678807, da79258, 57263fb, 1f66731, 8075ccf, 7681919, 08a332b, 74f1f36, 75673bd, 591e499 |
+
+- Merged `2f4963b..advisor/lane-1` into `master`, no conflicts.
+- `bash scripts/check_gate.sh` → `all checks passed` (85 lib tests, 8 ignored acceptance tests, 30 loop tests).
+- Decisions recorded in `design.md`: isolated process creation stays in `huskd` with the validated
+  session-bound token and fully qualified sandbox desktop, while `husk-session` owns desktops,
+  ACLs, switching, hotkeys, idle sampling, and the registry broker; monitoring uses 500 ms
+  Toolhelp snapshots as a documented shortcut; the registry shim covers the direct process only,
+  with child HKCU writes failing closed; reset preserves the dedicated user/profile and
+  `delete_sandbox{delete_user:true}` removes both.
+- Skipped: elevated Windows acceptance evidence. On this non-elevated host the WFP provider
+  install (`status 0x5`) and registry hive seed (`status 1314`) tests cannot pass; they are
+  compiled and guarded, not claimed as verified. The elevated run remains required before
+  release.

@@ -691,6 +691,10 @@ pub fn launch_isolated(
     effective_plan.working_directory = environment_paths.user_profile.clone();
     effective_plan.environment_overrides =
         crate::identity::environment_overrides(&environment_paths);
+    effective_plan.environment_overrides.push((
+        "HUSK_REGISTRY_PIPE".to_string(),
+        crate::sandbox::registry_broker_pipe_name(&crate::sandbox::normalize_profile_guid(profile)),
+    ));
     effective_plan.appcontainer_package_sid = Some(package_sid.clone());
     let raw_environment = match token_environment_block(identity.token.raw()) {
         Ok(block) => block,
@@ -952,6 +956,15 @@ fn spawn_process_in_job(
         }
         return Err(error);
     }
+    if package_sid.is_some()
+        && let Err(error) = inject_registry_shim(process.raw())
+    {
+        // SAFETY: process is suspended in the job; close kills the tree.
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), 1);
+        }
+        return Err(error);
+    }
     let Some(thread) = thread else {
         // SAFETY: process is open; fail closed on a missing thread handle.
         unsafe {
@@ -978,6 +991,130 @@ fn spawn_process_in_job(
         process,
         appcontainer_package_sid: package_sid.map(str::to_string),
     })
+}
+
+fn inject_registry_shim(process: HANDLE) -> Result<(), LaunchError> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateRemoteThread, GetExitCodeThread, WaitForSingleObject,
+    };
+    let executable = std::env::current_exe()
+        .map_err(|error| LaunchError::internal(format!("cannot resolve current exe: {error}")))?;
+    let Some(directory) = executable.parent() else {
+        return Err(LaunchError::internal("cannot resolve install directory"));
+    };
+    let shim_path = directory.join("husk_registry.dll");
+    if !shim_path.is_file() {
+        return Err(LaunchError::policy(
+            "husk_registry.dll is missing; isolated launch fails closed",
+        ));
+    }
+    let shim_wide = crate::wide(&shim_path.to_string_lossy());
+    let byte_len = shim_wide.len() * std::mem::size_of::<u16>();
+    // SAFETY: process is a suspended target process handle.
+    let remote_buffer = unsafe {
+        VirtualAllocEx(
+            process,
+            std::ptr::null(),
+            byte_len,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        )
+    };
+    if remote_buffer.is_null() {
+        return Err(LaunchError::policy(format!(
+            "cannot allocate shim path in the target process: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let mut written = 0usize;
+    // SAFETY: remote_buffer is allocated for byte_len bytes and shim_wide is valid.
+    let wrote = unsafe {
+        WriteProcessMemory(
+            process,
+            remote_buffer,
+            shim_wide.as_ptr() as *const core::ffi::c_void,
+            byte_len,
+            &mut written,
+        )
+    };
+    if wrote == 0 || written != byte_len {
+        let error = io::Error::last_os_error();
+        // SAFETY: remote_buffer was allocated by VirtualAllocEx above.
+        unsafe {
+            VirtualFreeEx(process, remote_buffer, 0, MEM_RELEASE);
+        }
+        return Err(LaunchError::policy(format!(
+            "cannot write shim path into the target process: {error}"
+        )));
+    }
+    let kernel32_name = crate::wide("kernel32.dll");
+    // SAFETY: null module name is not used; kernel32 is always loaded.
+    let kernel32 = unsafe { GetModuleHandleW(kernel32_name.as_ptr()) };
+    if kernel32.is_null() {
+        // SAFETY: remote_buffer was allocated above.
+        unsafe {
+            VirtualFreeEx(process, remote_buffer, 0, MEM_RELEASE);
+        }
+        return Err(LaunchError::internal("cannot resolve kernel32.dll"));
+    }
+    // SAFETY: GetProcAddress looks up a static NUL-terminated export name.
+    let load_library = unsafe { GetProcAddress(kernel32, c"LoadLibraryW".as_ptr() as *const u8) };
+    let Some(load_library) = load_library else {
+        // SAFETY: remote_buffer was allocated above.
+        unsafe {
+            VirtualFreeEx(process, remote_buffer, 0, MEM_RELEASE);
+        }
+        return Err(LaunchError::internal("cannot resolve LoadLibraryW"));
+    };
+    // SAFETY: LoadLibraryW has the standard thread-start signature for the entry argument.
+    let start_routine: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 =
+        unsafe { std::mem::transmute(load_library) };
+    let mut thread_id: u32 = 0;
+    // SAFETY: process is suspended and remote_buffer holds a NUL-terminated UTF-16 path.
+    let thread = unsafe {
+        CreateRemoteThread(
+            process,
+            std::ptr::null(),
+            0,
+            Some(start_routine),
+            remote_buffer as *const core::ffi::c_void,
+            0,
+            &mut thread_id,
+        )
+    };
+    if thread.is_null() {
+        let error = io::Error::last_os_error();
+        // SAFETY: remote_buffer was allocated above.
+        unsafe {
+            VirtualFreeEx(process, remote_buffer, 0, MEM_RELEASE);
+        }
+        return Err(LaunchError::policy(format!(
+            "cannot start shim injection thread: {error}"
+        )));
+    }
+    // SAFETY: thread is an open thread handle; 5 second bounded wait.
+    unsafe {
+        WaitForSingleObject(thread, 5_000);
+    }
+    let mut exit_code: u32 = 0;
+    // SAFETY: thread is open and exit_code is a valid out pointer.
+    unsafe {
+        GetExitCodeThread(thread, &mut exit_code);
+        CloseHandle(thread);
+        VirtualFreeEx(process, remote_buffer, 0, MEM_RELEASE);
+    }
+    if exit_code == 0 {
+        return Err(LaunchError::policy(
+            "husk_registry.dll failed to load in the sandbox process",
+        ));
+    }
+    Ok(())
 }
 
 fn verify_process_token(

@@ -12,7 +12,7 @@ use crate::audit::rfc3339_utc;
 use crate::audit::{AuditEvent, AuditEventKind, AuditLog};
 use crate::auth::{self, AuthError, AuthPurpose, RateLimiter};
 use crate::config::{ConfigError, Store};
-use crate::ipc::{ErrorCode, Request, Response};
+use crate::ipc::{self, ErrorCode, Request, Response};
 use crate::launcher::{self, LaunchContext, LaunchedProcess};
 use crate::model::{Config, IdentityMode, Instance, InstanceState, Profile, RemovedProfile};
 use crate::sandbox::{self, CleanupMode, CleanupStep};
@@ -271,7 +271,7 @@ impl Drop for PipeStream {
 }
 
 #[cfg(windows)]
-fn create_pipe_with_sddl(name: &str, sddl: &str) -> io::Result<PipeStream> {
+pub(crate) fn create_pipe_with_sddl(name: &str, sddl: &str) -> io::Result<PipeStream> {
     use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -1112,6 +1112,39 @@ impl ServiceCore {
         Response::ok(request.id, json!({"profile": profile}))
     }
 
+    fn send_session_command(
+        &mut self,
+        session_id: u32,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, ServiceError> {
+        let Some(stream) = self.session_hosts.get_mut(&session_id) else {
+            return Err(ServiceError::new(
+                ErrorCode::SessionUnavailable,
+                "session host is unavailable",
+            ));
+        };
+        let request = Request::new(0, method, params);
+        ipc::write_frame(stream, &request)
+            .map_err(|error| ServiceError::new(ErrorCode::SessionUnavailable, error.to_string()))?;
+        let response: Option<Response> = ipc::read_frame(stream)
+            .map_err(|error| ServiceError::new(ErrorCode::SessionUnavailable, error.to_string()))?;
+        match response {
+            Some(response) if response.ok => Ok(response.result.unwrap_or(Value::Null)),
+            Some(response) => {
+                let (code, message) = response
+                    .error
+                    .map(|error| (error.code, error.message))
+                    .unwrap_or((ErrorCode::Internal, "session host returned an error".into()));
+                Err(ServiceError::new(code, message))
+            }
+            None => Err(ServiceError::new(
+                ErrorCode::SessionUnavailable,
+                "session host disconnected",
+            )),
+        }
+    }
+
     fn audit_policy_failure(&self, profile_id: &str, detail: &str) {
         let event = AuditEvent::new(AuditEventKind::PolicyFailure, "system", "failed")
             .profile(profile_id)
@@ -1228,6 +1261,17 @@ impl ServiceCore {
                 return Response::error(request.id, error.code, error.message);
             }
         };
+        if profile.is_isolated()
+            && let Err(error) = self.send_session_command(
+                session_id,
+                "start_registry_broker",
+                json!({"profile_id": profile.id}),
+            )
+        {
+            launched.terminate_tree(launcher::GRACEFUL_TERMINATE_TIMEOUT_MS);
+            self.audit_policy_failure(profile_id, &error.message);
+            return Response::error(request.id, error.code, error.message);
+        }
         let mut record = launcher::build_launch_record(&plan, launched.pid);
         record.appcontainer_sid = launched.appcontainer_package_sid.clone();
         let instance = Instance {

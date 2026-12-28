@@ -1132,6 +1132,95 @@ pub fn prepare_sandbox(
     })
 }
 
+// ---------- Registry isolation helpers ----------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistryHiveLocation {
+    /// Dedicated user mode reads and writes the dedicated user's own hive.
+    DedicatedUser { user_sid: String, root_path: String },
+    /// Existing user mode uses a per-sandbox virtual hive file overlaid on host reads.
+    VirtualHive { hive_file: String },
+}
+
+pub fn registry_hive_location(
+    store: &Store,
+    profile: &Profile,
+) -> Result<RegistryHiveLocation, SandboxError> {
+    match profile.identity_mode {
+        Some(IdentityMode::DedicatedUser) => {
+            if !profile.is_isolated() {
+                return Err(SandboxError::policy(
+                    "launcher-only profiles do not have isolated registry storage",
+                ));
+            }
+            let user_sid = profile.dedicated_user_sid.clone().ok_or_else(|| {
+                SandboxError::policy("dedicated user SID is not recorded for the profile")
+            })?;
+            let root_path = format!(r"HKU\{user_sid}");
+            Ok(RegistryHiveLocation::DedicatedUser {
+                user_sid,
+                root_path,
+            })
+        }
+        Some(IdentityMode::ExistingUser) => {
+            if !profile.is_isolated() {
+                return Err(SandboxError::policy(
+                    "launcher-only profiles do not have isolated registry storage",
+                ));
+            }
+            let profile_guid = normalize_profile_guid(profile);
+            let hive_file = store.sandbox_registry_hive(&profile_guid);
+            Ok(RegistryHiveLocation::VirtualHive {
+                hive_file: hive_file.to_string_lossy().into_owned(),
+            })
+        }
+        None => Err(SandboxError::policy(
+            "launcher-only profiles do not have isolated registry storage",
+        )),
+    }
+}
+
+pub fn registry_broker_pipe_name(profile_guid: &str) -> String {
+    let sanitized: String = profile_guid
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let sanitized = sanitized.trim_matches('-');
+    let sanitized = if sanitized.is_empty() {
+        "profile"
+    } else {
+        sanitized
+    };
+    format!(r"\.\pipe\husk-registry-{sanitized}")
+}
+
+pub fn registry_broker_pipe_sddl(package_sid: &str) -> Result<String, SandboxError> {
+    if !valid_sddl_sid(package_sid) {
+        return Err(SandboxError::internal("package SID is invalid"));
+    }
+    Ok(format!("D:PAI(A;;GA;;;S-1-5-18)(A;;GA;;;{package_sid})"))
+}
+
+/// Deletes all virtual registry hive files for one sandbox. Idempotent.
+pub fn delete_registry_hive_files(store: &Store, profile_guid: &str) -> Result<bool, SandboxError> {
+    let registry_dir = store.sandbox_dir(profile_guid).join("registry");
+    if !registry_dir.exists() {
+        return Ok(false);
+    }
+    fs::remove_dir_all(&registry_dir).map_err(|error| {
+        SandboxError::internal(format!("cannot delete registry hive files: {error}"))
+    })?;
+    Ok(true)
+}
+
 // ---------- Reset/delete cleanup ----------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1531,6 +1620,89 @@ mod tests {
         assert_eq!(overrides[2].1, env.local_appdata);
         assert_eq!(overrides[3].1, env.temp);
         assert_eq!(overrides[4].1, env.temp);
+    }
+
+    #[test]
+    fn registry_hive_selection_matches_identity_mode() {
+        let temp = TempDir::new("hive");
+        let store = Store::new(&temp.0);
+        let mut dedicated = Profile {
+            id: "p1".into(),
+            name: "App".into(),
+            executable: r"C:\App\app.exe".into(),
+            app_id: "app".into(),
+            process_names: vec!["app.exe".into()],
+            helper_rules: vec![],
+            launch_mode: crate::model::LaunchMode::Isolated,
+            identity_mode: Some(IdentityMode::DedicatedUser),
+            permitted_paths: vec![],
+            network_policy: crate::model::NetworkPolicy::Allow,
+            network_endpoints: vec![],
+            applock: crate::model::AppLockConfig::default(),
+            sandbox_guid: Some("guid-dedicated".into()),
+            dedicated_user_name: Some("HuskSbx0aff007b".into()),
+            dedicated_user_sid: Some("S-1-5-21-500".into()),
+            cleanup_required: false,
+        };
+        let location = registry_hive_location(&store, &dedicated).unwrap();
+        assert_eq!(
+            location,
+            RegistryHiveLocation::DedicatedUser {
+                user_sid: "S-1-5-21-500".into(),
+                root_path: r"HKU\S-1-5-21-500".into(),
+            }
+        );
+
+        dedicated.identity_mode = Some(IdentityMode::ExistingUser);
+        dedicated.sandbox_guid = Some("guid-shared".into());
+        let location = registry_hive_location(&store, &dedicated).unwrap();
+        match location {
+            RegistryHiveLocation::VirtualHive { hive_file } => {
+                assert!(hive_file.ends_with(r"guid-shared\registry\husk.hiv"));
+                assert!(hive_file.starts_with(store.root().to_string_lossy().as_ref()));
+            }
+            other => panic!("expected virtual hive, got {other:?}"),
+        }
+
+        // Dedicated mode requires a recorded SID and never falls back to shared mode.
+        dedicated.identity_mode = Some(IdentityMode::DedicatedUser);
+        dedicated.dedicated_user_sid = None;
+        let error = registry_hive_location(&store, &dedicated).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PolicyFailed);
+
+        // Launcher-only profiles have no isolated registry storage.
+        dedicated.launch_mode = crate::model::LaunchMode::LauncherOnly;
+        dedicated.identity_mode = None;
+        assert!(registry_hive_location(&store, &dedicated).is_err());
+
+        // Broker pipe names are deterministic and SDDL grants only package SID + SYSTEM.
+        assert_eq!(
+            registry_broker_pipe_name("GUID-Shared"),
+            r"\.\pipe\husk-registry-guid-shared"
+        );
+        let sddl = registry_broker_pipe_sddl("S-1-15-2-1").unwrap();
+        assert!(sddl.contains("(A;;GA;;;S-1-5-18)"));
+        assert!(sddl.contains("(A;;GA;;;S-1-15-2-1)"));
+        assert!(!sddl.contains("BA"));
+        assert!(registry_broker_pipe_sddl("bad)").is_err());
+    }
+
+    #[test]
+    fn registry_hive_files_are_removed_on_cleanup() {
+        let temp = TempDir::new("hive-cleanup");
+        let store = Store::new(&temp.0);
+        let registry = store.sandbox_dir("g1").join("registry");
+        fs::create_dir_all(&registry).unwrap();
+        fs::write(registry.join("husk.hiv"), b"hive").unwrap();
+        fs::write(registry.join("husk.hiv.LOG"), b"log").unwrap();
+        fs::write(store.sandbox_dir("g1").join("sandbox.json"), b"{}").unwrap();
+
+        assert!(delete_registry_hive_files(&store, "g1").unwrap());
+        assert!(!registry.exists());
+        // Metadata directory itself is preserved here; reset/delete removes it separately.
+        assert!(store.sandbox_dir("g1").join("sandbox.json").exists());
+        // Idempotent when already absent.
+        assert!(!delete_registry_hive_files(&store, "g1").unwrap());
     }
 
     #[test]

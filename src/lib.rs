@@ -5,6 +5,7 @@ pub mod identity;
 pub mod ipc;
 pub mod launcher;
 pub mod model;
+pub mod sandbox;
 pub mod service;
 pub mod session;
 pub mod ui;

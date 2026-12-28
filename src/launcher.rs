@@ -1,8 +1,6 @@
 use std::io;
 use std::path::Path;
 
-use serde_json::json;
-
 use crate::ipc::ErrorCode;
 use crate::model::{IdentityMode, InstanceState, LaunchMode, LaunchRecord, Profile};
 
@@ -332,6 +330,7 @@ pub struct LaunchedProcess {
     pub pid: u32,
     pub job: OwnedHandle,
     pub process: OwnedHandle,
+    pub appcontainer_package_sid: Option<String>,
 }
 
 impl LaunchedProcess {
@@ -635,7 +634,7 @@ pub fn launch_launcher_only(plan: &LaunchPlan) -> Result<LaunchedProcess, Launch
             return Err(error);
         }
     };
-    let result = spawn_process_in_job(token.raw(), plan, environment, job);
+    let result = spawn_process_in_job(token.raw(), plan, environment, job, None, &plan.owner_sid);
     // SAFETY: environment block came from CreateEnvironmentBlock.
     unsafe {
         windows_sys::Win32::System::Environment::DestroyEnvironmentBlock(environment);
@@ -667,20 +666,78 @@ pub fn launch_isolated(
     }
     let identity = crate::identity::resolve_identity(store, profile, context)
         .map_err(|error| LaunchError::new(error.code, error.message))?;
-    let raw_environment = token_environment_block(identity.token.raw())?;
-    let merged = merge_environment_block(raw_environment, &plan.environment_overrides);
+    let user_profile = context.user_profile.clone().unwrap_or_default();
+    let restricted = crate::sandbox::default_restricted_roots(&user_profile, r"C:\Users");
+    crate::sandbox::validate_no_restricted_grants(&profile.permitted_paths, &restricted)
+        .map_err(|error| LaunchError::new(error.code, error.message))?;
+    let storage = crate::sandbox::prepare_sandbox(store, profile, identity.token.raw(), &[])
+        .map_err(|error| LaunchError::new(error.code, error.message))?;
+    let package_sid = storage.appcontainer.package_sid.clone();
+    let mut granted_paths: Vec<String> = Vec::new();
+    for path in &profile.permitted_paths {
+        if let Err(error) = crate::sandbox::apply_permitted_read_grant(path, &package_sid) {
+            for granted in &granted_paths {
+                let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
+            }
+            return Err(LaunchError::new(error.code, error.message));
+        }
+        granted_paths.push(path.clone());
+    }
+    crate::sandbox::apply_low_integrity(identity.token.raw())
+        .map_err(|error| LaunchError::new(error.code, error.message))?;
+    let environment_paths =
+        crate::sandbox::environment_paths_for_package_root(&storage.paths.package_root);
+    let mut effective_plan = plan.clone();
+    effective_plan.working_directory = environment_paths.user_profile.clone();
+    effective_plan.environment_overrides =
+        crate::identity::environment_overrides(&environment_paths);
+    effective_plan.appcontainer_package_sid = Some(package_sid.clone());
+    let raw_environment = match token_environment_block(identity.token.raw()) {
+        Ok(block) => block,
+        Err(error) => {
+            for granted in &granted_paths {
+                let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
+            }
+            return Err(error);
+        }
+    };
+    let merged = merge_environment_block(raw_environment, &effective_plan.environment_overrides);
     // SAFETY: raw_environment came from CreateEnvironmentBlock.
     unsafe {
         windows_sys::Win32::System::Environment::DestroyEnvironmentBlock(raw_environment);
     }
-    let environment_block = merged?;
-    let job = create_job(&plan.job)?;
-    spawn_process_in_job(
+    let environment_block = match merged {
+        Ok(block) => block,
+        Err(error) => {
+            for granted in &granted_paths {
+                let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
+            }
+            return Err(error);
+        }
+    };
+    let job = match create_job(&effective_plan.job) {
+        Ok(job) => job,
+        Err(error) => {
+            for granted in &granted_paths {
+                let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
+            }
+            return Err(error);
+        }
+    };
+    let result = spawn_process_in_job(
         identity.token.raw(),
-        plan,
+        &effective_plan,
         environment_block.as_ptr() as *const core::ffi::c_void,
         job,
-    )
+        Some(&package_sid),
+        &identity.sid,
+    );
+    if result.is_err() {
+        for granted in &granted_paths {
+            let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
+        }
+    }
+    result
 }
 
 /// Parses a double-NUL-terminated UTF-16 environment block into key/value pairs.
@@ -756,21 +813,87 @@ fn spawn_process_in_job(
     plan: &LaunchPlan,
     environment: *const core::ffi::c_void,
     job: OwnedHandle,
+    package_sid: Option<&str>,
+    expected_user_sid: &str,
 ) -> Result<LaunchedProcess, LaunchError> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
     use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
     use windows_sys::Win32::System::Threading::{
-        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, PROCESS_INFORMATION,
-        ResumeThread, STARTUPINFOW,
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
+        STARTUPINFOEXW, UpdateProcThreadAttribute,
     };
     let executable_wide = crate::wide(&plan.executable);
     let mut command_line = crate::wide(&format!("\"{}\"", plan.executable));
     let mut desktop_wide = crate::wide(&plan.desktop_name);
     let working_directory_wide = crate::wide(&plan.working_directory);
-    // SAFETY: STARTUPINFOW is a plain C struct; zeroed with cb set is documented.
-    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
-    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    startup.lpDesktop = desktop_wide.as_mut_ptr();
+    // SAFETY: STARTUPINFOEXW is a plain C struct; zeroed is the documented initial state.
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+    let mut attribute_list: LPPROC_THREAD_ATTRIBUTE_LIST = std::ptr::null_mut();
+    let mut attribute_buffer: Vec<u8> = Vec::new();
+    let mut package_psid: windows_sys::Win32::Security::PSID = std::ptr::null_mut();
+    let mut creation_flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+    if let Some(package_sid) = package_sid {
+        startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        let mut size: usize = 0;
+        // SAFETY: sizing call with null list is documented.
+        unsafe {
+            InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+        }
+        if size == 0 {
+            return Err(LaunchError::internal("cannot size process attribute list"));
+        }
+        attribute_buffer = vec![0u8; size];
+        attribute_list = attribute_buffer.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+        // SAFETY: attribute_buffer is suitably sized for one attribute.
+        if unsafe { InitializeProcThreadAttributeList(attribute_list, 1, 0, &mut size) } == 0 {
+            return Err(LaunchError::internal(format!(
+                "cannot initialize process attribute list: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        package_psid = crate::sandbox::string_sid_to_psid(package_sid)
+            .map_err(|error| LaunchError::new(error.code, error.message))?;
+        let capabilities = SECURITY_CAPABILITIES {
+            AppContainerSid: package_psid,
+            Capabilities: std::ptr::null_mut(),
+            CapabilityCount: 0,
+            Reserved: 0,
+        };
+        // SAFETY: capabilities is valid for the duration of the call.
+        let updated = unsafe {
+            UpdateProcThreadAttribute(
+                attribute_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                &capabilities as *const SECURITY_CAPABILITIES as *const core::ffi::c_void,
+                std::mem::size_of::<SECURITY_CAPABILITIES>(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        if updated == 0 {
+            let error = io::Error::last_os_error();
+            // SAFETY: attribute_list was initialized above.
+            unsafe {
+                DeleteProcThreadAttributeList(attribute_list);
+            }
+            return Err(LaunchError::policy(format!(
+                "cannot configure AppContainer process attributes: {error}"
+            )));
+        }
+        startup.lpAttributeList = attribute_list;
+        creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
+    } else {
+        startup.StartupInfo.cb =
+            std::mem::size_of::<windows_sys::Win32::System::Threading::STARTUPINFOW>() as u32;
+    }
+    startup.StartupInfo.lpDesktop = desktop_wide.as_mut_ptr();
 
     // SAFETY: token, strings, environment block, and out structure are valid for the call.
     let created = unsafe {
@@ -781,17 +904,30 @@ fn spawn_process_in_job(
             std::ptr::null(),
             std::ptr::null(),
             0,
-            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            creation_flags,
             environment,
             working_directory_wide.as_ptr(),
-            &startup,
+            &startup.StartupInfo,
             &mut process_info,
         )
     };
+    let create_error = io::Error::last_os_error();
+    if !attribute_list.is_null() {
+        // SAFETY: attribute_list was initialized above.
+        unsafe {
+            DeleteProcThreadAttributeList(attribute_list);
+        }
+    }
+    drop(attribute_buffer);
+    if !package_psid.is_null() {
+        // SAFETY: package_psid came from ConvertStringSidToSidW.
+        unsafe {
+            LocalFree(package_psid);
+        }
+    }
     if created == 0 {
         return Err(LaunchError::identity(format!(
-            "cannot start the application: {}",
-            io::Error::last_os_error()
+            "cannot start the application: {create_error}"
         )));
     }
     let Some(process) = (unsafe { OwnedHandle::from_raw(process_info.hProcess) }) else {
@@ -808,6 +944,13 @@ fn spawn_process_in_job(
         return Err(LaunchError::internal(format!(
             "cannot assign process to job: {error}"
         )));
+    }
+    if let Err(error) = verify_process_token(process.raw(), expected_user_sid, package_sid) {
+        // SAFETY: process is suspended in the job; close kills the tree.
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), 1);
+        }
+        return Err(error);
     }
     let Some(thread) = thread else {
         // SAFETY: process is open; fail closed on a missing thread handle.
@@ -833,11 +976,115 @@ fn spawn_process_in_job(
         pid: process_info.dwProcessId,
         job,
         process,
+        appcontainer_package_sid: package_sid.map(str::to_string),
     })
 }
 
-pub fn launch_response_payload(instance: &crate::model::Instance) -> serde_json::Value {
-    json!({"instance": instance})
+fn verify_process_token(
+    process: HANDLE,
+    expected_user_sid: &str,
+    package_sid: Option<&str>,
+) -> Result<(), LaunchError> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_QUERY, TokenAppContainerSid, TokenIsAppContainer, TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: process is open and token is a valid out pointer.
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+        return Err(LaunchError::identity(
+            "cannot verify the created process token",
+        ));
+    }
+    let result = (|| -> Result<(), LaunchError> {
+        let actual_sid = token_sid(token)?;
+        if actual_sid != expected_user_sid {
+            return Err(LaunchError::identity(
+                "created process does not run under the selected identity",
+            ));
+        }
+        let mut is_appcontainer: u32 = 0;
+        let mut returned: u32 = 0;
+        // SAFETY: token is open and the u32 buffer matches TokenIsAppContainer.
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenIsAppContainer,
+                &mut is_appcontainer as *mut u32 as *mut core::ffi::c_void,
+                4,
+                &mut returned,
+            )
+        } == 0
+        {
+            return Err(LaunchError::identity(
+                "cannot verify AppContainer token state",
+            ));
+        }
+        match package_sid {
+            Some(expected_package) => {
+                if is_appcontainer == 0 {
+                    return Err(LaunchError::policy(
+                        "isolated process is not running in an AppContainer",
+                    ));
+                }
+                let mut needed: u32 = 0;
+                // SAFETY: sizing call with null buffer is documented.
+                unsafe {
+                    GetTokenInformation(
+                        token,
+                        TokenAppContainerSid,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut needed,
+                    );
+                }
+                if needed == 0 {
+                    return Err(LaunchError::identity(
+                        "cannot read the process AppContainer SID",
+                    ));
+                }
+                let mut buffer = vec![0u8; needed as usize];
+                // SAFETY: buffer is writable for `needed` bytes.
+                if unsafe {
+                    GetTokenInformation(
+                        token,
+                        TokenAppContainerSid,
+                        buffer.as_mut_ptr() as *mut core::ffi::c_void,
+                        needed,
+                        &mut needed,
+                    )
+                } == 0
+                {
+                    return Err(LaunchError::identity(
+                        "cannot read the process AppContainer SID",
+                    ));
+                }
+                // TOKEN_APPCONTAINER_INFORMATION { TokenAppContainer: PSID }
+                let sid_pointer = unsafe { *(buffer.as_ptr() as *const *mut core::ffi::c_void) };
+                let actual_package = crate::sandbox::sid_to_string_for_check(sid_pointer)?;
+                if actual_package != expected_package {
+                    return Err(LaunchError::identity(
+                        "created process AppContainer SID does not match the sandbox",
+                    ));
+                }
+            }
+            None => {
+                if is_appcontainer != 0 {
+                    return Err(LaunchError::policy(
+                        "launcher-only process must not run in an AppContainer",
+                    ));
+                }
+            }
+        }
+        let _ = TokenUser;
+        Ok(())
+    })();
+    // SAFETY: token was opened above.
+    unsafe {
+        CloseHandle(token);
+    }
+    result
 }
 
 #[cfg(test)]

@@ -737,6 +737,26 @@ pub fn provision_dedicated_user(
     Ok(DedicatedUser { name, sid })
 }
 
+/// Removes the dedicated user's Windows profile directory when possible.
+pub fn delete_dedicated_profile(profile: &Profile) -> Result<(), IdentityError> {
+    if profile.identity_mode != Some(IdentityMode::DedicatedUser) {
+        return Ok(());
+    }
+    let Some(sid) = &profile.dedicated_user_sid else {
+        return Ok(());
+    };
+    let sid_wide = crate::wide(sid);
+    // SAFETY: sid_wide is a NUL-terminated UTF-16 SID string; null profile path means default.
+    unsafe {
+        windows_sys::Win32::UI::Shell::DeleteProfileW(
+            sid_wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+    }
+    Ok(())
+}
+
 /// Removes the dedicated user and its stored secret (used by delete_sandbox).
 pub fn remove_dedicated_user(store: &Store, profile: &Profile) -> Result<(), IdentityError> {
     if let Some(name) = &profile.dedicated_user_name {

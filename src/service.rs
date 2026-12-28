@@ -15,6 +15,7 @@ use crate::config::{ConfigError, Store};
 use crate::ipc::{ErrorCode, Request, Response};
 use crate::launcher::{self, LaunchContext, LaunchedProcess};
 use crate::model::{Config, IdentityMode, Instance, InstanceState, Profile, RemovedProfile};
+use crate::sandbox::{self, CleanupMode, CleanupStep};
 use crate::session;
 
 pub const UI_PIPE_NAME: &str = r"\\.\pipe\husk-ui";
@@ -661,6 +662,15 @@ impl ServiceCore {
             "change_identity" => self.handle_change_identity(connection_id, request, now_ms),
             "launch" => self.handle_launch(request),
             "terminate" => self.handle_terminate(request),
+            "vfs_list" => self.handle_vfs_list(connection_id, request, now_ms),
+            "vfs_import" => self.handle_vfs_import(connection_id, request, now_ms),
+            "vfs_delete" => self.handle_vfs_delete(connection_id, request, now_ms),
+            "reset_sandbox" => {
+                self.handle_cleanup(connection_id, request, now_ms, CleanupMode::Reset)
+            }
+            "delete_sandbox" => {
+                self.handle_cleanup(connection_id, request, now_ms, CleanupMode::Delete)
+            }
             other => Response::error(
                 request.id,
                 ErrorCode::Invalid,
@@ -1130,6 +1140,13 @@ impl ServiceCore {
             Some(profile) => profile.clone(),
             None => return Response::error(request.id, ErrorCode::NotFound, "profile not found"),
         };
+        if profile.cleanup_required {
+            return Response::error(
+                request.id,
+                ErrorCode::Conflict,
+                "sandbox cleanup is required before launch",
+            );
+        }
         if let Some(existing) = self
             .instances
             .iter()
@@ -1211,7 +1228,8 @@ impl ServiceCore {
                 return Response::error(request.id, error.code, error.message);
             }
         };
-        let record = launcher::build_launch_record(&plan, launched.pid);
+        let mut record = launcher::build_launch_record(&plan, launched.pid);
+        record.appcontainer_sid = launched.appcontainer_package_sid.clone();
         let instance = Instance {
             record,
             instance_number,
@@ -1283,6 +1301,274 @@ impl ServiceCore {
             .session(instance.record.session_id)
             .pid(instance.record.pid)
             .detail("terminated process tree");
+        if let Err(error) = self.record_audit(event) {
+            return Self::error_response(request.id, error);
+        }
+        Response::ok(request.id, json!({"ok": true}))
+    }
+
+    fn sandbox_root(&self, profile: &Profile) -> Result<std::path::PathBuf, ServiceError> {
+        let profile_guid = sandbox::normalize_profile_guid(profile);
+        let metadata = sandbox::read_sandbox_metadata(&self.store, &profile_guid)
+            .map_err(|error| ServiceError::new(error.code, error.message))?
+            .ok_or_else(|| {
+                ServiceError::new(ErrorCode::NotFound, "sandbox storage is not initialized")
+            })?;
+        Ok(std::path::PathBuf::from(metadata.package_root))
+    }
+
+    fn handle_vfs_list(&mut self, connection_id: u64, request: &Request, now_ms: u64) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let Some(profile) = self.config.find_profile(profile_id).cloned() else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
+        };
+        if !profile.is_isolated() {
+            return Response::error(
+                request.id,
+                ErrorCode::PolicyFailed,
+                "virtual filesystem is only available for isolated profiles",
+            );
+        }
+        let root = match self.sandbox_root(&profile) {
+            Ok(root) => root,
+            Err(error) => return Self::error_response(request.id, error),
+        };
+        let path = request
+            .params
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match sandbox::vfs_list(&root, path) {
+            Ok(entries) => {
+                let entries = serde_json::to_value(entries).unwrap_or_else(|_| json!([]));
+                Response::ok(request.id, json!({"entries": entries}))
+            }
+            Err(error) => Response::error(request.id, error.code, error.message),
+        }
+    }
+
+    fn handle_vfs_import(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let Some(path) = request.params.get("path").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "path is required");
+        };
+        let Some(source_path) = request.params.get("source_path").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "source_path is required");
+        };
+        let Some(profile) = self.config.find_profile(profile_id).cloned() else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
+        };
+        if !profile.is_isolated() {
+            return Response::error(
+                request.id,
+                ErrorCode::PolicyFailed,
+                "virtual filesystem is only available for isolated profiles",
+            );
+        }
+        let root = match self.sandbox_root(&profile) {
+            Ok(root) => root,
+            Err(error) => return Self::error_response(request.id, error),
+        };
+        if let Err(error) = sandbox::vfs_import(&root, path, std::path::Path::new(source_path)) {
+            return Response::error(request.id, error.code, error.message);
+        }
+        let event = AuditEvent::new(AuditEventKind::ProfileChange, self.owner_sid.clone(), "ok")
+            .profile(profile_id)
+            .detail("virtual filesystem file imported");
+        if let Err(error) = self.record_audit(event) {
+            return Self::error_response(request.id, error);
+        }
+        Response::ok(request.id, json!({"ok": true}))
+    }
+
+    fn handle_vfs_delete(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let Some(path) = request.params.get("path").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "path is required");
+        };
+        let Some(profile) = self.config.find_profile(profile_id).cloned() else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
+        };
+        if !profile.is_isolated() {
+            return Response::error(
+                request.id,
+                ErrorCode::PolicyFailed,
+                "virtual filesystem is only available for isolated profiles",
+            );
+        }
+        let root = match self.sandbox_root(&profile) {
+            Ok(root) => root,
+            Err(error) => return Self::error_response(request.id, error),
+        };
+        if let Err(error) = sandbox::vfs_delete(&root, path) {
+            return Response::error(request.id, error.code, error.message);
+        }
+        let event = AuditEvent::new(AuditEventKind::ProfileChange, self.owner_sid.clone(), "ok")
+            .profile(profile_id)
+            .detail("virtual filesystem entry deleted");
+        if let Err(error) = self.record_audit(event) {
+            return Self::error_response(request.id, error);
+        }
+        Response::ok(request.id, json!({"ok": true}))
+    }
+
+    fn handle_cleanup(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+        mode: CleanupMode,
+    ) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let profile_id = profile_id.to_string();
+        let Some(index) = self
+            .config
+            .profiles
+            .iter()
+            .position(|profile| profile.id == profile_id)
+        else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
+        };
+        let profile = self.config.profiles[index].clone();
+        if let Some(process) = self.processes.remove(&profile_id) {
+            process.terminate_tree(launcher::GRACEFUL_TERMINATE_TIMEOUT_MS);
+        }
+        if let Some(instance_index) = self
+            .instances
+            .iter()
+            .position(|instance| instance.record.profile_id == profile_id)
+        {
+            let mut instance = self.instances.remove(instance_index);
+            instance.record.state = InstanceState::Stopped;
+            instance.record.terminal_status = Some(
+                if mode == CleanupMode::Reset {
+                    "reset"
+                } else {
+                    "deleted"
+                }
+                .into(),
+            );
+            let _ = self.append_history(&instance);
+        }
+        let store = self.store.clone();
+        let profile_guid = sandbox::normalize_profile_guid(&profile);
+        let metadata = sandbox::read_sandbox_metadata(&store, &profile_guid)
+            .ok()
+            .flatten();
+        let steps = sandbox::cleanup_steps(mode, profile.identity_mode);
+        let report = sandbox::execute_cleanup(&steps, |step| match step {
+            CleanupStep::TerminateProcessTree | CleanupStep::StopRegistryBroker => Ok(()),
+            CleanupStep::RevokeReadGrants => {
+                if let Some(metadata) = &metadata {
+                    for path in &profile.permitted_paths {
+                        sandbox::revoke_permitted_read_grant(path, &metadata.package_sid)
+                            .map_err(|error| error.message)?;
+                    }
+                }
+                Ok(())
+            }
+            CleanupStep::DeleteRegistryHive => {
+                let registry = store.sandbox_dir(&profile_guid).join("registry");
+                if registry.exists() {
+                    fs::remove_dir_all(&registry).map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            }
+            CleanupStep::DeletePackageFolder => {
+                if let Some(metadata) = &metadata {
+                    let folder = std::path::Path::new(&metadata.package_root);
+                    if folder.is_dir() {
+                        fs::remove_dir_all(folder).map_err(|error| error.to_string())?;
+                    }
+                }
+                Ok(())
+            }
+            CleanupStep::DeleteAppContainerProfile => {
+                sandbox::delete_appcontainer_profile(&profile_guid).map_err(|error| error.message)
+            }
+            CleanupStep::DeleteDedicatedUserProfile => {
+                crate::identity::delete_dedicated_profile(&profile).map_err(|error| error.message)
+            }
+            CleanupStep::DeleteWindowsUser => {
+                crate::identity::remove_dedicated_user(&store, &profile)
+                    .map_err(|error| error.message)
+            }
+        });
+        let _ = self.save_instances();
+        if !report.success {
+            if let Some(stored) = self.config.profiles.get_mut(index) {
+                stored.cleanup_required = true;
+            }
+            let _ = self.store.save_config(&self.config);
+            let detail = report
+                .failed
+                .as_ref()
+                .map(|(step, message)| format!("cleanup step {step:?} failed: {message}"))
+                .unwrap_or_else(|| "sandbox cleanup failed".into());
+            let event = AuditEvent::new(AuditEventKind::Cleanup, self.owner_sid.clone(), "failed")
+                .profile(&profile_id)
+                .detail(&detail);
+            let _ = self.record_audit(event);
+            return Response::error(
+                request.id,
+                ErrorCode::Internal,
+                format!("sandbox cleanup incomplete: {detail}"),
+            );
+        }
+        let leftover = self.store.sandbox_dir(&profile_guid);
+        if leftover.is_dir() {
+            let _ = fs::remove_dir_all(&leftover);
+        }
+        if mode == CleanupMode::Delete {
+            self.config.profiles.remove(index);
+            self.config.removed_profiles.push(RemovedProfile {
+                profile_id: profile.id.clone(),
+                executable: profile.executable.clone(),
+                process_names: profile.process_names.clone(),
+            });
+        } else if let Some(stored) = self.config.profiles.get_mut(index) {
+            stored.cleanup_required = false;
+        }
+        if let Err(error) = self.store.save_config(&self.config) {
+            return Response::error(request.id, ErrorCode::Internal, error.to_string());
+        }
+        let event = AuditEvent::new(AuditEventKind::Cleanup, self.owner_sid.clone(), "ok")
+            .profile(&profile_id)
+            .detail(if mode == CleanupMode::Reset {
+                "sandbox data reset"
+            } else {
+                "sandbox data deleted"
+            });
         if let Err(error) = self.record_audit(event) {
             return Self::error_response(request.id, error);
         }

@@ -1,0 +1,1592 @@
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::Store;
+use crate::identity::{SandboxEnvironmentPaths, environment_overrides};
+use crate::ipc::ErrorCode;
+use crate::model::{IdentityMode, Profile};
+
+pub const APPCONTAINER_PREFIX: &str = "HuskSandbox.";
+pub const SYSTEM_SID: &str = "S-1-5-18";
+pub const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+pub const LOW_INTEGRITY_SDDL: &str = "S:(ML;;NW;;;LW)";
+pub const SANDBOX_METADATA_FILE: &str = "sandbox.json";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl SandboxError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn vfs_denied(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::VfsDenied, message)
+    }
+
+    pub fn policy(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::PolicyFailed, message)
+    }
+
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Invalid, message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::NotFound, message)
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Internal, message)
+    }
+}
+
+impl fmt::Display for SandboxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for SandboxError {}
+
+// ---------- Naming and paths ----------
+
+pub fn normalize_profile_guid(profile: &Profile) -> String {
+    profile
+        .sandbox_guid
+        .as_deref()
+        .filter(|guid| !guid.trim().is_empty())
+        .unwrap_or(&profile.id)
+        .trim()
+        .to_string()
+}
+
+/// Stable AppContainer profile name for a sandbox GUID.
+pub fn appcontainer_profile_name(profile_guid: &str) -> String {
+    let mut sanitized = String::new();
+    for character in profile_guid.trim().to_ascii_lowercase().chars() {
+        if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+            sanitized.push(character);
+        } else if !sanitized.ends_with('-') {
+            sanitized.push('-');
+        }
+    }
+    let sanitized = sanitized.trim_matches('-');
+    let sanitized = if sanitized.is_empty() {
+        "profile"
+    } else {
+        sanitized
+    };
+    let mut name = format!("{APPCONTAINER_PREFIX}{sanitized}");
+    if name.len() > 64 {
+        name.truncate(64);
+        name = name.trim_end_matches('-').to_string();
+    }
+    name
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxPaths {
+    pub package_root: PathBuf,
+    pub home: PathBuf,
+    pub appdata: PathBuf,
+    pub local_appdata: PathBuf,
+    pub temp: PathBuf,
+    pub metadata_root: PathBuf,
+    pub registry_dir: PathBuf,
+    pub registry_hive: PathBuf,
+}
+
+pub fn sandbox_paths_from_package_root(package_root: &Path, metadata_root: &Path) -> SandboxPaths {
+    SandboxPaths {
+        package_root: package_root.to_path_buf(),
+        home: package_root.join("home"),
+        appdata: package_root.join("appdata").join("roaming"),
+        local_appdata: package_root.join("appdata").join("local"),
+        temp: package_root.join("temp"),
+        metadata_root: metadata_root.to_path_buf(),
+        registry_dir: metadata_root.join("registry"),
+        registry_hive: metadata_root.join("registry").join("husk.hiv"),
+    }
+}
+
+pub fn environment_paths_for_package_root(package_root: &Path) -> SandboxEnvironmentPaths {
+    let paths = sandbox_paths_from_package_root(package_root, package_root);
+    SandboxEnvironmentPaths {
+        user_profile: paths.home.to_string_lossy().into_owned(),
+        appdata: paths.appdata.to_string_lossy().into_owned(),
+        local_appdata: paths.local_appdata.to_string_lossy().into_owned(),
+        temp: paths.temp.to_string_lossy().into_owned(),
+    }
+}
+
+pub fn sandbox_environment_overrides(package_root: &Path) -> Vec<(String, String)> {
+    environment_overrides(&environment_paths_for_package_root(package_root))
+}
+
+// ---------- Path confinement (VFS) ----------
+
+pub fn has_reparse_attribute(attributes: u32) -> bool {
+    attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+fn is_reparse_path(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            has_reparse_attribute(metadata.file_attributes()) || metadata.file_type().is_symlink()
+        }
+        Err(_) => false,
+    }
+}
+
+/// Validates a VFS relative path, rejecting parent traversal, absolute, drive, and UNC paths.
+pub fn validate_vfs_relative_path(requested: &str) -> Result<Vec<String>, SandboxError> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(SandboxError::vfs_denied(
+            "absolute and UNC paths are not allowed in sandbox storage",
+        ));
+    }
+    if trimmed.contains(':') {
+        return Err(SandboxError::vfs_denied(
+            "drive-qualified paths are not allowed in sandbox storage",
+        ));
+    }
+    let mut parts = Vec::new();
+    for part in trimmed.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err(SandboxError::vfs_denied(
+                "parent directory traversal is not allowed",
+            ));
+        }
+        if part.contains('\0') {
+            return Err(SandboxError::vfs_denied("invalid sandbox path"));
+        }
+        parts.push(part.to_string());
+    }
+    Ok(parts)
+}
+
+/// Resolves a VFS relative path inside the sandbox root, rejecting escapes and reparse points.
+pub fn confine_sandbox_path(root: &Path, requested: &str) -> Result<PathBuf, SandboxError> {
+    if !root.is_absolute() {
+        return Err(SandboxError::internal("sandbox root must be absolute"));
+    }
+    if is_reparse_path(root) {
+        return Err(SandboxError::vfs_denied(
+            "sandbox root must not be a reparse point",
+        ));
+    }
+    let parts = validate_vfs_relative_path(requested)?;
+    let mut current = root.to_path_buf();
+    for part in &parts {
+        current.push(part);
+        if !current.starts_with(root) {
+            return Err(SandboxError::vfs_denied(
+                "path escapes the sandbox storage root",
+            ));
+        }
+        if is_reparse_path(&current) {
+            return Err(SandboxError::vfs_denied(
+                "reparse points are not allowed in sandbox storage",
+            ));
+        }
+    }
+    Ok(current)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VfsEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+pub fn vfs_list(root: &Path, requested: &str) -> Result<Vec<VfsEntry>, SandboxError> {
+    let path = confine_sandbox_path(root, requested)?;
+    if !path.exists() {
+        return Err(SandboxError::not_found("sandbox path not found"));
+    }
+    if !path.is_dir() {
+        return Err(SandboxError::vfs_denied("sandbox path is not a directory"));
+    }
+    let mut entries = Vec::new();
+    let read_dir =
+        fs::read_dir(&path).map_err(|error| SandboxError::internal(error.to_string()))?;
+    for entry in read_dir {
+        let entry = entry.map_err(|error| SandboxError::internal(error.to_string()))?;
+        let entry_path = entry.path();
+        if is_reparse_path(&entry_path) {
+            // Reparse points are never surfaced as sandbox contents.
+            continue;
+        }
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        entries.push(VfsEntry {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            is_dir: metadata.is_dir(),
+            size: metadata.len(),
+        });
+    }
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(entries)
+}
+
+pub fn vfs_import(root: &Path, requested: &str, source: &Path) -> Result<(), SandboxError> {
+    if !source.is_absolute() {
+        return Err(SandboxError::invalid("source path must be absolute"));
+    }
+    let source_metadata = fs::metadata(source)
+        .map_err(|error| SandboxError::invalid(format!("source file is not readable: {error}")))?;
+    if !source_metadata.is_file() {
+        return Err(SandboxError::invalid("source must be a regular file"));
+    }
+    let destination = confine_sandbox_path(root, requested)?;
+    if destination == root || requested.trim().is_empty() {
+        return Err(SandboxError::vfs_denied(
+            "a destination file path is required",
+        ));
+    }
+    if destination.is_dir() {
+        return Err(SandboxError::vfs_denied("cannot import over a directory"));
+    }
+    if let Some(parent) = destination.parent() {
+        let relative_parent = parent
+            .strip_prefix(root)
+            .map_err(|_| SandboxError::vfs_denied("path escapes the sandbox storage root"))?;
+        let mut current = root.to_path_buf();
+        for component in relative_parent.components() {
+            current.push(component);
+            if is_reparse_path(&current) {
+                return Err(SandboxError::vfs_denied(
+                    "reparse points are not allowed in sandbox storage",
+                ));
+            }
+            if !current.exists() {
+                fs::create_dir(&current)
+                    .map_err(|error| SandboxError::internal(error.to_string()))?;
+            }
+        }
+    }
+    fs::copy(source, &destination).map_err(|error| SandboxError::internal(error.to_string()))?;
+    Ok(())
+}
+
+pub fn vfs_delete(root: &Path, requested: &str) -> Result<(), SandboxError> {
+    let parts = validate_vfs_relative_path(requested)?;
+    if parts.is_empty() {
+        return Err(SandboxError::vfs_denied(
+            "the sandbox storage root cannot be deleted through the virtual filesystem",
+        ));
+    }
+    let path = confine_sandbox_path(root, requested)?;
+    if !path.exists() {
+        return Err(SandboxError::not_found("sandbox path not found"));
+    }
+    if path.is_dir() {
+        fs::remove_dir_all(&path).map_err(|error| SandboxError::internal(error.to_string()))?;
+    } else {
+        fs::remove_file(&path).map_err(|error| SandboxError::internal(error.to_string()))?;
+    }
+    Ok(())
+}
+
+// ---------- Restricted roots and permitted read grants ----------
+
+pub fn default_restricted_roots(user_profile: &str, other_users_root: &str) -> Vec<String> {
+    let user = user_profile.trim_end_matches(['\\', '/']).to_string();
+    let mut roots = vec![
+        format!("{user}\\AppData"),
+        format!("{user}\\Documents"),
+        format!("{user}\\Desktop"),
+        format!("{user}\\Downloads"),
+        other_users_root.trim_end_matches(['\\', '/']).to_string(),
+        r"C:\Windows\System32\config".to_string(),
+        r"C:\ProgramData\Microsoft\Credentials".to_string(),
+        r"C:\ProgramData\Microsoft\Vault".to_string(),
+    ];
+    roots.retain(|root| !root.is_empty());
+    roots
+}
+
+fn normalize_compare_path(path: &str) -> String {
+    let mut normalized = path.trim().replace('/', "\\").to_ascii_lowercase();
+    while normalized.len() > 3 && normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    normalized
+}
+
+/// True when a proposed read grant equals, contains, or sits inside a restricted root.
+pub fn grant_covers_restricted(path: &str, restricted_roots: &[String]) -> bool {
+    let candidate = normalize_compare_path(path);
+    if candidate.is_empty() {
+        return false;
+    }
+    restricted_roots.iter().any(|root| {
+        let root = normalize_compare_path(root);
+        if root.is_empty() {
+            return false;
+        }
+        candidate == root
+            || root.starts_with(&format!("{candidate}\\"))
+            || candidate.starts_with(&format!("{root}\\"))
+            || candidate == "c:\\"
+    })
+}
+
+pub fn validate_permitted_path(
+    path: &str,
+    restricted_roots: &[String],
+) -> Result<(), SandboxError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(SandboxError::invalid("permitted directory path is empty"));
+    }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err(SandboxError::policy(
+            "permitted directories must not be UNC paths",
+        ));
+    }
+    if !Path::new(trimmed).is_absolute() {
+        return Err(SandboxError::invalid(
+            "permitted directories must be absolute paths",
+        ));
+    }
+    if trimmed.split(['/', '\\']).any(|part| part == "..") {
+        return Err(SandboxError::policy(
+            "permitted directories must not contain parent traversal",
+        ));
+    }
+    if grant_covers_restricted(trimmed, restricted_roots) {
+        return Err(SandboxError::policy(
+            "permitted directory is restricted or covers a restricted root",
+        ));
+    }
+    Ok(())
+}
+
+/// Launch-time fail-closed check: no permitted read grant may cover a restricted root.
+pub fn validate_no_restricted_grants(
+    permitted_paths: &[String],
+    restricted_roots: &[String],
+) -> Result<(), SandboxError> {
+    for path in permitted_paths {
+        validate_permitted_path(path, restricted_roots)?;
+    }
+    Ok(())
+}
+
+// ---------- ACL plans ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AclRights {
+    FullControl,
+    ReadExecute,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AclInheritance {
+    None,
+    ContainerAndObject,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclEntry {
+    pub principal: String,
+    pub rights: AclRights,
+    pub inheritance: AclInheritance,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclPlan {
+    pub path: PathBuf,
+    pub owner_sid: Option<String>,
+    pub protected: bool,
+    pub entries: Vec<AclEntry>,
+    pub low_integrity: bool,
+}
+
+fn valid_sddl_sid(sid: &str) -> bool {
+    let Some(rest) = sid.strip_prefix("S-1-") else {
+        return false;
+    };
+    !rest.is_empty()
+        && sid.len() <= 184
+        && rest
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '-')
+}
+
+pub fn storage_acl_plan(paths: &SandboxPaths, package_sid: &str) -> Vec<AclPlan> {
+    let directories = [
+        &paths.package_root,
+        &paths.home,
+        &paths.appdata,
+        &paths.local_appdata,
+        &paths.temp,
+    ];
+    directories
+        .iter()
+        .map(|directory| AclPlan {
+            path: (*directory).clone(),
+            owner_sid: Some(SYSTEM_SID.to_string()),
+            protected: true,
+            entries: vec![
+                AclEntry {
+                    principal: SYSTEM_SID.to_string(),
+                    rights: AclRights::FullControl,
+                    inheritance: AclInheritance::ContainerAndObject,
+                },
+                AclEntry {
+                    principal: package_sid.to_string(),
+                    rights: AclRights::FullControl,
+                    inheritance: AclInheritance::ContainerAndObject,
+                },
+            ],
+            low_integrity: true,
+        })
+        .collect()
+}
+
+pub fn metadata_acl_plan(path: &Path) -> AclPlan {
+    AclPlan {
+        path: path.to_path_buf(),
+        owner_sid: Some(SYSTEM_SID.to_string()),
+        protected: true,
+        entries: vec![
+            AclEntry {
+                principal: SYSTEM_SID.to_string(),
+                rights: AclRights::FullControl,
+                inheritance: AclInheritance::ContainerAndObject,
+            },
+            AclEntry {
+                principal: ADMINISTRATORS_SID.to_string(),
+                rights: AclRights::FullControl,
+                inheritance: AclInheritance::ContainerAndObject,
+            },
+        ],
+        low_integrity: false,
+    }
+}
+
+pub fn permitted_read_acl_plan(path: &str, package_sid: &str) -> Result<AclPlan, SandboxError> {
+    if !valid_sddl_sid(package_sid) {
+        return Err(SandboxError::internal("package SID is invalid"));
+    }
+    Ok(AclPlan {
+        path: PathBuf::from(path),
+        owner_sid: None,
+        protected: false,
+        entries: vec![AclEntry {
+            principal: package_sid.to_string(),
+            rights: AclRights::ReadExecute,
+            inheritance: AclInheritance::ContainerAndObject,
+        }],
+        low_integrity: false,
+    })
+}
+
+pub fn acl_plan_to_sddl(plan: &AclPlan) -> Result<String, SandboxError> {
+    let mut sddl = String::new();
+    if let Some(owner) = &plan.owner_sid {
+        if !valid_sddl_sid(owner) {
+            return Err(SandboxError::internal("ACL owner SID is invalid"));
+        }
+        sddl.push_str(&format!("O:{owner}"));
+    }
+    sddl.push_str(if plan.protected { "D:P" } else { "D:" });
+    for entry in &plan.entries {
+        if !valid_sddl_sid(&entry.principal) {
+            return Err(SandboxError::internal("ACL entry SID is invalid"));
+        }
+        let rights = match entry.rights {
+            AclRights::FullControl => "FA",
+            AclRights::ReadExecute => "GRGX",
+        };
+        let flags = match entry.inheritance {
+            AclInheritance::None => "",
+            AclInheritance::ContainerAndObject => "OICI",
+        };
+        sddl.push_str(&format!("(A;{flags};{rights};;;{})", entry.principal));
+    }
+    if plan.low_integrity {
+        sddl.push_str(LOW_INTEGRITY_SDDL);
+    }
+    Ok(sddl)
+}
+
+fn apply_sddl_plan(plan: &AclPlan) -> Result<(), SandboxError> {
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        SetNamedSecurityInfoW,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
+        GetSecurityDescriptorSacl, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID,
+    };
+    let sddl = acl_plan_to_sddl(plan)?;
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: sddl is NUL-terminated UTF-16 and descriptor is an out pointer.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            crate::wide(&sddl).as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(SandboxError::internal(format!(
+            "cannot build security descriptor: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut owner_defaulted = 0;
+    let mut dacl_present = 0;
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut dacl_defaulted = 0;
+    let mut sacl_present = 0;
+    let mut sacl: *mut ACL = std::ptr::null_mut();
+    let mut sacl_defaulted = 0;
+    let mut result = Ok(());
+    // SAFETY: descriptor is a valid security descriptor from ConvertStringSecurityDescriptor.
+    unsafe {
+        if plan.owner_sid.is_some()
+            && GetSecurityDescriptorOwner(descriptor, &mut owner, &mut owner_defaulted) == 0
+        {
+            result = Err(SandboxError::internal("cannot read ACL owner"));
+        }
+        if result.is_ok()
+            && GetSecurityDescriptorDacl(
+                descriptor,
+                &mut dacl_present,
+                &mut dacl,
+                &mut dacl_defaulted,
+            ) == 0
+        {
+            result = Err(SandboxError::internal("cannot read ACL DACL"));
+        }
+        if result.is_ok()
+            && plan.low_integrity
+            && GetSecurityDescriptorSacl(
+                descriptor,
+                &mut sacl_present,
+                &mut sacl,
+                &mut sacl_defaulted,
+            ) == 0
+        {
+            result = Err(SandboxError::internal("cannot read ACL label"));
+        }
+        if result.is_ok() {
+            let mut info = DACL_SECURITY_INFORMATION;
+            let owner_param = if plan.owner_sid.is_some() {
+                info |= OWNER_SECURITY_INFORMATION;
+                owner
+            } else {
+                std::ptr::null_mut()
+            };
+            let sacl_param = if plan.low_integrity && sacl_present != 0 {
+                info |= LABEL_SECURITY_INFORMATION;
+                sacl
+            } else {
+                std::ptr::null()
+            };
+            let path_wide = crate::wide(&plan.path.to_string_lossy());
+            let status = SetNamedSecurityInfoW(
+                path_wide.as_ptr(),
+                SE_FILE_OBJECT,
+                info,
+                owner_param,
+                std::ptr::null_mut(),
+                dacl,
+                sacl_param,
+            );
+            if status != ERROR_SUCCESS {
+                result = Err(SandboxError::internal(format!(
+                    "cannot apply ACL to {}: status {status}",
+                    plan.path.display()
+                )));
+            }
+        }
+        LocalFree(descriptor);
+    }
+    result
+}
+
+fn modify_permitted_dacl(path: &Path, package_sid: &str, revoke: bool) -> Result<(), SandboxError> {
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
+        REVOKE_ACCESS, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID,
+        TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
+    let path_wide = crate::wide(&path.to_string_lossy());
+    let mut old_dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: out pointers are valid and old_dacl/descriptor are freed below.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            path_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut old_dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(SandboxError::internal(format!(
+            "cannot read ACL of {}: status {status}",
+            path.display()
+        )));
+    }
+    let sid_wide = crate::wide(package_sid);
+    let mut sid: windows_sys::Win32::Security::PSID = std::ptr::null_mut();
+    // SAFETY: sid_wide is NUL-terminated UTF-16 and sid is an out pointer.
+    if unsafe { ConvertStringSidToSidW(sid_wide.as_ptr(), &mut sid) } == 0 {
+        // SAFETY: descriptor came from GetNamedSecurityInfoW.
+        unsafe {
+            LocalFree(descriptor);
+        }
+        return Err(SandboxError::internal("cannot convert package SID"));
+    }
+    let trustee = TRUSTEE_W {
+        pMultipleTrustee: std::ptr::null_mut(),
+        MultipleTrusteeOperation: 0,
+        TrusteeForm: TRUSTEE_IS_SID,
+        TrusteeType: TRUSTEE_IS_UNKNOWN,
+        ptstrName: sid as windows_sys::core::PWSTR,
+    };
+    let access = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+        grfAccessMode: if revoke { REVOKE_ACCESS } else { GRANT_ACCESS },
+        grfInheritance: windows_sys::Win32::Security::SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        Trustee: trustee,
+    };
+    let mut new_dacl: *mut ACL = std::ptr::null_mut();
+    // SAFETY: access, old_dacl, and new_dacl are valid for the call.
+    let status = unsafe { SetEntriesInAclW(1, &access, old_dacl, &mut new_dacl) };
+    let mut result = Ok(());
+    if status != ERROR_SUCCESS {
+        result = Err(SandboxError::internal(format!(
+            "cannot build ACL for {}: status {status}",
+            path.display()
+        )));
+    } else {
+        // SAFETY: new_dacl is valid and path_wide is NUL-terminated UTF-16.
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                path_wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                new_dacl,
+                std::ptr::null(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            result = Err(SandboxError::internal(format!(
+                "cannot update ACL of {}: status {status}",
+                path.display()
+            )));
+        }
+    }
+    // SAFETY: all allocations came from Win32 LocalAlloc paths.
+    unsafe {
+        if !new_dacl.is_null() {
+            LocalFree(new_dacl as *mut core::ffi::c_void);
+        }
+        LocalFree(sid);
+        LocalFree(descriptor);
+    }
+    result
+}
+
+pub fn apply_permitted_read_grant(path: &str, package_sid: &str) -> Result<(), SandboxError> {
+    let plan = permitted_read_acl_plan(path, package_sid)?;
+    let path_ref = Path::new(&plan.path);
+    if !path_ref.is_dir() {
+        return Err(SandboxError::invalid(format!(
+            "permitted directory does not exist: {}",
+            plan.path.display()
+        )));
+    }
+    modify_permitted_dacl(path_ref, package_sid, false)
+}
+
+pub fn revoke_permitted_read_grant(path: &str, package_sid: &str) -> Result<(), SandboxError> {
+    let path_ref = Path::new(path);
+    if !path_ref.exists() {
+        return Ok(());
+    }
+    modify_permitted_dacl(path_ref, package_sid, true)
+}
+
+// ---------- AppContainer profile and sandbox preparation ----------
+
+struct ImpersonationGuard;
+
+impl ImpersonationGuard {
+    fn impersonate(token: windows_sys::Win32::Foundation::HANDLE) -> Result<Self, SandboxError> {
+        use windows_sys::Win32::Security::ImpersonateLoggedOnUser;
+        // SAFETY: token is an open primary/impersonation token for the identity.
+        if unsafe { ImpersonateLoggedOnUser(token) } == 0 {
+            return Err(SandboxError::policy(format!(
+                "cannot impersonate the selected identity: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for ImpersonationGuard {
+    fn drop(&mut self) {
+        // SAFETY: reverts the impersonation started by ImpersonationGuard::impersonate.
+        unsafe {
+            windows_sys::Win32::Security::RevertToSelf();
+        }
+    }
+}
+
+pub(crate) fn sid_to_string_for_check(
+    sid: windows_sys::Win32::Security::PSID,
+) -> Result<String, crate::launcher::LaunchError> {
+    if sid.is_null() {
+        return Err(crate::launcher::LaunchError::identity(
+            "process AppContainer SID is missing",
+        ));
+    }
+    sid_to_string(sid).map_err(|error| crate::launcher::LaunchError::identity(error.message))
+}
+
+fn sid_to_string(sid: windows_sys::Win32::Security::PSID) -> Result<String, SandboxError> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    let mut pointer: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: sid is a valid PSID and pointer is an out pointer.
+    if unsafe { ConvertSidToStringSidW(sid, &mut pointer) } == 0 {
+        return Err(SandboxError::internal("cannot format SID"));
+    }
+    let mut length = 0usize;
+    // SAFETY: pointer is a NUL-terminated UTF-16 allocation from LocalAlloc.
+    let text = unsafe {
+        while *pointer.add(length) != 0 {
+            length += 1;
+        }
+        let value = String::from_utf16_lossy(std::slice::from_raw_parts(pointer, length));
+        LocalFree(pointer as *mut core::ffi::c_void);
+        value
+    };
+    Ok(text)
+}
+
+pub(crate) fn string_sid_to_psid(
+    sid: &str,
+) -> Result<windows_sys::Win32::Security::PSID, SandboxError> {
+    use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+    let wide = crate::wide(sid);
+    let mut pointer: windows_sys::Win32::Security::PSID = std::ptr::null_mut();
+    // SAFETY: wide is NUL-terminated UTF-16 and pointer is an out pointer.
+    if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut pointer) } == 0 {
+        return Err(SandboxError::internal("cannot convert SID string"));
+    }
+    Ok(pointer)
+}
+
+fn capability_sids(
+    capabilities: &[String],
+) -> Result<Vec<windows_sys::Win32::Security::PSID>, SandboxError> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::DeriveCapabilitySidsFromName;
+    let mut sids = Vec::new();
+    for capability in capabilities {
+        let wide = crate::wide(capability);
+        let mut group_array: *mut windows_sys::Win32::Security::PSID = std::ptr::null_mut();
+        let mut group_count: u32 = 0;
+        let mut sid_array: *mut windows_sys::Win32::Security::PSID = std::ptr::null_mut();
+        let mut sid_count: u32 = 0;
+        // SAFETY: capability is a NUL-terminated name and out pointers are valid.
+        if unsafe {
+            DeriveCapabilitySidsFromName(
+                wide.as_ptr(),
+                &mut group_array,
+                &mut group_count,
+                &mut sid_array,
+                &mut sid_count,
+            )
+        } == 0
+        {
+            return Err(SandboxError::internal(format!(
+                "cannot derive capability SID for {capability}"
+            )));
+        }
+        if !sid_array.is_null() && sid_count > 0 {
+            // SAFETY: sid_array contains sid_count SIDs owned by this result.
+            let first = unsafe { *sid_array };
+            sids.push(first);
+        }
+        // Free the returned arrays without freeing SIDs that are now referenced in `sids`.
+        // SAFETY: arrays were allocated by DeriveCapabilitySidsFromName.
+        unsafe {
+            if !group_array.is_null() && group_count > 0 {
+                for index in 0..group_count as usize {
+                    LocalFree(*group_array.add(index));
+                }
+                LocalFree(group_array as *mut core::ffi::c_void);
+            }
+            if !sid_array.is_null() {
+                if sid_count == 0 {
+                    LocalFree(sid_array as *mut core::ffi::c_void);
+                } else {
+                    for index in 1..sid_count as usize {
+                        LocalFree(*sid_array.add(index));
+                    }
+                    LocalFree(sid_array as *mut core::ffi::c_void);
+                }
+            }
+        }
+    }
+    Ok(sids)
+}
+
+pub struct AppContainerProfile {
+    pub name: String,
+    pub package_sid: String,
+    pub folder: PathBuf,
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn ensure_appcontainer_profile(
+    identity_token: windows_sys::Win32::Foundation::HANDLE,
+    profile_guid: &str,
+    capabilities: &[String],
+) -> Result<AppContainerProfile, SandboxError> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Isolation::{
+        CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+        GetAppContainerFolderPath,
+    };
+    use windows_sys::Win32::Security::{FreeSid, PSID, SID_AND_ATTRIBUTES};
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+
+    let _guard = ImpersonationGuard::impersonate(identity_token)?;
+    let name = appcontainer_profile_name(profile_guid);
+    let name_wide = crate::wide(&name);
+    let display_wide = crate::wide(&name);
+    let description_wide = crate::wide("Husk sandbox");
+    let cap_sids = capability_sids(capabilities)?;
+    let mut cap_entries: Vec<SID_AND_ATTRIBUTES> = cap_sids
+        .iter()
+        .map(|sid| SID_AND_ATTRIBUTES {
+            Sid: *sid,
+            Attributes: 0,
+        })
+        .collect();
+    let mut sid: PSID = std::ptr::null_mut();
+    // SAFETY: names are NUL-terminated UTF-16; capability array stays alive for the call.
+    let result = unsafe {
+        CreateAppContainerProfile(
+            name_wide.as_ptr(),
+            display_wide.as_ptr(),
+            description_wide.as_ptr(),
+            if cap_entries.is_empty() {
+                std::ptr::null()
+            } else {
+                cap_entries.as_mut_ptr()
+            },
+            cap_entries.len() as u32,
+            &mut sid,
+        )
+    };
+    for cap_sid in &cap_sids {
+        // SAFETY: capability SID came from DeriveCapabilitySidsFromName.
+        unsafe {
+            LocalFree(*cap_sid);
+        }
+    }
+    let already_exists = (0x8007_00B7u32) as i32;
+    if result < 0 {
+        if result == already_exists {
+            // SAFETY: name_wide is NUL-terminated and sid is an out pointer.
+            let derive =
+                unsafe { DeriveAppContainerSidFromAppContainerName(name_wide.as_ptr(), &mut sid) };
+            if derive < 0 {
+                return Err(SandboxError::policy(format!(
+                    "cannot derive AppContainer SID for {name}: {derive:#x}"
+                )));
+            }
+        } else {
+            return Err(SandboxError::policy(format!(
+                "cannot create AppContainer profile {name}: {result:#x}"
+            )));
+        }
+    }
+    let package_sid = sid_to_string(sid)?;
+    // Free the SID returned by CreateAppContainerProfile / Derive.
+    // SAFETY: sid was allocated by the AppContainer profile APIs.
+    unsafe {
+        FreeSid(sid);
+    }
+
+    let sid_wide = crate::wide(&package_sid);
+    let mut folder_pointer: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: sid_wide is NUL-terminated UTF-16 and folder_pointer is an out pointer.
+    let folder_result =
+        unsafe { GetAppContainerFolderPath(sid_wide.as_ptr(), &mut folder_pointer) };
+    if folder_result < 0 || folder_pointer.is_null() {
+        return Err(SandboxError::policy(format!(
+            "cannot resolve AppContainer folder for {name}: {folder_result:#x}"
+        )));
+    }
+    let mut length = 0usize;
+    // SAFETY: folder_pointer is a NUL-terminated UTF-16 string from CoTaskMemAlloc.
+    let folder_text = unsafe {
+        while *folder_pointer.add(length) != 0 {
+            length += 1;
+        }
+        let value = String::from_utf16_lossy(std::slice::from_raw_parts(folder_pointer, length));
+        CoTaskMemFree(folder_pointer as *const core::ffi::c_void);
+        value
+    };
+    Ok(AppContainerProfile {
+        name,
+        package_sid,
+        folder: PathBuf::from(folder_text),
+    })
+}
+
+pub fn delete_appcontainer_profile(profile_guid: &str) -> Result<(), SandboxError> {
+    use windows_sys::Win32::Security::Isolation::DeleteAppContainerProfile;
+    let name = appcontainer_profile_name(profile_guid);
+    let wide = crate::wide(&name);
+    // SAFETY: wide is NUL-terminated UTF-16.
+    let result = unsafe { DeleteAppContainerProfile(wide.as_ptr()) };
+    let not_found = (0x8007_0002u32) as i32;
+    if result < 0 && result != not_found {
+        return Err(SandboxError::internal(format!(
+            "cannot delete AppContainer profile {name}: {result:#x}"
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn apply_low_integrity(
+    token: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<(), SandboxError> {
+    use windows_sys::Win32::Security::{
+        CreateWellKnownSid, GetLengthSid, SID_AND_ATTRIBUTES, SetTokenInformation,
+        TOKEN_MANDATORY_LABEL, TokenIntegrityLevel, WinLowLabelSid,
+    };
+    use windows_sys::Win32::System::SystemServices::SE_GROUP_INTEGRITY;
+    let mut sid_buffer = [0u8; 68];
+    let mut sid_size: u32 = sid_buffer.len() as u32;
+    // SAFETY: sid_buffer is writable for sid_size bytes.
+    if unsafe {
+        CreateWellKnownSid(
+            WinLowLabelSid,
+            std::ptr::null_mut(),
+            sid_buffer.as_mut_ptr() as *mut core::ffi::c_void,
+            &mut sid_size,
+        )
+    } == 0
+    {
+        return Err(SandboxError::internal("cannot create Low integrity SID"));
+    }
+    let label = TOKEN_MANDATORY_LABEL {
+        Label: SID_AND_ATTRIBUTES {
+            Sid: sid_buffer.as_mut_ptr() as *mut core::ffi::c_void,
+            Attributes: SE_GROUP_INTEGRITY as u32,
+        },
+    };
+    let size = std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32
+        + unsafe { GetLengthSid(sid_buffer.as_mut_ptr() as *mut core::ffi::c_void) };
+    // SAFETY: token is open and label/size describe a valid TOKEN_MANDATORY_LABEL.
+    if unsafe {
+        SetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            &label as *const TOKEN_MANDATORY_LABEL as *const core::ffi::c_void,
+            size,
+        )
+    } == 0
+    {
+        return Err(SandboxError::policy(format!(
+            "cannot set Low integrity on the sandbox token: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SandboxMetadata {
+    pub schema_version: u32,
+    pub appcontainer_name: String,
+    pub package_sid: String,
+    pub package_root: String,
+}
+
+pub fn write_sandbox_metadata(
+    store: &Store,
+    profile_guid: &str,
+    metadata: &SandboxMetadata,
+) -> Result<(), SandboxError> {
+    let root = store.sandbox_dir(profile_guid);
+    fs::create_dir_all(&root).map_err(|error| SandboxError::internal(error.to_string()))?;
+    store
+        .save_json(&root.join(SANDBOX_METADATA_FILE), metadata)
+        .map_err(|error| SandboxError::internal(error.to_string()))
+}
+
+pub fn read_sandbox_metadata(
+    store: &Store,
+    profile_guid: &str,
+) -> Result<Option<SandboxMetadata>, SandboxError> {
+    let path = store.sandbox_dir(profile_guid).join(SANDBOX_METADATA_FILE);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let metadata: SandboxMetadata = store
+        .load_json(&path)
+        .map_err(|error| SandboxError::internal(error.to_string()))?;
+    Ok(Some(metadata))
+}
+
+pub struct SandboxStorage {
+    pub appcontainer: AppContainerProfile,
+    pub paths: SandboxPaths,
+}
+
+/// Creates the per-sandbox AppContainer profile, storage directories, ACLs, and metadata.
+pub fn prepare_sandbox(
+    store: &Store,
+    profile: &Profile,
+    identity_token: windows_sys::Win32::Foundation::HANDLE,
+    capabilities: &[String],
+) -> Result<SandboxStorage, SandboxError> {
+    let profile_guid = normalize_profile_guid(profile);
+    let appcontainer = ensure_appcontainer_profile(identity_token, &profile_guid, capabilities)?;
+    let metadata_root = store.sandbox_dir(&profile_guid);
+    let paths = sandbox_paths_from_package_root(&appcontainer.folder, &metadata_root);
+    for directory in [
+        &paths.package_root,
+        &paths.home,
+        &paths.appdata,
+        &paths.local_appdata,
+        &paths.temp,
+        &paths.metadata_root,
+        &paths.registry_dir,
+    ] {
+        fs::create_dir_all(directory).map_err(|error| {
+            SandboxError::internal(format!(
+                "cannot create sandbox directory {}: {error}",
+                directory.display()
+            ))
+        })?;
+    }
+    for plan in storage_acl_plan(&paths, &appcontainer.package_sid) {
+        apply_sddl_plan(&plan)?;
+    }
+    apply_sddl_plan(&metadata_acl_plan(&paths.metadata_root))?;
+    let metadata = SandboxMetadata {
+        schema_version: 1,
+        appcontainer_name: appcontainer.name.clone(),
+        package_sid: appcontainer.package_sid.clone(),
+        package_root: appcontainer.folder.to_string_lossy().into_owned(),
+    };
+    write_sandbox_metadata(store, &profile_guid, &metadata)?;
+    Ok(SandboxStorage {
+        appcontainer,
+        paths,
+    })
+}
+
+// ---------- Reset/delete cleanup ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupMode {
+    Reset,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupStep {
+    TerminateProcessTree,
+    StopRegistryBroker,
+    RevokeReadGrants,
+    DeleteRegistryHive,
+    DeletePackageFolder,
+    DeleteAppContainerProfile,
+    DeleteDedicatedUserProfile,
+    DeleteWindowsUser,
+}
+
+pub fn cleanup_steps(mode: CleanupMode, identity_mode: Option<IdentityMode>) -> Vec<CleanupStep> {
+    let mut steps = vec![
+        CleanupStep::TerminateProcessTree,
+        CleanupStep::StopRegistryBroker,
+        CleanupStep::RevokeReadGrants,
+        CleanupStep::DeleteRegistryHive,
+        CleanupStep::DeletePackageFolder,
+        CleanupStep::DeleteAppContainerProfile,
+    ];
+    if identity_mode == Some(IdentityMode::DedicatedUser) {
+        steps.push(CleanupStep::DeleteDedicatedUserProfile);
+        if mode == CleanupMode::Delete {
+            steps.push(CleanupStep::DeleteWindowsUser);
+        }
+    }
+    steps
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CleanupReport {
+    pub completed: Vec<CleanupStep>,
+    pub failed: Option<(CleanupStep, String)>,
+    pub cleanup_required: bool,
+    pub success: bool,
+}
+
+/// Runs cleanup steps in order. Any failure leaves cleanup_required set and reports no success.
+pub fn execute_cleanup<F>(steps: &[CleanupStep], mut run: F) -> CleanupReport
+where
+    F: FnMut(CleanupStep) -> Result<(), String>,
+{
+    let mut report = CleanupReport {
+        success: false,
+        cleanup_required: true,
+        ..CleanupReport::default()
+    };
+    for step in steps {
+        match run(*step) {
+            Ok(()) => report.completed.push(*step),
+            Err(message) => {
+                report.failed = Some((*step, message));
+                return report;
+            }
+        }
+    }
+    report.success = true;
+    report.cleanup_required = false;
+    report
+}
+
+/// Removes sandbox storage, metadata, AppContainer profile, and (for Dedicated) user data.
+pub fn remove_sandbox_data(
+    store: &Store,
+    profile: &Profile,
+    mode: CleanupMode,
+) -> Result<(), SandboxError> {
+    let profile_guid = normalize_profile_guid(profile);
+    let metadata = read_sandbox_metadata(store, &profile_guid)?;
+    let package_sid = metadata
+        .as_ref()
+        .map(|metadata| metadata.package_sid.clone());
+    if let Some(package_sid) = &package_sid {
+        for path in &profile.permitted_paths {
+            let _ = revoke_permitted_read_grant(path, package_sid);
+        }
+    }
+    if let Some(metadata) = &metadata
+        && !metadata.package_root.is_empty()
+    {
+        let folder = Path::new(&metadata.package_root);
+        if folder.is_dir() {
+            fs::remove_dir_all(folder).map_err(|error| {
+                SandboxError::internal(format!("cannot remove sandbox package folder: {error}"))
+            })?;
+        }
+    }
+    let metadata_root = store.sandbox_dir(&profile_guid);
+    if metadata_root.is_dir() {
+        fs::remove_dir_all(&metadata_root).map_err(|error| {
+            SandboxError::internal(format!("cannot remove sandbox metadata: {error}"))
+        })?;
+    }
+    delete_appcontainer_profile(&profile_guid)?;
+    if profile.identity_mode == Some(IdentityMode::DedicatedUser) {
+        let _ = crate::identity::delete_dedicated_profile(profile);
+        if mode == CleanupMode::Delete {
+            crate::identity::remove_dedicated_user(store, profile)
+                .map_err(|error| SandboxError::internal(error.message))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir()
+                .join(format!("husk-sandbox-{tag}-{}-{nanos}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn appcontainer_profile_naming_is_stable_and_bounded() {
+        assert_eq!(appcontainer_profile_name("ABC-123"), "HuskSandbox.abc-123");
+        assert_eq!(appcontainer_profile_name("my guid"), "HuskSandbox.my-guid");
+        assert_eq!(appcontainer_profile_name(""), "HuskSandbox.profile");
+        assert_eq!(appcontainer_profile_name("..."), "HuskSandbox.profile");
+        let long = appcontainer_profile_name(&"a".repeat(100));
+        assert!(long.len() <= 64);
+        assert!(long.starts_with("HuskSandbox."));
+        // Deterministic for the same input.
+        assert_eq!(
+            appcontainer_profile_name("guid-1"),
+            appcontainer_profile_name("guid-1")
+        );
+    }
+
+    #[test]
+    fn vfs_path_confinement_rejects_traversal_unc_and_reparse() {
+        let root = Path::new(r"C:\ProgramData\Husk\sandboxes\g1\home");
+
+        // Allowed relative paths resolve under the root.
+        assert_eq!(
+            confine_sandbox_path(root, "docs/report.txt").unwrap(),
+            root.join("docs").join("report.txt")
+        );
+        assert_eq!(confine_sandbox_path(root, "").unwrap(), root);
+        assert_eq!(
+            confine_sandbox_path(root, r"docs\report.txt").unwrap(),
+            root.join("docs").join("report.txt")
+        );
+
+        // Parent traversal in any form is denied.
+        for bad in [
+            "..",
+            "../outside",
+            r"..\outside",
+            "docs/../../outside",
+            "docs/../..",
+        ] {
+            let error = confine_sandbox_path(root, bad).unwrap_err();
+            assert_eq!(error.code, ErrorCode::VfsDenied, "path: {bad}");
+        }
+
+        // Absolute, drive-qualified, and UNC paths are denied.
+        for bad in [
+            "/etc/passwd",
+            r"\Windows\System32",
+            r"\\server\share\file",
+            r"C:\Windows\System32\config\SAM",
+            "C:/Users/owner/Documents",
+        ] {
+            let error = confine_sandbox_path(root, bad).unwrap_err();
+            assert_eq!(error.code, ErrorCode::VfsDenied, "path: {bad}");
+        }
+
+        assert!(has_reparse_attribute(FILE_ATTRIBUTE_REPARSE_POINT));
+        assert!(!has_reparse_attribute(0));
+        assert!(!has_reparse_attribute(0x20));
+    }
+
+    #[test]
+    fn vfs_list_import_delete_and_outside_root_rejection() {
+        let temp = TempDir::new("vfs");
+        let root = temp.0.join("sandbox");
+        fs::create_dir_all(&root).unwrap();
+        let outside = temp.0.join("outside.txt");
+        fs::write(&outside, b"host secret").unwrap();
+
+        // Import bytes into nested sandbox storage.
+        vfs_import(&root, "docs/hello.txt", &outside).unwrap();
+        assert_eq!(
+            fs::read(root.join("docs").join("hello.txt")).unwrap(),
+            b"host secret"
+        );
+        let entries = vfs_list(&root, "docs").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "hello.txt");
+        assert!(!entries[0].is_dir);
+        assert_eq!(entries[0].size, 11);
+
+        // Outside-root and traversal targets are rejected for every operation.
+        let escape = "../outside.txt";
+        assert_eq!(
+            vfs_list(&root, escape).unwrap_err().code,
+            ErrorCode::VfsDenied
+        );
+        assert_eq!(
+            vfs_import(&root, escape, &outside).unwrap_err().code,
+            ErrorCode::VfsDenied
+        );
+        assert_eq!(
+            vfs_delete(&root, escape).unwrap_err().code,
+            ErrorCode::VfsDenied
+        );
+        // The root itself cannot be deleted through the VFS.
+        assert_eq!(
+            vfs_delete(&root, "").unwrap_err().code,
+            ErrorCode::VfsDenied
+        );
+        // A relative source path is rejected and the host file stays unchanged.
+        assert!(vfs_import(&root, "a.txt", Path::new("outside.txt")).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"host secret");
+
+        // Delete removes only the sandbox entry.
+        vfs_delete(&root, "docs/hello.txt").unwrap();
+        assert!(!root.join("docs").join("hello.txt").exists());
+        assert!(vfs_delete(&root, "docs/hello.txt").is_err());
+        assert!(outside.exists());
+    }
+
+    #[test]
+    fn restricted_root_grants_are_rejected() {
+        let restricted = default_restricted_roots(r"C:\Users\owner", r"C:\Users");
+        // Restricted locations themselves and anything inside them are rejected.
+        for path in [
+            r"C:\Users\owner\AppData",
+            r"C:\Users\owner\AppData\Roaming\Browser",
+            r"C:\Users\owner\Documents",
+            r"C:\Users\owner\Desktop",
+            r"C:\Users\owner\Downloads",
+            r"C:\Users\other\Documents",
+            r"C:\Windows\System32\config",
+            r"C:\ProgramData\Microsoft\Credentials",
+        ] {
+            let error = validate_permitted_path(path, &restricted).unwrap_err();
+            assert_eq!(error.code, ErrorCode::PolicyFailed, "path: {path}");
+        }
+        // An ancestor that covers restricted roots is also rejected.
+        for path in [
+            r"C:\Users",
+            r"C:\Users\owner",
+            r"C:\Windows\System32",
+            r"C:\",
+        ] {
+            assert!(
+                validate_permitted_path(path, &restricted).is_err(),
+                "path: {path}"
+            );
+        }
+        // Approved read-only app/data directories outside restricted roots are accepted.
+        for path in [r"C:\Program Files\Vendor\Shared", r"D:\Shared\Docs"] {
+            validate_permitted_path(path, &restricted).unwrap();
+        }
+        // Relative and UNC paths are never permitted.
+        assert!(validate_permitted_path(r"Shared\Docs", &restricted).is_err());
+        assert!(validate_permitted_path(r"\\server\share", &restricted).is_err());
+        assert!(
+            validate_permitted_path(r"C:\Program Files\..\Users\owner\Documents", &restricted)
+                .is_err()
+        );
+
+        // Launch-time verification fails closed for any restricted grant.
+        let grants = vec![
+            r"C:\Program Files\Vendor\Shared".to_string(),
+            r"C:\Users\owner\Documents".to_string(),
+        ];
+        let error = validate_no_restricted_grants(&grants, &restricted).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PolicyFailed);
+        validate_no_restricted_grants(
+            &[r"C:\Program Files\Vendor\Shared".to_string()],
+            &restricted,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn acl_grant_plans_grant_minimal_rights() {
+        let metadata = Path::new(r"C:\ProgramData\Husk\sandboxes\g1");
+        let package_root = Path::new(r"C:\Users\owner\AppData\Local\Packages\S-1-15-2-1\AC");
+        let paths = sandbox_paths_from_package_root(package_root, metadata);
+        let package_sid = "S-1-15-2-1-2-3";
+        let plans = storage_acl_plan(&paths, package_sid);
+        assert_eq!(plans.len(), 5);
+        for plan in &plans {
+            assert!(plan.protected);
+            assert!(plan.low_integrity);
+            assert_eq!(plan.owner_sid.as_deref(), Some(SYSTEM_SID));
+            assert_eq!(plan.entries.len(), 2);
+            let package_entry = plan
+                .entries
+                .iter()
+                .find(|entry| entry.principal == package_sid)
+                .unwrap();
+            assert_eq!(package_entry.rights, AclRights::FullControl);
+            assert_eq!(
+                package_entry.inheritance,
+                AclInheritance::ContainerAndObject
+            );
+            assert!(plan.entries.iter().any(
+                |entry| entry.principal == SYSTEM_SID && entry.rights == AclRights::FullControl
+            ));
+            let sddl = acl_plan_to_sddl(plan).unwrap();
+            assert!(sddl.starts_with("O:S-1-5-18D:P"));
+            assert!(sddl.contains(package_sid));
+            assert!(sddl.contains("(A;OICI;FA;;;S-1-5-18)"));
+            assert!(sddl.ends_with(LOW_INTEGRITY_SDDL));
+            assert!(!sddl.contains("GW"));
+        }
+
+        let metadata_plan = metadata_acl_plan(metadata);
+        let sddl = acl_plan_to_sddl(&metadata_plan).unwrap();
+        assert!(sddl.contains(ADMINISTRATORS_SID));
+        assert!(!metadata_plan.low_integrity);
+        assert!(!sddl.contains("S:(ML"));
+
+        let permitted =
+            permitted_read_acl_plan(r"C:\Program Files\Vendor\Shared", package_sid).unwrap();
+        assert!(!permitted.protected);
+        assert!(!permitted.low_integrity);
+        assert_eq!(permitted.owner_sid, None);
+        assert_eq!(permitted.entries.len(), 1);
+        assert_eq!(permitted.entries[0].rights, AclRights::ReadExecute);
+        assert_ne!(permitted.entries[0].rights, AclRights::FullControl);
+        let sddl = acl_plan_to_sddl(&permitted).unwrap();
+        assert_eq!(sddl, format!("D:(A;OICI;GRGX;;;{package_sid})"));
+        assert!(!sddl.contains("FA"));
+        assert!(!sddl.contains("GW"));
+
+        // Invalid SIDs never reach SDDL.
+        assert!(permitted_read_acl_plan(r"C:\Shared", "not-a-sid").is_err());
+    }
+
+    #[test]
+    fn environment_path_mapping_uses_package_folders() {
+        let package_root = Path::new(r"C:\Users\owner\AppData\Local\Packages\S-1-15-2-1\AC");
+        let paths = sandbox_paths_from_package_root(
+            package_root,
+            Path::new(r"C:\ProgramData\Husk\sandboxes\g1"),
+        );
+        assert_eq!(paths.home, package_root.join("home"));
+        assert_eq!(paths.appdata, package_root.join("appdata").join("roaming"));
+        assert_eq!(
+            paths.local_appdata,
+            package_root.join("appdata").join("local")
+        );
+        assert_eq!(paths.temp, package_root.join("temp"));
+        assert_eq!(
+            paths.registry_hive,
+            Path::new(r"C:\ProgramData\Husk\sandboxes\g1")
+                .join("registry")
+                .join("husk.hiv")
+        );
+        let env = environment_paths_for_package_root(package_root);
+        assert_eq!(env.user_profile, paths.home.to_string_lossy());
+        assert_eq!(env.appdata, paths.appdata.to_string_lossy());
+        assert_eq!(env.local_appdata, paths.local_appdata.to_string_lossy());
+        assert_eq!(env.temp, paths.temp.to_string_lossy());
+        let overrides = sandbox_environment_overrides(package_root);
+        assert_eq!(
+            overrides
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"]
+        );
+        assert_eq!(overrides[0].1, env.user_profile);
+        assert_eq!(overrides[1].1, env.appdata);
+        assert_eq!(overrides[2].1, env.local_appdata);
+        assert_eq!(overrides[3].1, env.temp);
+        assert_eq!(overrides[4].1, env.temp);
+    }
+
+    #[test]
+    fn reset_and_delete_step_lists_and_rollback() {
+        let reset_dedicated = cleanup_steps(CleanupMode::Reset, Some(IdentityMode::DedicatedUser));
+        assert!(reset_dedicated.contains(&CleanupStep::DeleteDedicatedUserProfile));
+        assert!(!reset_dedicated.contains(&CleanupStep::DeleteWindowsUser));
+        assert!(reset_dedicated.contains(&CleanupStep::DeleteRegistryHive));
+        assert!(reset_dedicated.contains(&CleanupStep::DeletePackageFolder));
+
+        let delete_dedicated =
+            cleanup_steps(CleanupMode::Delete, Some(IdentityMode::DedicatedUser));
+        assert!(delete_dedicated.contains(&CleanupStep::DeleteWindowsUser));
+        assert!(delete_dedicated.windows(2).any(|pair| pair
+            == [
+                CleanupStep::DeleteDedicatedUserProfile,
+                CleanupStep::DeleteWindowsUser
+            ]));
+
+        let shared = cleanup_steps(CleanupMode::Delete, Some(IdentityMode::ExistingUser));
+        assert!(!shared.contains(&CleanupStep::DeleteWindowsUser));
+        assert!(!shared.contains(&CleanupStep::DeleteDedicatedUserProfile));
+        assert!(shared.contains(&CleanupStep::DeleteAppContainerProfile));
+
+        // A failure midway sets cleanup_required and reports no success.
+        let mut seen = Vec::new();
+        let report = execute_cleanup(&reset_dedicated, |step| {
+            seen.push(step);
+            if step == CleanupStep::DeletePackageFolder {
+                Err("folder in use".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(!report.success);
+        assert!(report.cleanup_required);
+        assert_eq!(
+            report.failed,
+            Some((
+                CleanupStep::DeletePackageFolder,
+                "folder in use".to_string()
+            ))
+        );
+        assert!(report.completed.contains(&CleanupStep::DeleteRegistryHive));
+        assert!(
+            !report
+                .completed
+                .contains(&CleanupStep::DeleteAppContainerProfile)
+        );
+        assert_eq!(seen.last().copied(), Some(CleanupStep::DeletePackageFolder));
+
+        // Retrying all steps succeeds and clears cleanup_required.
+        let retry = execute_cleanup(&reset_dedicated, |_| Ok(()));
+        assert!(retry.success);
+        assert!(!retry.cleanup_required);
+        assert_eq!(retry.completed.len(), reset_dedicated.len());
+        assert!(retry.failed.is_none());
+    }
+}

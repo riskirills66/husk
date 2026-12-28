@@ -651,6 +651,7 @@ pub fn launch_isolated(
     profile: &Profile,
     context: &LaunchContext,
     store: &crate::config::Store,
+    on_desktop: &mut dyn FnMut(&str, &str) -> Result<(), LaunchError>,
 ) -> Result<LaunchedProcess, LaunchError> {
     if plan.launch_mode != LaunchMode::Isolated {
         return Err(LaunchError::policy(
@@ -711,6 +712,13 @@ pub fn launch_isolated(
         crate::sandbox::registry_broker_pipe_name(&crate::sandbox::normalize_profile_guid(profile)),
     ));
     effective_plan.appcontainer_package_sid = Some(package_sid.clone());
+    if let Err(error) = on_desktop(&effective_plan.desktop_name, &package_sid) {
+        for granted in &granted_paths {
+            let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
+        }
+        crate::network::remove_profile_filters(&wfp_filter_ids);
+        return Err(error);
+    }
     let raw_environment = match token_environment_block(identity.token.raw()) {
         Ok(block) => block,
         Err(error) => {

@@ -174,6 +174,11 @@ pub fn run_session_host() -> Result<(), String> {
         return Err("husk-session is only supported on Windows".into());
     }
     #[cfg(windows)]
+    let mut desktop_handles: HashMap<
+        String,
+        windows_sys::Win32::System::StationsAndDesktops::HDESK,
+    > = HashMap::new();
+    #[cfg(windows)]
     {
         let handshake = handshake_request(&args.nonce);
         crate::ipc::write_frame(&mut stream, &handshake)
@@ -192,10 +197,13 @@ pub fn run_session_host() -> Result<(), String> {
                 .map_err(|error| format!("session pipe read failed: {error}"))?;
             match request {
                 Some(request) => {
-                    let response = if request.method == "start_registry_broker" {
-                        handle_start_registry_broker(&request)
-                    } else {
-                        handle_session_request(&request)
+                    let response = match request.method.as_str() {
+                        "start_registry_broker" => handle_start_registry_broker(&request),
+                        "create_desktop" => handle_create_desktop(&request, &mut desktop_handles),
+                        "switch_desktop" => handle_switch_desktop(&request, &mut desktop_handles),
+                        "switch_default" => handle_switch_default(&request),
+                        "destroy_desktop" => handle_destroy_desktop(&request, &mut desktop_handles),
+                        _ => handle_session_request(&request),
                     };
                     crate::ipc::write_frame(&mut stream, &response)
                         .map_err(|error| format!("session pipe write failed: {error}"))?;
@@ -360,6 +368,221 @@ pub fn spawn_session_host(session_id: u32, pipe: &str, nonce: &str) -> Result<()
 #[cfg(not(windows))]
 pub fn spawn_session_host(_session_id: u32, _pipe: &str, _nonce: &str) -> Result<(), String> {
     Err("husk-session is only supported on Windows".into())
+}
+
+// ---------- Sandbox desktops ----------
+
+#[cfg(windows)]
+fn validate_desktop_request(name: &str, package_sid: Option<&str>) -> Result<(), String> {
+    if !name.starts_with("HuskSandbox-") || name.len() > 128 || name.contains(['\\', '/']) {
+        return Err("invalid sandbox desktop name".into());
+    }
+    if let Some(sid) = package_sid {
+        let valid = sid.strip_prefix("S-1-").is_some_and(|rest| {
+            !rest.is_empty()
+                && sid.len() <= 184
+                && rest
+                    .chars()
+                    .all(|character| character.is_ascii_digit() || character == '-')
+                && !sid.contains(')')
+                && !sid.contains('(')
+        });
+        if !valid {
+            return Err("invalid package SID for desktop ACL".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn create_desktop_with_acl(
+    name: &str,
+    package_sid: &str,
+) -> Result<windows_sys::Win32::System::StationsAndDesktops::HDESK, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CreateDesktopW, DESKTOP_CREATEWINDOW, DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP,
+        DESKTOP_WRITEOBJECTS, OpenDesktopW,
+    };
+    validate_desktop_request(name, Some(package_sid))?;
+    let name_wide = crate::wide(name);
+    let access = windows_sys::Win32::Foundation::GENERIC_ALL;
+    // SAFETY: name_wide is NUL-terminated; open an existing desktop if already created.
+    let existing = unsafe { OpenDesktopW(name_wide.as_ptr(), 0, 0, access) };
+    if !existing.is_null() {
+        return Ok(existing);
+    }
+    let sddl = format!("D:PAI(A;;GA;;;S-1-5-18)(A;;GA;;;{package_sid})");
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: sddl is NUL-terminated UTF-16 and descriptor is an out pointer.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            crate::wide(&sddl).as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(format!(
+            "cannot build desktop security descriptor: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let _rights =
+        DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_SWITCHDESKTOP | DESKTOP_WRITEOBJECTS;
+    // SAFETY: name_wide and attributes are valid during CreateDesktopW.
+    let handle = unsafe {
+        CreateDesktopW(
+            name_wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            access,
+            &attributes,
+        )
+    };
+    // SAFETY: descriptor came from ConvertStringSecurityDescriptorToSecurityDescriptorW.
+    unsafe {
+        LocalFree(descriptor);
+    }
+    if handle.is_null() {
+        return Err(format!(
+            "cannot create sandbox desktop {name}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(handle)
+}
+
+#[cfg(windows)]
+fn handle_create_desktop(
+    request: &Request,
+    desktops: &mut HashMap<String, windows_sys::Win32::System::StationsAndDesktops::HDESK>,
+) -> Response {
+    let Some(name) = request.params.get("name").and_then(Value::as_str) else {
+        return Response::error(request.id, ErrorCode::Invalid, "desktop name is required");
+    };
+    let Some(package_sid) = request.params.get("package_sid").and_then(Value::as_str) else {
+        return Response::error(request.id, ErrorCode::Invalid, "package_sid is required");
+    };
+    match create_desktop_with_acl(name, package_sid) {
+        Ok(handle) => {
+            if let Some(previous) = desktops.insert(name.to_string(), handle) {
+                // SAFETY: previous was opened by this session host.
+                unsafe {
+                    windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(previous);
+                }
+            }
+            Response::ok(request.id, json!({"ok": true}))
+        }
+        Err(message) => Response::error(request.id, ErrorCode::PolicyFailed, message),
+    }
+}
+
+#[cfg(windows)]
+fn handle_switch_desktop(
+    request: &Request,
+    desktops: &mut HashMap<String, windows_sys::Win32::System::StationsAndDesktops::HDESK>,
+) -> Response {
+    use windows_sys::Win32::System::StationsAndDesktops::{OpenDesktopW, SwitchDesktop};
+    let Some(name) = request.params.get("name").and_then(Value::as_str) else {
+        return Response::error(request.id, ErrorCode::Invalid, "desktop name is required");
+    };
+    let handle = if let Some(handle) = desktops.get(name) {
+        *handle
+    } else {
+        let name_wide = crate::wide(name);
+        // SAFETY: name_wide is NUL-terminated; open with switch rights.
+        unsafe { OpenDesktopW(name_wide.as_ptr(), 0, 0, 0x0100) }
+    };
+    if handle.is_null() {
+        return Response::error(
+            request.id,
+            ErrorCode::SessionUnavailable,
+            "sandbox desktop is unavailable",
+        );
+    }
+    // SAFETY: handle is an open desktop handle; SwitchDesktop activates it on WinSta0.
+    let ok = unsafe { SwitchDesktop(handle) };
+    let was_temporary = !desktops.contains_key(name);
+    if was_temporary {
+        // SAFETY: handle was opened just above.
+        unsafe {
+            windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(handle);
+        }
+    }
+    if ok == 0 {
+        return Response::error(
+            request.id,
+            ErrorCode::SessionUnavailable,
+            format!(
+                "cannot switch to sandbox desktop: {}",
+                std::io::Error::last_os_error()
+            ),
+        );
+    }
+    Response::ok(request.id, json!({"ok": true}))
+}
+
+#[cfg(windows)]
+fn handle_switch_default(request: &Request) -> Response {
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CloseDesktop, OpenDesktopW, SwitchDesktop,
+    };
+    let default_wide = crate::wide("Default");
+    // SAFETY: default_wide is NUL-terminated; open Default with switch rights.
+    let handle = unsafe { OpenDesktopW(default_wide.as_ptr(), 0, 0, 0x0100) };
+    if handle.is_null() {
+        return Response::error(
+            request.id,
+            ErrorCode::SessionUnavailable,
+            "default desktop is unavailable",
+        );
+    }
+    // SAFETY: handle is an open desktop handle.
+    let ok = unsafe { SwitchDesktop(handle) };
+    // SAFETY: handle was opened just above.
+    unsafe {
+        CloseDesktop(handle);
+    }
+    if ok == 0 {
+        return Response::error(
+            request.id,
+            ErrorCode::SessionUnavailable,
+            format!(
+                "cannot switch to default desktop: {}",
+                std::io::Error::last_os_error()
+            ),
+        );
+    }
+    Response::ok(request.id, json!({"ok": true}))
+}
+
+#[cfg(windows)]
+fn handle_destroy_desktop(
+    request: &Request,
+    desktops: &mut HashMap<String, windows_sys::Win32::System::StationsAndDesktops::HDESK>,
+) -> Response {
+    let Some(name) = request.params.get("name").and_then(Value::as_str) else {
+        return Response::error(request.id, ErrorCode::Invalid, "desktop name is required");
+    };
+    if let Some(handle) = desktops.remove(name) {
+        // SAFETY: handle was opened by this session host.
+        unsafe {
+            windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(handle);
+        }
+    }
+    Response::ok(request.id, json!({"ok": true}))
 }
 
 // ---------- Registry broker ----------

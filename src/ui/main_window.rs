@@ -17,16 +17,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
     BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST,
     CW_USEDEFAULT, CreateWindowExW, DestroyWindow, DispatchMessageW, EN_CHANGE, ES_AUTOVSCROLL,
-    ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GetMessageW, IDYES, IsDialogMessageW, LB_ADDSTRING,
-    LB_RESETCONTENT, LBS_NOINTEGRALHEIGHT, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO,
-    MessageBoxW, PostQuitMessage, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetWindowPos, TranslateMessage, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DPICHANGED, WM_SIZE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT,
-    WS_EX_DLGMODALFRAME, WS_GROUP, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GetMessageW, IDYES, IsDialogMessageW, KillTimer,
+    LB_ADDSTRING, LB_RESETCONTENT, LBS_NOINTEGRALHEIGHT, MB_ICONERROR, MB_ICONWARNING, MB_OK,
+    MB_YESNO, MessageBoxW, PostQuitMessage, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageW, SetTimer, SetWindowPos, TranslateMessage, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_SIZE, WM_TIMER, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_GROUP,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
+use crate::applock::{self, LockScreenSelection, LockedSandbox};
 use crate::model::{IdentityMode, Instance, InstanceState, LaunchMode, NetworkPolicy, Profile};
+use crate::ui::lock_screen;
 use crate::ui::win;
 use crate::ui::{
     ADD_APPLICATION, APPLOCK, BEST_EFFORT_DISCLAIMER, CHANGE_IDENTITY_MODE, CURRENT_PASSWORD,
@@ -37,6 +39,7 @@ use crate::ui::{
 };
 
 const CLASS_NAME: &str = "HuskMainWindow";
+const TIMER_ID: usize = 1;
 
 const IDC_LIST: i32 = 100;
 const IDC_STATUS: i32 = 101;
@@ -101,6 +104,8 @@ struct AppState {
     grant_expires_at: Option<u64>,
     loading: bool,
     error: Option<String>,
+    busy: bool,
+    lock_active: bool,
 }
 
 impl AppState {
@@ -114,6 +119,8 @@ impl AppState {
             grant_expires_at: None,
             loading: true,
             error: None,
+            busy: false,
+            lock_active: false,
         }
     }
 }
@@ -156,6 +163,10 @@ pub fn run() -> Result<(), String> {
         layout_main(hwnd);
         win::show(hwnd);
         connect_and_load(hwnd, unsafe { &mut *state });
+        // SAFETY: main window handle is live; timer posts WM_TIMER for service polling.
+        unsafe {
+            SetTimer(hwnd, TIMER_ID, 1000, None);
+        }
 
         let mut msg: windows_sys::Win32::UI::WindowsAndMessaging::MSG =
             unsafe { std::mem::zeroed() };
@@ -490,6 +501,58 @@ fn reload(hwnd: HWND, app: &mut AppState) {
     drain_ui_events(hwnd, app);
 }
 
+fn poll_service(hwnd: HWND, app: &mut AppState) {
+    if app.busy || app.lock_active || app.loading {
+        return;
+    }
+    let Some(client) = app.client.as_mut() else {
+        return;
+    };
+    match client.request("list", json!({})) {
+        Ok(value) => {
+            app.profiles = serde_json::from_value(value["profiles"].clone()).unwrap_or_default();
+            app.instances = serde_json::from_value(value["instances"].clone()).unwrap_or_default();
+            app.error = None;
+        }
+        Err(error) => {
+            app.error = Some(error_message(&error));
+        }
+    }
+    apply_list(hwnd, app);
+    drain_ui_events(hwnd, app);
+    let locked: Vec<LockedSandbox> = app
+        .instances
+        .iter()
+        .filter(|instance| {
+            instance.record.state == InstanceState::Locked
+                && instance.record.launch_mode.is_isolated()
+        })
+        .map(|instance| LockedSandbox {
+            profile_id: instance.record.profile_id.clone(),
+            profile_name: app
+                .profiles
+                .iter()
+                .find(|profile| profile.id == instance.record.profile_id)
+                .map(|profile| profile.name.clone())
+                .unwrap_or_else(|| instance.record.profile_id.clone()),
+        })
+        .collect();
+    if let LockScreenSelection::Show {
+        profile_id,
+        profile_name,
+        ..
+    } = applock::select_lock_screen(&locked, None)
+    {
+        app.lock_active = true;
+        if let Some(client) = app.client.as_mut() {
+            let client_ptr: *mut UiClient = client;
+            let _ = lock_screen::run_lock_screen(hwnd, client_ptr, &profile_id, &profile_name);
+        }
+        app.lock_active = false;
+        reload(hwnd, app);
+    }
+}
+
 fn drain_ui_events(hwnd: HWND, app: &mut AppState) {
     let Some(client) = app.client.as_mut() else {
         return;
@@ -598,9 +661,11 @@ fn apply_list(hwnd: HWND, app: &mut AppState) {
         win::hwnd_from_id(hwnd, IDC_TERMINATE),
         connected && !app.instances.is_empty(),
     );
-    // Switch and lock are wired with the AppLock service methods.
     for id in [IDC_SWITCH, IDC_LOCK] {
-        win::enable(win::hwnd_from_id(hwnd, id), false);
+        win::enable(
+            win::hwnd_from_id(hwnd, id),
+            connected && !app.instances.is_empty(),
+        );
     }
     win::set_text(
         win::hwnd_from_id(hwnd, IDC_CHANGE_PASSWORD),
@@ -676,6 +741,11 @@ unsafe extern "system" fn main_wndproc(
             }
             0
         }
+        WM_TIMER => {
+            let app = unsafe { &mut *pointer };
+            poll_service(hwnd, app);
+            0
+        }
         WM_CTLCOLORSTATIC => win::static_color_proc(hwnd, msg, wparam, lparam),
         WM_CLOSE => {
             // SAFETY: destroying the main window ends the message loop.
@@ -685,8 +755,9 @@ unsafe extern "system" fn main_wndproc(
             0
         }
         WM_DESTROY => {
-            // SAFETY: posts WM_QUIT to the message loop.
+            // SAFETY: timer and message loop belong to this window.
             unsafe {
+                KillTimer(hwnd, TIMER_ID);
                 PostQuitMessage(0);
             }
             0
@@ -696,6 +767,15 @@ unsafe extern "system" fn main_wndproc(
 }
 
 fn handle_command(hwnd: HWND, app: &mut AppState, id: i32) {
+    if app.busy || app.lock_active {
+        return;
+    }
+    app.busy = true;
+    handle_command_inner(hwnd, app, id);
+    app.busy = false;
+}
+
+fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
     match id {
         IDC_RETRY => connect_and_load(hwnd, app),
         IDC_ADD => {
@@ -878,8 +958,29 @@ fn handle_command(hwnd: HWND, app: &mut AppState, id: i32) {
                 }
             }
         }
-        IDC_SWITCH | IDC_LOCK => {
-            // Wired with the AppLock service methods.
+        IDC_LOCK => {
+            let Some(profile) = selected_profile(hwnd, app) else {
+                message_box(hwnd, "Select an application first.", "Husk", MB_OK);
+                return;
+            };
+            match send_request(app, "lock", json!({"profile_id": profile.id})) {
+                Ok(_) => reload(hwnd, app),
+                Err(message) => {
+                    message_box(hwnd, &message, "Husk", MB_OK | MB_ICONERROR);
+                }
+            }
+        }
+        IDC_SWITCH => {
+            let Some(profile) = selected_profile(hwnd, app) else {
+                message_box(hwnd, "Select an application first.", "Husk", MB_OK);
+                return;
+            };
+            match send_request(app, "switch", json!({"profile_id": profile.id})) {
+                Ok(_) => reload(hwnd, app),
+                Err(message) => {
+                    message_box(hwnd, &message, "Husk", MB_OK | MB_ICONERROR);
+                }
+            }
         }
         _ => {}
     }

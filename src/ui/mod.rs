@@ -1,3 +1,4 @@
+pub mod lock_screen;
 pub mod main_window;
 
 use std::io::Write;

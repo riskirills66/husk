@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use crate::applock;
 use crate::audit::rfc3339_utc;
 use crate::audit::{AuditEvent, AuditEventKind, AuditLog};
 use crate::auth::{self, AuthError, AuthPurpose, RateLimiter};
@@ -625,8 +626,24 @@ impl ServiceCore {
             }
             Err(error) => return Err(ServiceError::internal(error.to_string())),
         };
-        let instances = Self::load_instances(&store)?;
+        let mut instances = Self::load_instances(&store)?;
         let audit = AuditLog::new(store.audit_path());
+        if !instances.is_empty() {
+            let summary = applock::apply_crash_recovery(&mut instances, process_is_alive);
+            if summary.locked > 0 || summary.stopped > 0 {
+                store
+                    .save_json(&store.instances_path(), &instances)
+                    .map_err(|error| ServiceError::internal(error.to_string()))?;
+                let event =
+                    AuditEvent::new(AuditEventKind::Recovery, "system", "ok").detail(format!(
+                        "crash recovery locked {} instance(s) and stopped {} exited instance(s)",
+                        summary.locked, summary.stopped
+                    ));
+                audit
+                    .append(&event)
+                    .map_err(|error| ServiceError::internal(error.to_string()))?;
+            }
+        }
         Ok(Self {
             owner_sid,
             store,
@@ -707,6 +724,9 @@ impl ServiceCore {
             "set_network" => self.handle_set_network(connection_id, request, now_ms),
             "launch" => self.handle_launch(request),
             "terminate" => self.handle_terminate(request),
+            "lock" => self.handle_lock(request),
+            "unlock" => self.handle_unlock(request, now_ms),
+            "switch" => self.handle_switch(request),
             "vfs_list" => self.handle_vfs_list(connection_id, request, now_ms),
             "vfs_import" => self.handle_vfs_import(connection_id, request, now_ms),
             "vfs_delete" => self.handle_vfs_delete(connection_id, request, now_ms),
@@ -1157,6 +1177,215 @@ impl ServiceCore {
         Response::ok(request.id, json!({"profile": profile}))
     }
 
+    fn handle_lock(&mut self, request: &Request) -> Response {
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let Some(profile) = self.config.find_profile(profile_id).cloned() else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
+        };
+        if !profile.is_isolated() {
+            return Response::error(
+                request.id,
+                ErrorCode::Invalid,
+                "AppLock applies only to isolated profiles",
+            );
+        }
+        let Some(index) = self
+            .instances
+            .iter()
+            .position(|instance| instance.record.profile_id == profile_id)
+        else {
+            return Response::error(
+                request.id,
+                ErrorCode::NotFound,
+                "no running sandbox for profile",
+            );
+        };
+        if self.instances[index].record.state == InstanceState::Locked {
+            return Response::ok(request.id, json!({"ok": true}));
+        }
+        self.instances[index].record.state = InstanceState::Locked;
+        let session_id = self.instances[index].record.session_id;
+        let pid = self.instances[index].record.pid;
+        if let Err(error) = self.save_instances() {
+            return Self::error_response(request.id, error);
+        }
+        let switched = self.send_session_command(session_id, "switch_default", json!({}));
+        if let Err(error) = switched {
+            let event = applock::lock_audit_event(
+                &self.owner_sid,
+                profile_id,
+                session_id,
+                pid,
+                None,
+                "failed",
+            );
+            let _ = self.record_audit(event);
+            return Self::error_response(request.id, error);
+        }
+        let event =
+            applock::lock_audit_event(&self.owner_sid, profile_id, session_id, pid, None, "ok");
+        if let Err(error) = self.record_audit(event) {
+            return Self::error_response(request.id, error);
+        }
+        self.broadcast_event(
+            crate::ipc::EVENT_LOCK_CHANGED,
+            applock::lock_changed_payload(profile_id, applock::LockState::Locked),
+        );
+        Response::ok(request.id, json!({"ok": true}))
+    }
+
+    fn handle_unlock(&mut self, request: &Request, now_ms: u64) -> Response {
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let Some(password) = request.params.get("password").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "password is required");
+        };
+        let Some(index) = self
+            .instances
+            .iter()
+            .position(|instance| instance.record.profile_id == profile_id)
+        else {
+            return Response::error(
+                request.id,
+                ErrorCode::NotFound,
+                "no running sandbox for profile",
+            );
+        };
+        if self.instances[index].record.state != InstanceState::Locked {
+            return Response::error(request.id, ErrorCode::Invalid, "the sandbox is not locked");
+        }
+        let session_id = self.instances[index].record.session_id;
+        let pid = self.instances[index].record.pid;
+        let desktop_name = self.instances[index].record.desktop_name.clone();
+        let password = password.to_string();
+        let verified =
+            match applock::unlock_with_password(&mut self.limiter, &password, now_ms, |candidate| {
+                auth::verify_stored_password(&self.store, candidate).unwrap_or(false)
+            }) {
+                Ok(()) => true,
+                Err(applock::UnlockError::WrongPassword) => {
+                    let event =
+                        AuditEvent::new(AuditEventKind::AuthFailure, &self.owner_sid, "failed")
+                            .profile(profile_id)
+                            .detail("unlock failed: incorrect sandbox administrator password");
+                    let _ = self.record_audit(event);
+                    return Response::error(request.id, ErrorCode::AuthFailed, "Unlock failed");
+                }
+                Err(applock::UnlockError::RateLimited(remaining)) => {
+                    let event = AuditEvent::new(
+                        AuditEventKind::AuthFailure,
+                        &self.owner_sid,
+                        "rate_limited",
+                    )
+                    .profile(profile_id)
+                    .detail("unlock rate limited");
+                    let _ = self.record_audit(event);
+                    return Response::error(
+                        request.id,
+                        ErrorCode::RateLimited,
+                        format!("Too many attempts. Try again in {remaining} seconds."),
+                    );
+                }
+            };
+        if !verified {
+            return Response::error(request.id, ErrorCode::AuthFailed, "Unlock failed");
+        }
+        if let Err(error) =
+            self.send_session_command(session_id, "switch_desktop", json!({"name": desktop_name}))
+        {
+            let event =
+                applock::unlock_audit_event(&self.owner_sid, profile_id, session_id, pid, "failed");
+            let _ = self.record_audit(event);
+            return Self::error_response(request.id, error);
+        }
+        self.instances[index].record.state = InstanceState::Running;
+        if let Err(error) = self.save_instances() {
+            return Self::error_response(request.id, error);
+        }
+        let event = applock::unlock_audit_event(&self.owner_sid, profile_id, session_id, pid, "ok");
+        if let Err(error) = self.record_audit(event) {
+            return Self::error_response(request.id, error);
+        }
+        self.broadcast_event(
+            crate::ipc::EVENT_LOCK_CHANGED,
+            applock::lock_changed_payload(profile_id, applock::LockState::Unlocked),
+        );
+        Response::ok(request.id, json!({"ok": true}))
+    }
+
+    fn handle_switch(&mut self, request: &Request) -> Response {
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let Some(index) = self
+            .instances
+            .iter()
+            .position(|instance| instance.record.profile_id == profile_id)
+        else {
+            return Response::error(
+                request.id,
+                ErrorCode::NotFound,
+                "no running sandbox for profile",
+            );
+        };
+        match self.instances[index].record.state {
+            InstanceState::Locked => Response::error(
+                request.id,
+                ErrorCode::LockRequired,
+                "the sandbox is locked; unlock it to switch",
+            ),
+            InstanceState::Running => {
+                let session_id = self.instances[index].record.session_id;
+                let desktop_name = self.instances[index].record.desktop_name.clone();
+                match self.send_session_command(
+                    session_id,
+                    "switch_desktop",
+                    json!({"name": desktop_name}),
+                ) {
+                    Ok(_) => Response::ok(request.id, json!({"ok": true})),
+                    Err(error) => Self::error_response(request.id, error),
+                }
+            }
+            _ => Response::error(
+                request.id,
+                ErrorCode::NotFound,
+                "no running sandbox for profile",
+            ),
+        }
+    }
+
+    /// Session lock/disconnect/logoff marks every running isolated instance Locked.
+    pub fn lock_all_for_session_event(&mut self) -> usize {
+        let locked = applock::apply_session_lock(&mut self.instances);
+        if locked == 0 {
+            return 0;
+        }
+        let locked_ids: Vec<String> = self
+            .instances
+            .iter()
+            .filter(|instance| instance.record.state == InstanceState::Locked)
+            .map(|instance| instance.record.profile_id.clone())
+            .collect();
+        let _ = self.save_instances();
+        for session_id in self.session_hosts.keys().copied().collect::<Vec<_>>() {
+            let _ = self.send_session_command(session_id, "switch_default", json!({}));
+        }
+        let event = AuditEvent::new(AuditEventKind::SessionLock, &self.owner_sid, "ok").detail(
+            format!("{locked} sandbox instance(s) locked on session change"),
+        );
+        let _ = self.record_audit(event);
+        for profile_id in locked_ids {
+            self.broadcast_event(
+                crate::ipc::EVENT_LOCK_CHANGED,
+                applock::lock_changed_payload(&profile_id, applock::LockState::Locked),
+            );
+        }
+        locked
+    }
+
     fn send_session_command(
         &mut self,
         session_id: u32,
@@ -1437,8 +1666,19 @@ impl ServiceCore {
                 return Response::error(request.id, error.code, error.message);
             }
         };
+        let store = self.store.clone();
+        let mut on_desktop =
+            |desktop: &str, package_sid: &str| -> Result<(), launcher::LaunchError> {
+                self.send_session_command(
+                    session_id,
+                    "create_desktop",
+                    json!({"name": desktop, "package_sid": package_sid}),
+                )
+                .map(|_| ())
+                .map_err(|error| launcher::LaunchError::new(error.code, error.message))
+            };
         let launched = match if profile.launch_mode == crate::model::LaunchMode::Isolated {
-            launcher::launch_isolated(&plan, &profile, &context, &self.store)
+            launcher::launch_isolated(&plan, &profile, &context, &store, &mut on_desktop)
         } else {
             launcher::launch_launcher_only(&plan)
         } {
@@ -1516,6 +1756,14 @@ impl ServiceCore {
         let mut instance = self.instances.remove(index);
         if let Some(process) = self.processes.remove(&profile_id) {
             process.terminate_tree(launcher::GRACEFUL_TERMINATE_TIMEOUT_MS);
+        }
+        if instance.record.launch_mode.is_isolated() {
+            let desktop = instance.record.desktop_name.clone();
+            let _ = self.send_session_command(
+                instance.record.session_id,
+                "destroy_desktop",
+                json!({"name": desktop}),
+            );
         }
         instance.record.state = InstanceState::Stopped;
         instance.record.terminal_status = Some("terminated".into());
@@ -1832,6 +2080,28 @@ impl ServiceCore {
         file.sync_data()
             .map_err(|error| ServiceError::internal(error.to_string()))
     }
+}
+
+pub fn process_is_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+    };
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: query rights on the target pid; null handle means no such process.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    // SAFETY: process handle is open; zero-timeout wait polls liveness.
+    let status = unsafe { WaitForSingleObject(handle, 0) };
+    // SAFETY: handle was opened above.
+    unsafe {
+        CloseHandle(handle);
+    }
+    status == WAIT_TIMEOUT
 }
 
 /// Generates a random GUID with `CoCreateGuid` (no `uuid` crate).

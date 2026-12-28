@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -2104,6 +2105,68 @@ pub fn process_is_alive(pid: u32) -> bool {
     status == WAIT_TIMEOUT
 }
 
+/// Copies config.json and auth.json to `.bak` siblings before install/upgrade work.
+pub fn backup_config_and_auth(store: &Store) -> Result<usize, String> {
+    let mut count = 0;
+    for path in [store.config_path(), store.auth_path()] {
+        if path.is_file() {
+            let mut backup_os = path.clone().into_os_string();
+            backup_os.push(".bak");
+            let backup = PathBuf::from(backup_os);
+            fs::copy(&path, &backup)
+                .map_err(|error| format!("cannot back up {}: {error}", path.display()))?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Loads and validates config before repair; refuses missing or future schema versions.
+pub fn repair_preflight(store: &Store) -> Result<Config, String> {
+    store.load_config().map_err(|error| error.to_string())
+}
+
+/// Removes sandbox directories and OS artifacts for profiles that are no longer configured.
+pub fn cleanup_orphaned_sandboxes(store: &Store, config: &Config) -> Result<usize, String> {
+    let sandboxes = store.root().join("sandboxes");
+    if !sandboxes.is_dir() {
+        return Ok(0);
+    }
+    let active: std::collections::HashSet<String> = config
+        .profiles
+        .iter()
+        .filter(|profile| profile.is_isolated())
+        .map(sandbox::normalize_profile_guid)
+        .collect();
+    let mut removed = 0usize;
+    let entries = fs::read_dir(&sandboxes)
+        .map_err(|error| format!("cannot list sandbox storage: {error}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if active.contains(&name) {
+            continue;
+        }
+        let directory = entry.path();
+        if !directory.is_dir() {
+            continue;
+        }
+        if let Ok(Some(metadata)) = sandbox::read_sandbox_metadata(store, &name) {
+            if !metadata.package_root.is_empty() {
+                let package_folder = std::path::Path::new(&metadata.package_root);
+                if package_folder.is_dir() {
+                    let _ = fs::remove_dir_all(package_folder);
+                }
+            }
+            let _ = sandbox::delete_appcontainer_profile(&name);
+        }
+        fs::remove_dir_all(&directory)
+            .map_err(|error| format!("cannot remove orphaned sandbox {name}: {error}"))?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
 /// Generates a random GUID with `CoCreateGuid` (no `uuid` crate).
 pub fn new_guid() -> Result<String, ServiceError> {
     use windows_sys::Win32::System::Com::CoCreateGuid;
@@ -2387,6 +2450,9 @@ mod scm {
                 return;
             }
         };
+        if let Err(error) = crate::network::reconcile_service_startup() {
+            eprintln!("husk service: network filter reconcile failed: {error}");
+        }
         start_session_hosts(Arc::clone(&core));
         crate::monitor::start_process_monitor(Arc::clone(&core));
         report_status(
@@ -2406,6 +2472,7 @@ mod scm {
         store
             .ensure_layout()
             .map_err(|error| format!("cannot create store layout: {error}"))?;
+        backup_config_and_auth(&store)?;
         let mut config = match store.load_config() {
             Ok(config) => config,
             Err(ConfigError::Missing(_)) => Config::new(owner_sid.to_string()),
@@ -2594,6 +2661,117 @@ mod scm {
         Ok(())
     }
 
+    pub fn start() -> Result<(), String> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Services::{
+            OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, StartServiceW,
+        };
+        const ERROR_SERVICE_ALREADY_RUNNING: u32 = 1056;
+        // SAFETY: null machine/database selects the local SCM.
+        let manager =
+            unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+        if manager.is_null() {
+            return Err(format!(
+                "cannot open service manager: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let wide_name = crate::wide(SERVICE_NAME);
+        // SAFETY: manager is open and name is a valid UTF-16 string.
+        let service = unsafe {
+            OpenServiceW(
+                manager,
+                wide_name.as_ptr(),
+                windows_sys::Win32::System::Services::SERVICE_START,
+            )
+        };
+        if service.is_null() {
+            let error = io::Error::last_os_error();
+            // SAFETY: manager is open.
+            unsafe {
+                CloseHandle(manager);
+            }
+            return Err(format!("cannot open service: {error}"));
+        }
+        // SAFETY: service is open; StartServiceW takes null args and out pointer.
+        let started = unsafe { StartServiceW(service, 0, std::ptr::null()) };
+        let error = io::Error::last_os_error();
+        // SAFETY: service and manager are open handles.
+        unsafe {
+            CloseHandle(service);
+            CloseHandle(manager);
+        }
+        if started == 0 && error.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING as i32) {
+            return Err(format!("cannot start service: {error}"));
+        }
+        Ok(())
+    }
+
+    pub fn stop() -> Result<(), String> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Services::{
+            ControlService, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP,
+            SERVICE_STATUS,
+        };
+        // SAFETY: null machine/database selects the local SCM.
+        let manager =
+            unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+        if manager.is_null() {
+            return Err(format!(
+                "cannot open service manager: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        let wide_name = crate::wide(SERVICE_NAME);
+        // SAFETY: manager is open and name is a valid UTF-16 string.
+        let service = unsafe {
+            OpenServiceW(
+                manager,
+                wide_name.as_ptr(),
+                windows_sys::Win32::System::Services::SERVICE_STOP,
+            )
+        };
+        if service.is_null() {
+            let error = io::Error::last_os_error();
+            // SAFETY: manager is open.
+            unsafe {
+                CloseHandle(manager);
+            }
+            return Err(format!("cannot open service: {error}"));
+        }
+        let mut status = SERVICE_STATUS::default();
+        // SAFETY: service is open and status is a valid out pointer.
+        let stopped = unsafe { ControlService(service, SERVICE_CONTROL_STOP, &mut status) };
+        let error = io::Error::last_os_error();
+        // SAFETY: service and manager are open handles.
+        unsafe {
+            CloseHandle(service);
+            CloseHandle(manager);
+        }
+        if stopped == 0 && error.raw_os_error() != Some(1062) {
+            return Err(format!("cannot stop service: {error}"));
+        }
+        Ok(())
+    }
+
+    pub fn repair() -> Result<(), String> {
+        let store = Store::open_default();
+        let config = repair_preflight(&store)?;
+        let _ = backup_config_and_auth(&store)?;
+        let removed = cleanup_orphaned_sandboxes(&store, &config)?;
+        if removed > 0 {
+            eprintln!("huskd repair: removed {removed} orphaned sandbox(es)");
+        }
+        let filters = crate::network::reconcile_service_startup()
+            .map_err(|error| format!("cannot reconcile network filters: {error}"))?;
+        if filters > 0 {
+            eprintln!("huskd repair: removed {filters} stale network filter(s)");
+        }
+        let owner = config.owner_sid.clone();
+        install(&owner)?;
+        start()
+    }
+
     pub fn run() -> Result<(), String> {
         let mut name = crate::wide(SERVICE_NAME);
         let table = [
@@ -2652,6 +2830,36 @@ pub fn huskd_main() -> Result<(), String> {
             #[cfg(windows)]
             {
                 scm::uninstall()
+            }
+            #[cfg(not(windows))]
+            {
+                Err("huskd is only supported on Windows".into())
+            }
+        }
+        Some("repair") => {
+            #[cfg(windows)]
+            {
+                scm::repair()
+            }
+            #[cfg(not(windows))]
+            {
+                Err("huskd is only supported on Windows".into())
+            }
+        }
+        Some("start") => {
+            #[cfg(windows)]
+            {
+                scm::start()
+            }
+            #[cfg(not(windows))]
+            {
+                Err("huskd is only supported on Windows".into())
+            }
+        }
+        Some("stop") => {
+            #[cfg(windows)]
+            {
+                scm::stop()
             }
             #[cfg(not(windows))]
             {
@@ -2883,5 +3091,62 @@ mod tests {
         assert!(!log.contains("correct horse battery"));
         assert!(!log.contains("a new long password"));
         assert!(!log.contains("wrong password"));
+    }
+
+    #[test]
+    fn backup_and_repair_preflight_and_orphan_cleanup() {
+        let temp = TempDir::new("repair");
+        let store = Store::new(&temp.0);
+        store.ensure_layout().unwrap();
+        let config = Config::new(OWNER.to_string());
+        store.save_config(&config).unwrap();
+        fs::write(store.auth_path(), b"{\"schema_version\":1}").unwrap();
+        let count = backup_config_and_auth(&store).unwrap();
+        assert_eq!(count, 2);
+        assert!(store.config_path().with_extension("json.bak").is_file());
+        assert!(store.auth_path().with_extension("json.bak").is_file());
+        // Repair preflight refuses unknown future schema versions.
+        let future = temp.0.join("future");
+        fs::create_dir_all(&future).unwrap();
+        let future_store = Store::new(&future);
+        fs::write(
+            future_store.config_path(),
+            br#"{"schema_version":99,"owner_sid":"S-1-5-21-42","profiles":[]}"#,
+        )
+        .unwrap();
+        assert!(repair_preflight(&future_store).is_err());
+        assert!(repair_preflight(&store).is_ok());
+
+        // Orphaned sandbox directories are removed, active profile dirs are kept.
+        let active_dir = store.sandbox_dir("active-guid");
+        let orphan_dir = store.sandbox_dir("orphan-guid");
+        fs::create_dir_all(active_dir.join("registry")).unwrap();
+        fs::create_dir_all(orphan_dir.join("registry")).unwrap();
+        fs::write(orphan_dir.join("registry").join("husk.hiv"), b"hive").unwrap();
+        let mut active_config = config.clone();
+        let profile = crate::model::Profile {
+            id: "p1".into(),
+            name: "App".into(),
+            executable: r"C:\\App\\app.exe".into(),
+            app_id: "app".into(),
+            process_names: vec!["app.exe".into()],
+            helper_rules: vec![],
+            launch_mode: crate::model::LaunchMode::Isolated,
+            identity_mode: Some(crate::model::IdentityMode::ExistingUser),
+            permitted_paths: vec![],
+            network_policy: crate::model::NetworkPolicy::Allow,
+            network_endpoints: vec![],
+            applock: crate::model::AppLockConfig::default(),
+            sandbox_guid: Some("active-guid".into()),
+            dedicated_user_name: None,
+            dedicated_user_sid: None,
+            cleanup_required: false,
+        };
+        profile.validate().unwrap();
+        active_config.profiles.push(profile);
+        let removed = cleanup_orphaned_sandboxes(&store, &active_config).unwrap();
+        assert_eq!(removed, 1);
+        assert!(active_dir.is_dir());
+        assert!(!orphan_dir.exists());
     }
 }

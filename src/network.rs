@@ -10,12 +10,13 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_CONDITION_ALE_PACKAGE_ID,
     FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS_V4,
     FWPM_CONDITION_IP_REMOTE_ADDRESS_V6, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
-    FWPM_FILTER_CONDITION0, FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER0,
+    FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER0,
     FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
     FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
     FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_PROVIDER0, FWPM_SUBLAYER_FLAG_PERSISTENT, FWPM_SUBLAYER0,
-    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteById0, FwpmProviderAdd0,
-    FwpmSubLayerAdd0,
+    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
+    FwpmFilterDeleteById0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0,
+    FwpmProviderAdd0, FwpmSubLayerAdd0,
 };
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::PSID;
@@ -653,6 +654,69 @@ impl WfpEngine {
         })
     }
 
+    /// Deletes every persistent filter owned by the HuskSandbox provider.
+    pub fn remove_provider_filters(&self) -> Result<usize, NetworkError> {
+        let mut provider_key = PROVIDER_KEY;
+        let template = FWPM_FILTER_ENUM_TEMPLATE0 {
+            providerKey: &mut provider_key,
+            ..Default::default()
+        };
+        let mut enum_handle: HANDLE = std::ptr::null_mut();
+        // SAFETY: engine handle is open and template is a valid struct for the call.
+        let status =
+            unsafe { FwpmFilterCreateEnumHandle0(self.handle, &template, &mut enum_handle) };
+        if status != 0 {
+            return Err(NetworkError::internal(format!(
+                "cannot enumerate WFP filters: status {status:#x}"
+            )));
+        }
+        let mut removed = 0usize;
+        loop {
+            let mut entries: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
+            let mut returned: u32 = 0;
+            // SAFETY: enum handle is open and out pointers are valid.
+            let status = unsafe {
+                FwpmFilterEnum0(self.handle, enum_handle, 32, &mut entries, &mut returned)
+            };
+            if status != 0 {
+                // SAFETY: enum handle was created above.
+                unsafe {
+                    FwpmFilterDestroyEnumHandle0(self.handle, enum_handle);
+                }
+                return Err(NetworkError::internal(format!(
+                    "cannot enumerate WFP filters: status {status:#x}"
+                )));
+            }
+            if returned == 0 || entries.is_null() {
+                break;
+            }
+            // SAFETY: entries has `returned` filter pointers owned by WFP.
+            for index in 0..returned as usize {
+                let filter_pointer = unsafe { *entries.add(index) };
+                if filter_pointer.is_null() {
+                    continue;
+                }
+                // SAFETY: entries[index] points to a valid FWPM_FILTER0.
+                let filter = unsafe { &*filter_pointer };
+                // SAFETY: filter id belongs to this engine.
+                let deleted = unsafe { FwpmFilterDeleteById0(self.handle, filter.filterId) };
+                if deleted == 0 {
+                    removed += 1;
+                }
+            }
+            let mut free_pointer: *mut core::ffi::c_void = entries as *mut core::ffi::c_void;
+            // SAFETY: entries array was allocated by WFP and is freed via FwpmFreeMemory0.
+            unsafe {
+                FwpmFreeMemory0(&mut free_pointer as *mut *mut core::ffi::c_void);
+            }
+        }
+        // SAFETY: enum handle was created above.
+        unsafe {
+            FwpmFilterDestroyEnumHandle0(self.handle, enum_handle);
+        }
+        Ok(removed)
+    }
+
     pub fn remove_filter(&self, filter_id: u64) -> Result<(), NetworkError> {
         if filter_id == 0 {
             return Ok(());
@@ -684,6 +748,13 @@ pub fn apply_profile_network_policy(
         |plan| engine.install_one(plan),
         |id| engine.remove_filter(id),
     )
+}
+
+/// Service-start reconciliation: ensure the provider/sublayer and drop stale persistent filters.
+pub fn reconcile_service_startup() -> Result<usize, NetworkError> {
+    let engine = WfpEngine::open()?;
+    engine.ensure_provider_and_sublayer()?;
+    engine.remove_provider_filters()
 }
 
 pub fn remove_profile_filters(filter_ids: &[u64]) {

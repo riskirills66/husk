@@ -745,6 +745,7 @@ pub fn launch_isolated(
 
     let mut grant_directories: Vec<String> = Vec::new();
     let push_grant = |path: &str,
+                      executable: bool,
                       grants: &mut Vec<String>,
                       granted: &mut Vec<String>|
      -> Result<(), LaunchError> {
@@ -754,8 +755,12 @@ pub fn launch_isolated(
         {
             return Ok(());
         }
-        crate::sandbox::validate_permitted_path(path, &restricted)
-            .map_err(|error| LaunchError::new(error.code, error.message))?;
+        if executable {
+            crate::sandbox::validate_executable_directory(path, &restricted, &user_profile)
+        } else {
+            crate::sandbox::validate_permitted_path(path, &restricted)
+        }
+        .map_err(|error| LaunchError::new(error.code, error.message))?;
         crate::sandbox::apply_permitted_read_grant(path, &package_sid)
             .map_err(|error| LaunchError::new(error.code, error.message))?;
         grants.push(path.to_string());
@@ -766,7 +771,12 @@ pub fn launch_isolated(
     if let Some(executable_dir) = Path::new(&profile.executable)
         .parent()
         .map(|parent| parent.to_string_lossy().into_owned())
-        && let Err(error) = push_grant(&executable_dir, &mut grant_directories, &mut granted_paths)
+        && let Err(error) = push_grant(
+            &executable_dir,
+            true,
+            &mut grant_directories,
+            &mut granted_paths,
+        )
     {
         crate::network::remove_profile_filters(&wfp_filter_ids);
         for granted in &granted_paths {
@@ -775,7 +785,7 @@ pub fn launch_isolated(
         return Err(error);
     }
     for path in &profile.permitted_paths {
-        if let Err(error) = push_grant(path, &mut grant_directories, &mut granted_paths) {
+        if let Err(error) = push_grant(path, false, &mut grant_directories, &mut granted_paths) {
             crate::network::remove_profile_filters(&wfp_filter_ids);
             for granted in &granted_paths {
                 let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);

@@ -438,11 +438,8 @@ pub fn spawn_session_host(_session_id: u32, _pipe: &str, _nonce: &str) -> Result
 /// Normalizes a desktop name to the bare `HuskSandbox-...` form accepted by Win32 APIs.
 pub fn normalize_desktop_name(name: &str) -> Option<String> {
     let trimmed = name.trim();
-    let bare = if (trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("WinSta0\\"))
-        || (trimmed.len() > 7
-            && trimmed[..7].eq_ignore_ascii_case("WinSta0")
-            && trimmed[7..].starts_with('\\'))
-    {
+    let lower = trimmed.to_ascii_lowercase();
+    let bare = if lower.starts_with("winsta0\\") {
         &trimmed[8..]
     } else {
         trimmed
@@ -476,11 +473,11 @@ pub fn sandbox_desktop_sddl(package_sid: &str) -> Result<String, String> {
         return Err("invalid package SID for desktop ACL".into());
     }
     Ok(format!(
-        "D:PAI(A;;0x001200FF;;;S-1-5-18)(A;;0x001200CF;;;{package_sid})"
+        "D:PAI(A;;0x001201FF;;;S-1-5-18)(A;;0x001200CF;;;{package_sid})"
     ))
 }
 
-const SANDBOX_DESKTOP_ACCESS: u32 = 0x0012_00FF;
+const SANDBOX_DESKTOP_ACCESS: u32 = 0x0012_01FF;
 const WINSTA_PACKAGE_RIGHTS: u32 = 0x0000_0103; // enumerate desktops + read attributes + enumerate
 
 #[cfg(windows)]
@@ -618,8 +615,11 @@ fn modify_window_station_ace(package_sid: &str, grant: bool) -> Result<(), Strin
                 }
                 // SAFETY: verify_sd came from GetSecurityInfo.
                 unsafe { LocalFree(verify_sd) };
-                if !present {
+                if grant && !present {
                     outcome = Err("WinSta0 package ACE was not applied".into());
+                }
+                if !grant && present {
+                    outcome = Err("WinSta0 package ACE was not removed".into());
                 }
                 let _ = count;
             }
@@ -1066,7 +1066,10 @@ fn start_hotkey_thread(writer: Arc<Mutex<PipeStream>>, active_profile: Arc<Mutex
             } else {
                 "hotkey_home"
             };
-            let profile_id = active_profile.lock().ok().and_then(|active| active.clone());
+            let Some(profile_id) = active_profile.lock().ok().and_then(|active| active.clone())
+            else {
+                continue;
+            };
             let request = Request::new(1_000_000, method, json!({"profile_id": profile_id}));
             if let Ok(mut writer) = writer.lock()
                 && crate::ipc::write_frame(&mut *writer, &request).is_err()
@@ -1943,13 +1946,12 @@ impl Drop for BrokerHandle {
     }
 }
 
-fn serve_broker_connection(
-    mut stream: PipeStream,
-    broker: Arc<Mutex<RegistryBroker>>,
-    stop: Arc<AtomicBool>,
-) {
+fn broker_frame_ready(stream: &PipeStream, stop: &AtomicBool) -> bool {
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
-    while !stop.load(Ordering::SeqCst) {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
         let mut available: u32 = 0;
         // SAFETY: stream is an open pipe handle; only the available byte count is queried.
         let peek = unsafe {
@@ -1963,12 +1965,50 @@ fn serve_broker_connection(
             )
         };
         if peek == 0 {
-            break;
+            return false;
         }
-        if available == 0 {
+        if available < 4 {
             thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }
+        let mut header = [0u8; 4];
+        let mut copied: u32 = 0;
+        // SAFETY: header is writable and only a prefix is copied without consuming it.
+        let peek = unsafe {
+            PeekNamedPipe(
+                stream.handle(),
+                header.as_mut_ptr() as *mut core::ffi::c_void,
+                header.len() as u32,
+                &mut copied,
+                &mut available,
+                std::ptr::null_mut(),
+            )
+        };
+        if peek == 0 {
+            return false;
+        }
+        if copied < 4 {
+            thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        }
+        let length = u32::from_le_bytes(header) as usize;
+        if length > crate::ipc::MAX_FRAME_BYTES {
+            return false;
+        }
+        if (available as usize) < 4 + length {
+            thread::sleep(std::time::Duration::from_millis(10));
+            continue;
+        }
+        return true;
+    }
+}
+
+fn serve_broker_connection(
+    mut stream: PipeStream,
+    broker: Arc<Mutex<RegistryBroker>>,
+    stop: Arc<AtomicBool>,
+) {
+    while broker_frame_ready(&stream, &stop) {
         match ipc::read_frame::<_, Request>(&mut stream) {
             Ok(Some(request)) => {
                 let response = match broker.lock() {

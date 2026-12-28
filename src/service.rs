@@ -1751,18 +1751,20 @@ impl ServiceCore {
     }
 
     /// Handles Ctrl+Alt+L / Ctrl+Alt+Home requests coming from the session host.
-    pub fn hotkey_lock(&mut self, profile_id: Option<&str>, home: bool) -> bool {
+    pub fn hotkey_lock(&mut self, session_id: u32, profile_id: Option<&str>, home: bool) -> bool {
         let target = profile_id
             .and_then(|profile_id| {
                 self.instances.iter().position(|instance| {
                     instance.record.profile_id == profile_id
+                        && instance.record.session_id == session_id
                         && instance.record.launch_mode.is_isolated()
                         && instance.record.state == InstanceState::Running
                 })
             })
             .or_else(|| {
                 self.instances.iter().position(|instance| {
-                    instance.record.launch_mode.is_isolated()
+                    instance.record.session_id == session_id
+                        && instance.record.launch_mode.is_isolated()
                         && instance.record.state == InstanceState::Running
                 })
             });
@@ -1987,15 +1989,41 @@ impl ServiceCore {
             .instances
             .iter()
             .find(|instance| instance.record.profile_id == profile_id)
+            .cloned()
         {
-            if existing.record.state == InstanceState::Locked {
-                return Response::error(
-                    request.id,
-                    ErrorCode::LockRequired,
-                    "the sandbox is locked; unlock it to switch",
-                );
+            match existing.record.state {
+                InstanceState::Locked => {
+                    return Response::error(
+                        request.id,
+                        ErrorCode::LockRequired,
+                        "the sandbox is locked; unlock it to switch",
+                    );
+                }
+                InstanceState::Running => {
+                    if existing.record.launch_mode == crate::model::LaunchMode::Isolated {
+                        let session_id = existing.record.session_id;
+                        let desktop_name = existing.record.desktop_name.clone();
+                        if let Err(error) = self.send_session_command(
+                            session_id,
+                            "switch_desktop",
+                            json!({"name": desktop_name}),
+                        ) {
+                            return Self::error_response(request.id, error);
+                        }
+                    }
+                    return Response::ok(request.id, json!({"instance": existing}));
+                }
+                InstanceState::Stopped | InstanceState::TerminatedUnauthorized => {
+                    self.instances.retain(|instance| {
+                        !(instance.record.profile_id == profile_id
+                            && matches!(
+                                instance.record.state,
+                                InstanceState::Stopped | InstanceState::TerminatedUnauthorized
+                            ))
+                    });
+                    self.processes.remove(profile_id);
+                }
             }
-            return Response::ok(request.id, json!({"instance": existing}));
         }
         if profile.launch_mode == crate::model::LaunchMode::Isolated
             && profile.identity_mode == Some(IdentityMode::DedicatedUser)
@@ -2216,18 +2244,22 @@ impl ServiceCore {
             return Self::error_response(request.id, error);
         }
         let mut instance = self.instances.remove(index);
-        if let Some(process) = self.processes.remove(&profile_id) {
-            process.terminate_tree(launcher::GRACEFUL_TERMINATE_TIMEOUT_MS);
-        }
-        self.applock.remove(&profile_id);
-        if instance.record.launch_mode.is_isolated() {
-            let desktop = instance.record.desktop_name.clone();
+        let process = self.processes.remove(&profile_id);
+        let isolated = instance.record.launch_mode.is_isolated();
+        if isolated {
             let profile_id_for_stop = instance.record.profile_id.clone();
             let _ = self.send_session_command(
                 instance.record.session_id,
                 "stop_registry_broker",
                 json!({"profile_id": profile_id_for_stop}),
             );
+        }
+        if let Some(process) = &process {
+            process.terminate_tree(launcher::GRACEFUL_TERMINATE_TIMEOUT_MS);
+        }
+        self.applock.remove(&profile_id);
+        if isolated {
+            let desktop = instance.record.desktop_name.clone();
             let _ =
                 self.send_session_command(instance.record.session_id, "switch_default", json!({}));
             let _ = self.send_session_command(
@@ -2236,6 +2268,8 @@ impl ServiceCore {
                 json!({"name": desktop}),
             );
         }
+        // Drop after the broker stops so the dedicated profile can be unloaded cleanly.
+        drop(process);
         instance.record.state = InstanceState::Stopped;
         instance.record.terminal_status = Some("terminated".into());
         if let Err(error) = self.append_history(&instance) {
@@ -2402,6 +2436,7 @@ impl ServiceCore {
             profile.dedicated_user_name.is_some() || profile.dedicated_user_sid.is_some();
         let store = self.store.clone();
         let mut cleanup_session: Option<(u32, String)> = None;
+        let mut removed_process = None;
         if let Some(instance_index) = self
             .instances
             .iter()
@@ -2416,6 +2451,7 @@ impl ServiceCore {
             }
             if let Some(process) = self.processes.remove(&profile_id) {
                 process.terminate_tree(launcher::GRACEFUL_TERMINATE_TIMEOUT_MS);
+                removed_process = Some(process);
             }
             instance.record.state = InstanceState::Stopped;
             instance.record.terminal_status = Some(
@@ -2450,6 +2486,7 @@ impl ServiceCore {
                 teardown_error = Some(format!("destroy sandbox desktop failed: {}", error.message));
             }
         }
+        drop(removed_process);
         let metadata = sandbox::read_sandbox_metadata(&store, &profile_guid)
             .ok()
             .flatten();
@@ -2904,12 +2941,14 @@ fn session_reader_loop(
                 match request.method.as_str() {
                     "hotkey_lock" => {
                         guard.hotkey_lock(
+                            session_id,
                             request.params.get("profile_id").and_then(Value::as_str),
                             false,
                         );
                     }
                     "hotkey_home" => {
                         guard.hotkey_lock(
+                            session_id,
                             request.params.get("profile_id").and_then(Value::as_str),
                             true,
                         );
@@ -3197,6 +3236,8 @@ mod scm {
         let store = Store::open_default();
         if let Err(error) = secure_store_permissions(&store) {
             eprintln!("husk service: cannot secure store permissions: {error}");
+            report_status(SERVICE_STOPPED, 0, 1);
+            return;
         }
         let owner_sid = match store.load_config() {
             Ok(config) => config.owner_sid,

@@ -449,6 +449,41 @@ pub fn validate_permitted_path(
     Ok(())
 }
 
+/// Validates an approved application's directory. Normal installed locations are checked like
+/// any permitted directory; per-user installs under `<profile>\AppData\Local\Programs` are the
+/// one approved read-only exception inside AppData. Reparse points and non-directories still fail.
+pub fn validate_executable_directory(
+    path: &str,
+    restricted_roots: &[String],
+    user_profile: &str,
+) -> Result<(), SandboxError> {
+    validate_permitted_path(path, &[])?;
+    if validate_permitted_path(path, restricted_roots).is_ok() {
+        return Ok(());
+    }
+    let profile = user_profile.trim_end_matches(['\\', '/']);
+    if profile.is_empty() {
+        return Err(SandboxError::policy(
+            "executable directory is in a restricted location",
+        ));
+    }
+    let programs = canonical_path_string(
+        &Path::new(profile)
+            .join("AppData")
+            .join("Local")
+            .join("Programs"),
+    );
+    let programs = normalize_compare_path(&programs);
+    let candidate = normalize_compare_path(&canonical_path_string(Path::new(path.trim())));
+    if candidate == programs || candidate.starts_with(&format!("{programs}\\")) {
+        Ok(())
+    } else {
+        Err(SandboxError::policy(
+            "executable directory is in a restricted location",
+        ))
+    }
+}
+
 /// Launch-time fail-closed check: no permitted read grant may cover a restricted root.
 pub fn validate_no_restricted_grants(
     permitted_paths: &[String],
@@ -1378,11 +1413,9 @@ pub fn cleanup_steps(
         CleanupStep::DeletePackageFolder,
         CleanupStep::DeleteAppContainerProfile,
     ];
-    if has_dedicated_account {
+    if has_dedicated_account && mode == CleanupMode::Delete && delete_user {
         steps.push(CleanupStep::DeleteDedicatedUserProfile);
-        if mode == CleanupMode::Delete && delete_user {
-            steps.push(CleanupStep::DeleteWindowsUser);
-        }
+        steps.push(CleanupStep::DeleteWindowsUser);
     }
     steps
 }
@@ -1807,7 +1840,7 @@ mod tests {
             true,
             false,
         );
-        assert!(reset_dedicated.contains(&CleanupStep::DeleteDedicatedUserProfile));
+        assert!(!reset_dedicated.contains(&CleanupStep::DeleteDedicatedUserProfile));
         assert!(!reset_dedicated.contains(&CleanupStep::DeleteWindowsUser));
         assert!(reset_dedicated.contains(&CleanupStep::DeleteRegistryHive));
         assert!(reset_dedicated.contains(&CleanupStep::DeletePackageFolder));
@@ -1833,7 +1866,7 @@ mod tests {
             false,
         );
         assert!(!delete_keep_user.contains(&CleanupStep::DeleteWindowsUser));
-        assert!(delete_keep_user.contains(&CleanupStep::DeleteDedicatedUserProfile));
+        assert!(!delete_keep_user.contains(&CleanupStep::DeleteDedicatedUserProfile));
 
         // No dedicated account provisioned: no dedicated profile removal or user deletion.
         let reset_shared = cleanup_steps(
@@ -1888,5 +1921,29 @@ mod tests {
         assert!(!retry.cleanup_required);
         assert_eq!(retry.completed.len(), reset_dedicated.len());
         assert!(retry.failed.is_none());
+    }
+
+    #[test]
+    fn executable_directory_allows_per_user_programs_only() {
+        let temp = TempDir::new("execdir");
+        let profile = temp.0.to_string_lossy().into_owned();
+        let programs = temp
+            .0
+            .join("AppData")
+            .join("Local")
+            .join("Programs")
+            .join("App");
+        let documents = temp.0.join("Documents");
+        fs::create_dir_all(&programs).unwrap();
+        fs::create_dir_all(&documents).unwrap();
+        let restricted = default_restricted_roots(&profile, r"C:\Users");
+        assert!(
+            validate_executable_directory(&programs.to_string_lossy(), &restricted, &profile)
+                .is_ok()
+        );
+        assert!(
+            validate_executable_directory(&documents.to_string_lossy(), &restricted, &profile)
+                .is_err()
+        );
     }
 }

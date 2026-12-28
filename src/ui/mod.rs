@@ -469,7 +469,6 @@ pub fn default_store() -> Store {
 
 #[cfg(windows)]
 pub(crate) mod win {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -485,8 +484,6 @@ pub(crate) mod win {
         RegisterClassExW, SW_SHOW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
         WM_CTLCOLORSTATIC, WNDCLASSEXW, WNDPROC,
     };
-
-    static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
     pub fn hwnd_from_id(parent: HWND, id: i32) -> HWND {
         // SAFETY: parent is a live window; GetDlgItem returns null if the child is absent.
@@ -547,9 +544,6 @@ pub(crate) mod win {
     }
 
     pub fn register_class(name: &str, proc: WNDPROC) -> Result<(), String> {
-        if CLASS_REGISTERED.swap(true, Ordering::SeqCst) {
-            return Ok(());
-        }
         let wide_name = crate::wide(name);
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -571,7 +565,6 @@ pub(crate) mod win {
         if atom == 0 {
             let error = std::io::Error::last_os_error();
             if error.raw_os_error() != Some(1410) {
-                CLASS_REGISTERED.store(false, Ordering::SeqCst);
                 return Err(format!("cannot register window class: {error}"));
             }
         }

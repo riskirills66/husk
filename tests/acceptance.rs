@@ -194,9 +194,13 @@ fn acceptance_token_and_session_binding_checks() {
         )
     };
     assert_ne!(sid_ok, 0);
-    let sid = unsafe { std::ffi::CStr::from_ptr(sid_string as *const i8) }
-        .to_string_lossy()
-        .into_owned();
+    let sid = unsafe {
+        let mut length = 0usize;
+        while *sid_string.add(length) != 0 {
+            length += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(sid_string, length))
+    };
     // SAFETY: token opened above.
     unsafe {
         windows_sys::Win32::Foundation::CloseHandle(token);

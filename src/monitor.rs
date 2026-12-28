@@ -521,7 +521,14 @@ fn is_in_job(
 
 fn terminate_process_tree(pid: u32, process: windows_sys::Win32::Foundation::HANDLE) {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::TerminateProcess;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess};
+    // The probe handle is query-only; open a termination/synchronization handle for the root.
+    let owned_root = unsafe { OpenProcess(0x0010_1001, 0, pid) };
+    let root = if owned_root.is_null() {
+        process
+    } else {
+        owned_root
+    };
     let snapshot = snapshot_processes();
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for (child, parent, _) in &snapshot {
@@ -552,17 +559,24 @@ fn terminate_process_tree(pid: u32, process: windows_sys::Win32::Foundation::HAN
     crate::launcher::request_graceful_close(pid);
     let deadline = Instant::now() + Duration::from_millis(MONITOR_GRACEFUL_TIMEOUT_MS);
     while Instant::now() < deadline {
-        // SAFETY: process handle is open; zero wait polls exit status.
-        let status =
-            unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(process, 0) };
+        // SAFETY: root handle is open; zero wait polls exit status.
+        let status = unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(root, 0) };
         if status == 0 {
+            if !owned_root.is_null() {
+                // SAFETY: owned_root was opened above.
+                unsafe { CloseHandle(owned_root) };
+            }
             return;
         }
         thread::sleep(Duration::from_millis(100));
     }
-    // SAFETY: process handle is open; force termination after the grace period.
+    // SAFETY: root handle is open; force termination after the grace period.
     unsafe {
-        TerminateProcess(process, 1);
+        TerminateProcess(root, 1);
+    }
+    if !owned_root.is_null() {
+        // SAFETY: owned_root was opened above.
+        unsafe { CloseHandle(owned_root) };
     }
 }
 
@@ -725,7 +739,6 @@ pub fn start_process_monitor(core: Arc<Mutex<ServiceCore>>) {
                     } else {
                         None
                     };
-                    drop(process);
                     if let Some((session_id, desktop_name, isolated, profile_id, pid)) =
                         instance_cleanup
                     {
@@ -756,6 +769,8 @@ pub fn start_process_monitor(core: Arc<Mutex<ServiceCore>>) {
                             json!({"profile_id": profile_id, "state": "stopped", "terminal_status": "exited"}),
                         );
                     }
+                    // Keep the dedicated profile loaded until the broker and desktop are stopped.
+                    drop(process);
                 }
             }
             let snapshot = snapshot_processes();

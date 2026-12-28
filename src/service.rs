@@ -3,6 +3,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -199,6 +200,28 @@ unsafe impl Send for PipeStream {}
 impl PipeStream {
     fn from_handle(handle: windows_sys::Win32::Foundation::HANDLE) -> Self {
         Self { handle }
+    }
+
+    pub fn try_clone(&self) -> io::Result<Self> {
+        use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut duplicate = std::ptr::null_mut();
+        // SAFETY: current process pseudo handle and pipe handle are valid.
+        let ok = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                self.handle,
+                GetCurrentProcess(),
+                &mut duplicate,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { handle: duplicate })
     }
 
     pub fn handle(&self) -> windows_sys::Win32::Foundation::HANDLE {
@@ -556,6 +579,13 @@ pub fn query_client_identity(pipe: &PipeStream) -> Result<ClientIdentity, Servic
     result
 }
 
+/// Frames sent by the per-connection writer thread.
+#[derive(Debug, Clone)]
+pub enum UiOutgoing {
+    Response(Response),
+    Event(crate::ipc::Event),
+}
+
 /// Shared in-memory service state.
 pub struct ServiceCore {
     pub owner_sid: String,
@@ -569,6 +599,8 @@ pub struct ServiceCore {
     #[cfg(windows)]
     pub session_hosts: HashMap<u32, PipeStream>,
     session_nonces: HashMap<u32, String>,
+    ui_senders: HashMap<u64, mpsc::Sender<UiOutgoing>>,
+    event_version: u64,
 }
 
 impl ServiceCore {
@@ -607,6 +639,8 @@ impl ServiceCore {
             #[cfg(windows)]
             session_hosts: HashMap::new(),
             session_nonces: HashMap::new(),
+            ui_senders: HashMap::new(),
+            event_version: 0,
         })
     }
 
@@ -631,6 +665,13 @@ impl ServiceCore {
 
     pub fn actor(&self) -> &str {
         &self.owner_sid
+    }
+
+    pub fn broadcast_event(&mut self, event: &str, payload: Value) {
+        self.event_version = self.event_version.saturating_add(1);
+        let frame = crate::ipc::Event::new(event, self.event_version, payload);
+        self.ui_senders
+            .retain(|_, sender| sender.send(UiOutgoing::Event(frame.clone())).is_ok());
     }
 
     pub fn register_session_nonce(&mut self, session_id: u32, nonce: String) {
@@ -1814,6 +1855,27 @@ pub fn new_guid() -> Result<String, ServiceError> {
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
 fn handle_connection(mut stream: PipeStream, connection_id: u64, core: Arc<Mutex<ServiceCore>>) {
+    let Ok(writer_stream) = stream.try_clone() else {
+        return;
+    };
+    let (sender, receiver) = mpsc::channel::<UiOutgoing>();
+    let writer = std::thread::spawn(move || {
+        let mut writer_stream = writer_stream;
+        while let Ok(outgoing) = receiver.recv() {
+            let result = match outgoing {
+                UiOutgoing::Response(response) => {
+                    crate::ipc::write_frame(&mut writer_stream, &response)
+                }
+                UiOutgoing::Event(event) => crate::ipc::write_frame(&mut writer_stream, &event),
+            };
+            if result.is_err() {
+                break;
+            }
+        }
+    });
+    if let Ok(mut guard) = core.lock() {
+        guard.ui_senders.insert(connection_id, sender.clone());
+    }
     loop {
         match crate::ipc::read_frame::<_, Request>(&mut stream) {
             Ok(Some(request)) => {
@@ -1824,12 +1886,12 @@ fn handle_connection(mut stream: PipeStream, connection_id: u64, core: Arc<Mutex
                             ErrorCode::Internal,
                             "service lock poisoned",
                         );
-                        let _ = crate::ipc::write_frame(&mut stream, &response);
+                        let _ = sender.send(UiOutgoing::Response(response));
                         break;
                     };
                     guard.handle_request(connection_id, &request, now_ms())
                 };
-                if crate::ipc::write_frame(&mut stream, &response).is_err() {
+                if sender.send(UiOutgoing::Response(response)).is_err() {
                     break;
                 }
             }
@@ -1837,10 +1899,13 @@ fn handle_connection(mut stream: PipeStream, connection_id: u64, core: Arc<Mutex
             Err(_) => break,
         }
     }
-    // Grants are connection-bound and end on disconnect.
+    // Grants and event subscriptions are connection-bound and end on disconnect.
     if let Ok(mut guard) = core.lock() {
         guard.grants.revoke(connection_id);
+        guard.ui_senders.remove(&connection_id);
     }
+    drop(sender);
+    let _ = writer.join();
 }
 
 #[cfg(windows)]
@@ -2053,6 +2118,7 @@ mod scm {
             }
         };
         start_session_hosts(Arc::clone(&core));
+        crate::monitor::start_process_monitor(Arc::clone(&core));
         report_status(
             SERVICE_RUNNING,
             SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,

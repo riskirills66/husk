@@ -8,6 +8,12 @@ use serde_json::Value;
 /// 4-byte little-endian length prefix followed by UTF-8 JSON.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
+pub const EVENT_PROFILE_CHANGED: &str = "profile_changed";
+pub const EVENT_INSTANCE_CHANGED: &str = "instance_changed";
+pub const EVENT_LOCK_CHANGED: &str = "lock_changed";
+pub const EVENT_UNAUTHORIZED_TERMINATION: &str = "unauthorized_termination";
+pub const EVENT_AUDIT_UNAVAILABLE: &str = "audit_unavailable";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {

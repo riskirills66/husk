@@ -458,6 +458,7 @@ fn connect_and_load(hwnd: HWND, app: &mut AppState) {
     app.loading = false;
     app.error = None;
     apply_list(hwnd, app);
+    drain_ui_events(hwnd, app);
 
     if !app.has_password
         && let Some(client) = app.client.as_mut()
@@ -486,6 +487,38 @@ fn reload(hwnd: HWND, app: &mut AppState) {
     }
     app.loading = false;
     apply_list(hwnd, app);
+    drain_ui_events(hwnd, app);
+}
+
+fn drain_ui_events(hwnd: HWND, app: &mut AppState) {
+    let Some(client) = app.client.as_mut() else {
+        return;
+    };
+    for event in client.take_events() {
+        match event["event"].as_str() {
+            Some("unauthorized_termination") => {
+                let image = event["payload"]["process_image"]
+                    .as_str()
+                    .unwrap_or("unknown process");
+                let pid = event["payload"]["pid"].as_u64().unwrap_or(0);
+                message_box(
+                    hwnd,
+                    &format!("An unauthorized process was terminated: {image} (PID {pid})."),
+                    "Husk",
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+            Some("audit_unavailable") => {
+                message_box(
+                    hwnd,
+                    "The security audit log is unavailable. Management actions may be refused.",
+                    "Husk",
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+            _ => {}
+        }
+    }
 }
 
 fn instance_state_for(app: &AppState, profile_id: &str) -> &'static str {

@@ -368,6 +368,13 @@ impl Config {
         if self.owner_sid.trim().is_empty() {
             return Err("owner SID is required".into());
         }
+        if crate::monitor::system_components_for_version(&self.system_components_version).is_none()
+        {
+            return Err(format!(
+                "unsupported system component allowlist version {}",
+                self.system_components_version
+            ));
+        }
         for profile in &self.profiles {
             profile.validate()?;
         }

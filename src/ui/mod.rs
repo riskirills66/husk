@@ -310,13 +310,18 @@ impl ProfileForm {
 pub struct UiClient {
     stream: crate::service::PipeStream,
     next_id: u64,
+    pending_events: Vec<Value>,
 }
 
 impl UiClient {
     pub fn connect() -> Result<Self, String> {
         let stream = crate::service::connect_pipe(crate::service::UI_PIPE_NAME)
             .map_err(|error| format!("Cannot connect to the Husk service: {error}"))?;
-        Ok(Self { stream, next_id: 1 })
+        Ok(Self {
+            stream,
+            next_id: 1,
+            pending_events: Vec::new(),
+        })
     }
 
     pub fn request(&mut self, method: &str, params: Value) -> Result<Value, ErrorBody> {
@@ -335,23 +340,36 @@ impl UiClient {
             code: ipc::ErrorCode::Internal,
             message: error.to_string(),
         })?;
-        let response = ipc::read_frame::<_, Response>(&mut self.stream)
-            .map_err(|error| ErrorBody {
+        loop {
+            let frame = ipc::read_frame::<_, Value>(&mut self.stream)
+                .map_err(|error| ErrorBody {
+                    code: ipc::ErrorCode::Internal,
+                    message: error.to_string(),
+                })?
+                .ok_or_else(|| ErrorBody {
+                    code: ipc::ErrorCode::Internal,
+                    message: "The Husk service closed the connection.".into(),
+                })?;
+            if frame.get("event").is_some() && frame.get("ok").is_none() {
+                self.pending_events.push(frame);
+                continue;
+            }
+            let response: Response = serde_json::from_value(frame).map_err(|error| ErrorBody {
                 code: ipc::ErrorCode::Internal,
                 message: error.to_string(),
-            })?
-            .ok_or_else(|| ErrorBody {
-                code: ipc::ErrorCode::Internal,
-                message: "The Husk service closed the connection.".into(),
             })?;
-        if response.ok {
-            Ok(response.result.unwrap_or(Value::Null))
-        } else {
-            Err(response.error.unwrap_or(ErrorBody {
+            if response.ok {
+                return Ok(response.result.unwrap_or(Value::Null));
+            }
+            return Err(response.error.unwrap_or(ErrorBody {
                 code: ipc::ErrorCode::Internal,
                 message: "The Husk service returned an error without details.".into(),
-            }))
+            }));
         }
+    }
+
+    pub fn take_events(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.pending_events)
     }
 }
 

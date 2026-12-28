@@ -8,6 +8,12 @@ Procedures are not here. They live in the repository's skills
 ([`.agents/skills/`](../.agents/skills)) and in [`development.md`](./development.md) and
 [`operations.md`](./operations.md).
 
+The binding contract for this implementation is the
+[windows-sandbox-launcher spec](../specs/windows-sandbox-launcher/).
+
+Unauthorized-launch detection is best-effort and happens after launch; it cannot prevent initial
+file, network, or child-process actions.
+
 ## Format
 
 Each entry names the decision, the reason it exists, and the trap it prevents:
@@ -18,4 +24,108 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 ## Decisions
 
-<!-- Fill from the repo as features land. One bullet per decision; no chronological logs. -->
+- **Decision — Filesystem virtualization uses Windows AppContainer plus per-sandbox storage and
+  read-only ACL grants, not USVFS or API hooks** (`src/sandbox.rs`, `src/launcher.rs`). **Why —
+  AppContainer file isolation is enforced by Windows with no driver signing, no third-party
+  license, and no hook-bypass surface; USVFS is GPL-3.0 and hook-based and would place the
+  boundary in user-mode code the sandbox can bypass. **Trap — Do not replace AppContainer with a
+  user-mode hook, file-system filter, or USVFS to make an app work; grant a specific directory
+  read-only or move the profile to Launcher-only explicitly.
+
+- **Decision — Each isolated instance gets its own desktop
+  `WinSta0\HuskSandbox-<profile-guid>-<instance-number>` on interactive `WinSta0`, with an ACL
+  granting only SYSTEM and the sandbox package SID** (`src/session.rs`, `src/launcher.rs`).
+  The session host adds a minimal tracked `WinSta0` ACE for the package (enumerate/read
+  attributes, not `WINSTA_SWITCHDESKTOP` or `WINSTA_READSCREEN`), verifies it, and removes it when
+  the desktop is destroyed. **Why — Windows only displays and switches desktops on the
+  interactive window station, so a per-sandbox window station is invisible and cannot show the
+  app. The desktop is the R43 input-isolation boundary: input goes only to the active desktop,
+  and a locked sandbox desktop is not active, so message filtering and overlays are only
+  supplements. **Trap — Do not move sandboxes to a dedicated non-interactive window station or
+  the default desktop, and do not weaken the desktop/`WinSta0` DACLs to "fix" launch failures;
+  the app must not open the default desktop or call `SwitchDesktop`.
+
+- **Decision — Isolated launch runs in `huskd` using a verified, session-bound token and creates
+  the app on a fully qualified `WinSta0\...` desktop** (`src/service.rs`, `src/launcher.rs`). The
+  service checks the launch request's session against the authenticated UI connection, obtains
+  the owner token with `WTSQueryUserToken` (or logs on the dedicated user), validates the active
+  interactive session and owner SID and token session ID, creates the process suspended, verifies
+  the created process's session and AppContainer/package SID, injects the registry shim, assigns
+  the job, and only then resumes it. **Why — token creation and cross-session desktop handling
+  need privilege, and the service owns the job and launch records; keeping process creation in
+  `huskd` keeps the UI unprivileged and makes policy failure atomic (no process on failure).
+  **Trap — Do not move process creation into the UI or session host, accept a bare desktop name
+  without `WinSta0\`, skip post-create session/AppContainer verification, or resume before the
+  job and shim are in place; failures must fail closed, never fall back to Launcher-only.
+
+- **Decision — The application runs as the selected identity, while `huskd`, `husk-session`, and
+  the registry broker are privileged helpers that never become the app identity**
+  (`src/identity.rs`, `src/service.rs`, `src/session.rs`). Existing-user mode uses the owner's
+  token; dedicated-user mode uses a non-administrator local `HuskSbx<8 hex>` account with a
+  DPAPI-protected random password. `husk-session` runs as SYSTEM in the interactive session but
+  only handles desktops, hotkeys, idle snapshots, and the sandbox registry namespace; it
+  authenticates over a per-session nonce pipe and never passes its token to the app. **Why — the
+  product needs per-sandbox desktops and registry isolation without elevating the UI or running
+  the app as SYSTEM; the privileged surface stays minimal and separate from the sandboxed
+  process. **Trap — Do not let the UI call `CreateProcessAsUser`, run the app with the service or
+  session-host token, or add a session-host command that acts on host files/registry. Treat a
+  session-host compromise as a critical audit item because SYSTEM in an interactive session is a
+  high-value target.
+
+- **Decision — One owner SID per installation** (`src/service.rs`, `src/model.rs`). `config.json`
+  stores a single `owner_sid`; the UI pipe DACL and `authorize_client` admit only that SID (plus
+  SYSTEM/Administrators), and every launch/management request is bound to that owner and the
+  connection's session. **Why — one unprivileged UI identity and one trust decision keep the
+  service's authorization model simple and auditable; other local users are not silently granted
+  management access. **Trap — Do not add "any administrator" or "any local user" as a UI client
+  exception, and do not infer the owner from the caller at runtime after install; the configured
+  owner is the authority and changes only through elevated install with `--owner`.
+
+- **Decision — The registry broker and injected shim are compatibility, not a security boundary**
+  (`src/session.rs`, `crates/husk-registry/src/lib.rs`). AppContainer denies direct host `HKCU`
+  writes because the package SID has no write ACE; the shim intercepts common Win32 `HKCU` APIs
+  for the direct isolated process only and forwards them over the package-SID pipe to a broker
+  that exposes only that sandbox's hive (dedicated user's `HKU\<sid>` or existing-user virtual
+  `husk.hiv`) with read-only host fallback. Handles are synthetic tokens; unhooked APIs fail
+  closed; children are not injected and their writes are denied by AppContainer. **Why —
+  unpackaged apps expect `HKCU` APIs and a write overlay, while AppContainer alone still must
+  remain the enforcement point. **Trap — Do not treat shim API coverage as the boundary, add a
+  host-write operation to the broker, pass the owner's real registry handles, or assume child
+  processes inherit registry compatibility; upgrade to child injection or `ntdll` hooks only if
+  a registered app needs another API, and never weaken AppContainer ACLs.
+
+- **Decision — Unauthorized-launch monitoring is best-effort and post-launch** (`src/monitor.rs`,
+  `src/ui/mod.rs`). Every 500 ms `huskd` polls a Toolhelp process snapshot and compares new
+  processes against installed signed binaries, active launch records/job membership/helpers,
+  and an exact versioned system-component allowlist; unreadable tokens produce an `unverified`
+  audit event and are not killed. Terminations are graceful-window close then tree kill after a
+  3 s timeout. The UI and docs state the best-effort disclaimer. **Why — the requirement needs
+  termination of outside-launcher applications without a kernel driver, and parent-PID checks
+  or signed environment tokens are spoofable or self-readable; job membership plus PID/start
+  time/launch records is the strongest available signal. **Trap — Do not present this as a
+  complete parent-process security boundary or prevention of initial file/network/child
+  actions, do not kill processes whose identity cannot be read, and do not widen the system list
+  to wildcards or interpreters (`cmd`, PowerShell, `regedit`, etc.). The 500 ms Toolhelp poll is
+  a deliberate shortcut: replace it with WMI `Win32_ProcessStartTrace` only when detection
+  latency is a requirement.
+
+- **Decision — No virtual machine, hypervisor, container image, or second Windows installation**
+  (`Cargo.toml`, `src/sandbox.rs`, `src/network.rs`). The security boundary is Windows itself:
+  AppContainer token derived from the selected identity, NTFS ACLs, job objects, WFP filters,
+  and a launcher-owned desktop on `WinSta0`. **Why — the machine already provides the isolation
+  primitives and the product must not require virtualization hardware, driver signing, or a
+  guest OS image. **Trap — Do not make a VM or container engine a prerequisite or fallback for
+  compatibility; if an app cannot run under AppContainer, fail closed and use an explicit
+  Launcher-only profile decision instead.
+
+- **Decision — Reset preserves the dedicated Windows account and profile; only
+  `delete_sandbox` with `delete_user` removes both** (`src/sandbox.rs`, `src/service.rs`,
+  `src/identity.rs`). `reset_sandbox` and `delete_sandbox` both terminate the tree, stop the
+  broker, revoke read grants, delete the registry hive, package folder, and AppContainer profile;
+  reset keeps the profile definition and dedicated identity, delete removes the profile record
+  and writes a monitor tombstone, and `delete_user: true` additionally calls `DeleteProfileW`,
+  `NetUserDel`, and removes the stored DPAPI secret. Any failed step sets `cleanup_required` and
+  blocks launch. **Why — reset is the reversible recovery action; deleting a Windows user
+  profile is destructive and must be an explicit, password-gated choice. **Trap — Do not make
+  reset delete dedicated users, do not make delete silently default `delete_user` to true, and do
+  not clear `cleanup_required` after a partial failure.

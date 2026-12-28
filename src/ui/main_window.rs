@@ -1,0 +1,2133 @@
+#![cfg(windows)]
+
+use serde_json::{Value, json};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows_sys::Win32::UI::Controls::{
+    LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
+    LVM_INSERTITEMW, LVM_SETITEMTEXTW, LVNI_SELECTED, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
+};
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
+    BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST,
+    CW_USEDEFAULT, CreateWindowExW, DestroyWindow, DispatchMessageW, EN_CHANGE, ES_AUTOVSCROLL,
+    ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GetMessageW, IDYES, IsDialogMessageW, LB_ADDSTRING,
+    LB_RESETCONTENT, LBS_NOINTEGRALHEIGHT, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO,
+    MessageBoxW, PostQuitMessage, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+    SetWindowPos, TranslateMessage, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DPICHANGED, WM_SIZE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT,
+    WS_EX_DLGMODALFRAME, WS_GROUP, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
+};
+
+use crate::model::{IdentityMode, Instance, InstanceState, LaunchMode, NetworkPolicy, Profile};
+use crate::ui::win;
+use crate::ui::{
+    ADD_APPLICATION, APPLOCK, BEST_EFFORT_DISCLAIMER, CHANGE_IDENTITY_MODE, CURRENT_PASSWORD,
+    DELETE_SANDBOX_DATA, DELETE_WINDOWS_USER, IDLE_TIMEOUT_MINUTES, LAUNCHER_ONLY,
+    LOADING_APPLICATIONS, LOCK, NEW_PASSWORD, NO_APPLICATIONS, ProfileForm, RESET_SANDBOX_DATA,
+    SET_ADMIN_PASSWORD, SHARED_IDENTITY, UiClient, VIRTUAL_FILESYSTEM, error_message,
+    profile_identity_badge, profile_mode_badge,
+};
+
+const CLASS_NAME: &str = "HuskMainWindow";
+
+const IDC_LIST: i32 = 100;
+const IDC_STATUS: i32 = 101;
+const IDC_DISCLAIMER: i32 = 102;
+const IDC_ADD: i32 = 110;
+const IDC_EDIT: i32 = 111;
+const IDC_REMOVE: i32 = 112;
+const IDC_VFS: i32 = 113;
+const IDC_CHANGE_IDENTITY: i32 = 114;
+const IDC_CHANGE_PASSWORD: i32 = 115;
+const IDC_RESET: i32 = 116;
+const IDC_DELETE: i32 = 117;
+const IDC_LAUNCH: i32 = 120;
+const IDC_TERMINATE: i32 = 121;
+const IDC_SWITCH: i32 = 122;
+const IDC_LOCK: i32 = 123;
+const IDC_RETRY: i32 = 124;
+
+const DLG_OK: i32 = 1;
+const DLG_CANCEL: i32 = 2;
+const DLG_ERROR: i32 = 3;
+
+const PW_FIELD1: i32 = 10;
+const PW_FIELD2: i32 = 11;
+
+const PF_NAME: i32 = 20;
+const PF_EXECUTABLE: i32 = 21;
+const PF_BROWSE: i32 = 22;
+const PF_APP_ID: i32 = 23;
+const PF_PROCESS_NAMES: i32 = 24;
+const PF_HELPERS: i32 = 25;
+const PF_MODE_ISOLATED: i32 = 30;
+const PF_MODE_LAUNCHER: i32 = 31;
+const PF_ID_DEDICATED: i32 = 32;
+const PF_ID_SHARED: i32 = 33;
+const PF_NETWORK: i32 = 34;
+const PF_PERMITTED: i32 = 35;
+const PF_APPLOCK: i32 = 36;
+const PF_TIMEOUT: i32 = 37;
+const PF_WARNING: i32 = 38;
+const PF_ERROR: i32 = 39;
+
+const VFS_PATH: i32 = 40;
+const VFS_SOURCE: i32 = 41;
+const VFS_BROWSE: i32 = 42;
+const VFS_REFRESH: i32 = 43;
+const VFS_IMPORT: i32 = 44;
+const VFS_DELETE: i32 = 45;
+const VFS_LIST: i32 = 46;
+
+const DESTRUCTIVE_CHECK: i32 = 50;
+
+const IDENTITY_DEDICATED: i32 = 60;
+const IDENTITY_SHARED: i32 = 61;
+
+struct AppState {
+    client: Option<UiClient>,
+    owner: String,
+    has_password: bool,
+    profiles: Vec<Profile>,
+    instances: Vec<Instance>,
+    grant_expires_at: Option<u64>,
+    loading: bool,
+    error: Option<String>,
+}
+
+impl AppState {
+    fn new() -> Self {
+        Self {
+            client: None,
+            owner: String::new(),
+            has_password: false,
+            profiles: Vec::new(),
+            instances: Vec::new(),
+            grant_expires_at: None,
+            loading: true,
+            error: None,
+        }
+    }
+}
+
+pub fn run() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        // SAFETY: process-wide DPI awareness setting; failure means it was already set.
+        unsafe {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        win::register_class(CLASS_NAME, Some(main_wndproc))?;
+        let title = crate::wide("Husk");
+        // SAFETY: class is registered and the remaining pointers are null or valid UTF-16.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_CONTROLPARENT,
+                crate::wide(CLASS_NAME).as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                940,
+                660,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win::module_handle(),
+                std::ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            return Err(format!(
+                "cannot create main window: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let state = Box::into_raw(Box::new(AppState::new()));
+        win::set_user_data(hwnd, state as isize);
+        create_main_controls(hwnd);
+        layout_main(hwnd);
+        win::show(hwnd);
+        connect_and_load(hwnd, unsafe { &mut *state });
+
+        let mut msg: windows_sys::Win32::UI::WindowsAndMessaging::MSG =
+            unsafe { std::mem::zeroed() };
+        // SAFETY: standard Win32 message pump for the main window.
+        unsafe {
+            loop {
+                let result = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+                if result <= 0 {
+                    break;
+                }
+                if IsDialogMessageW(hwnd, &msg) == 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            drop(Box::from_raw(state));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("husk UI is only supported on Windows".into())
+    }
+}
+
+fn create_main_controls(hwnd: HWND) {
+    let list_style = WS_CHILD
+        | WS_VISIBLE
+        | WS_BORDER
+        | WS_TABSTOP
+        | WS_VSCROLL
+        | LVS_REPORT
+        | LVS_SINGLESEL
+        | LVS_SHOWSELALWAYS;
+    let list = win::child(
+        hwnd,
+        "SysListView32",
+        "",
+        list_style,
+        WS_EX_CLIENTEDGE,
+        IDC_LIST,
+        0,
+        0,
+        10,
+        10,
+    );
+    for (index, (title, width)) in [
+        ("Name", 140),
+        ("Executable", 280),
+        ("Mode", 90),
+        ("Identity", 120),
+        ("State", 140),
+    ]
+    .iter()
+    .enumerate()
+    {
+        list_add_column(list, index as i32, title, win::dpi_scale(hwnd, *width));
+    }
+    win::child(
+        hwnd,
+        "STATIC",
+        LOADING_APPLICATIONS,
+        WS_CHILD | WS_VISIBLE,
+        0,
+        IDC_STATUS,
+        0,
+        0,
+        10,
+        10,
+    );
+    win::child(
+        hwnd,
+        "STATIC",
+        BEST_EFFORT_DISCLAIMER,
+        WS_CHILD | WS_VISIBLE,
+        0,
+        IDC_DISCLAIMER,
+        0,
+        0,
+        10,
+        10,
+    );
+    let buttons = [
+        (IDC_ADD, ADD_APPLICATION),
+        (IDC_EDIT, "Edit"),
+        (IDC_REMOVE, "Remove"),
+        (IDC_VFS, VIRTUAL_FILESYSTEM),
+        (IDC_CHANGE_IDENTITY, CHANGE_IDENTITY_MODE),
+        (IDC_CHANGE_PASSWORD, "Change password"),
+        (IDC_RESET, RESET_SANDBOX_DATA),
+        (IDC_DELETE, DELETE_SANDBOX_DATA),
+        (IDC_LAUNCH, "Launch"),
+        (IDC_TERMINATE, "Terminate"),
+        (IDC_SWITCH, "Switch"),
+        (IDC_LOCK, LOCK),
+    ];
+    for (id, text) in buttons {
+        win::child(
+            hwnd,
+            "BUTTON",
+            text,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+            0,
+            id,
+            0,
+            0,
+            10,
+            10,
+        );
+    }
+    win::child(
+        hwnd,
+        "BUTTON",
+        "Retry",
+        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON as u32,
+        0,
+        IDC_RETRY,
+        0,
+        0,
+        10,
+        10,
+    );
+}
+
+fn layout_main(hwnd: HWND) {
+    let (cw, ch) = win::client_size(hwnd);
+    if cw <= 0 || ch <= 0 {
+        return;
+    }
+    let s = |value: i32| win::dpi_scale(hwnd, value);
+    let margin = s(12);
+    let gap = s(8);
+    let status_h = s(24);
+    let button_h = s(28);
+    let disclaimer_h = s(34);
+
+    let disclaimer = win::hwnd_from_id(hwnd, IDC_DISCLAIMER);
+    win::place(
+        disclaimer,
+        margin,
+        ch - margin - disclaimer_h,
+        cw - 2 * margin,
+        disclaimer_h,
+    );
+    let row2_y = ch - margin - disclaimer_h - gap - button_h;
+    let row1_y = row2_y - gap - button_h;
+    let button_width = (cw - 2 * margin - 5 * gap) / 6;
+
+    let row1 = [
+        IDC_ADD,
+        IDC_EDIT,
+        IDC_REMOVE,
+        IDC_VFS,
+        IDC_CHANGE_IDENTITY,
+        IDC_CHANGE_PASSWORD,
+    ];
+    for (index, id) in row1.iter().enumerate() {
+        let hwnd_control = win::hwnd_from_id(hwnd, *id);
+        win::place(
+            hwnd_control,
+            margin + (index as i32) * (button_width + gap),
+            row1_y,
+            button_width,
+            button_h,
+        );
+    }
+    let row2 = [
+        IDC_RESET,
+        IDC_DELETE,
+        IDC_LAUNCH,
+        IDC_TERMINATE,
+        IDC_SWITCH,
+        IDC_LOCK,
+    ];
+    for (index, id) in row2.iter().enumerate() {
+        let hwnd_control = win::hwnd_from_id(hwnd, *id);
+        win::place(
+            hwnd_control,
+            margin + (index as i32) * (button_width + gap),
+            row2_y,
+            button_width,
+            button_h,
+        );
+    }
+
+    let retry = win::hwnd_from_id(hwnd, IDC_RETRY);
+    let retry_width = s(80);
+    let status = win::hwnd_from_id(hwnd, IDC_STATUS);
+    let status_width = cw - 2 * margin - retry_width - gap;
+    win::place(status, margin, margin, status_width, status_h);
+    win::place(
+        retry,
+        margin + status_width + gap,
+        margin,
+        retry_width,
+        status_h - s(2),
+    );
+    let list = win::hwnd_from_id(hwnd, IDC_LIST);
+    let list_y = margin + status_h + gap;
+    let list_height = (row1_y - gap - list_y).max(s(80));
+    win::place(list, margin, list_y, cw - 2 * margin, list_height);
+}
+
+fn list_add_column(list: HWND, index: i32, title: &str, width: i32) {
+    let mut title_wide = crate::wide(title);
+    let column = LVCOLUMNW {
+        mask: windows_sys::Win32::UI::Controls::LVCF_TEXT
+            | windows_sys::Win32::UI::Controls::LVCF_WIDTH,
+        cx: width,
+        pszText: title_wide.as_mut_ptr(),
+        ..Default::default()
+    };
+    // SAFETY: column and title buffer stay alive for the synchronous message.
+    unsafe {
+        SendMessageW(
+            list,
+            LVM_INSERTCOLUMNW,
+            index as usize,
+            &column as *const LVCOLUMNW as isize,
+        );
+    }
+}
+
+fn list_add_row(list: HWND, row: i32, cells: &[String]) {
+    if cells.is_empty() {
+        return;
+    }
+    let mut wide_cells: Vec<Vec<u16>> = cells.iter().map(|cell| crate::wide(cell)).collect();
+    let item = LVITEMW {
+        mask: LVIF_TEXT,
+        iItem: row,
+        iSubItem: 0,
+        pszText: wide_cells[0].as_mut_ptr(),
+        ..Default::default()
+    };
+    // SAFETY: cells stay alive for the synchronous list-view messages.
+    unsafe {
+        SendMessageW(list, LVM_INSERTITEMW, 0, &item as *const LVITEMW as isize);
+        for (sub_item, cell) in wide_cells.iter_mut().enumerate().skip(1) {
+            let sub = LVITEMW {
+                iSubItem: sub_item as i32,
+                pszText: cell.as_mut_ptr(),
+                ..Default::default()
+            };
+            SendMessageW(
+                list,
+                LVM_SETITEMTEXTW,
+                row as usize,
+                &sub as *const LVITEMW as isize,
+            );
+        }
+    }
+}
+
+fn message_box(parent: HWND, text: &str, caption: &str, flags: u32) -> i32 {
+    // SAFETY: all pointers are valid NUL-terminated UTF-16 strings.
+    unsafe {
+        MessageBoxW(
+            parent,
+            crate::wide(text).as_ptr(),
+            crate::wide(caption).as_ptr(),
+            flags,
+        )
+    }
+}
+
+fn connect_and_load(hwnd: HWND, app: &mut AppState) {
+    app.loading = true;
+    app.error = None;
+    apply_list(hwnd, app);
+    if app.client.is_none() {
+        match UiClient::connect() {
+            Ok(client) => app.client = Some(client),
+            Err(message) => {
+                app.loading = false;
+                app.error = Some(message);
+                apply_list(hwnd, app);
+                return;
+            }
+        }
+    }
+    let hello = match app
+        .client
+        .as_mut()
+        .expect("client connected above")
+        .request("hello", json!({"protocol": crate::PROTOCOL_VERSION}))
+    {
+        Ok(value) => value,
+        Err(error) => {
+            app.loading = false;
+            app.error = Some(error_message(&error));
+            apply_list(hwnd, app);
+            return;
+        }
+    };
+    app.owner = hello["owner"].as_str().unwrap_or_default().to_string();
+    app.has_password = hello["has_password"].as_bool().unwrap_or(false);
+    app.profiles = serde_json::from_value(hello["profiles"].clone()).unwrap_or_default();
+    app.instances = serde_json::from_value(hello["instances"].clone()).unwrap_or_default();
+    app.loading = false;
+    app.error = None;
+    apply_list(hwnd, app);
+
+    if !app.has_password
+        && let Some(client) = app.client.as_mut()
+    {
+        let client_ptr: *mut UiClient = client;
+        if run_password_dialog(hwnd, client_ptr, PasswordMode::Setup).is_some() {
+            app.has_password = true;
+        }
+    }
+}
+
+fn reload(hwnd: HWND, app: &mut AppState) {
+    let Some(client) = app.client.as_mut() else {
+        connect_and_load(hwnd, app);
+        return;
+    };
+    match client.request("list", json!({})) {
+        Ok(value) => {
+            app.profiles = serde_json::from_value(value["profiles"].clone()).unwrap_or_default();
+            app.instances = serde_json::from_value(value["instances"].clone()).unwrap_or_default();
+            app.error = None;
+        }
+        Err(error) => {
+            app.error = Some(error_message(&error));
+        }
+    }
+    app.loading = false;
+    apply_list(hwnd, app);
+}
+
+fn instance_state_for(app: &AppState, profile_id: &str) -> &'static str {
+    match app
+        .instances
+        .iter()
+        .find(|instance| instance.record.profile_id == profile_id)
+    {
+        Some(instance) => match instance.record.state {
+            InstanceState::Running => "Running",
+            InstanceState::Locked => "Locked",
+            InstanceState::Stopped => "Stopped",
+            InstanceState::TerminatedUnauthorized => "Terminated as unauthorized",
+        },
+        None => "Stopped",
+    }
+}
+
+fn apply_list(hwnd: HWND, app: &mut AppState) {
+    let list = win::hwnd_from_id(hwnd, IDC_LIST);
+    // SAFETY: list is a live ListView control.
+    unsafe {
+        SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+    }
+    for (index, profile) in app.profiles.iter().enumerate() {
+        let identity = profile_identity_badge(profile).unwrap_or("").to_string();
+        let state = instance_state_for(app, &profile.id).to_string();
+        list_add_row(
+            list,
+            index as i32,
+            &[
+                profile.name.clone(),
+                profile.executable.clone(),
+                profile_mode_badge(profile).to_string(),
+                identity,
+                state,
+            ],
+        );
+    }
+
+    let status = win::hwnd_from_id(hwnd, IDC_STATUS);
+    let retry = win::hwnd_from_id(hwnd, IDC_RETRY);
+    show_window(retry, false);
+    if let Some(error) = &app.error {
+        win::set_text(status, error);
+        win::enable(list, false);
+        show_window(retry, true);
+    } else if app.loading {
+        win::set_text(status, LOADING_APPLICATIONS);
+        win::enable(list, false);
+    } else if app.profiles.is_empty() {
+        win::set_text(status, NO_APPLICATIONS);
+        win::enable(list, false);
+    } else {
+        win::set_text(status, "");
+        win::enable(list, true);
+    }
+
+    let connected = app.client.is_some() && app.error.is_none() && !app.loading;
+    for id in [
+        IDC_ADD,
+        IDC_EDIT,
+        IDC_REMOVE,
+        IDC_VFS,
+        IDC_CHANGE_IDENTITY,
+        IDC_CHANGE_PASSWORD,
+        IDC_RESET,
+        IDC_DELETE,
+    ] {
+        win::enable(win::hwnd_from_id(hwnd, id), connected);
+    }
+    // Launch, terminate, switch, and lock are wired when the service methods land.
+    for id in [IDC_LAUNCH, IDC_TERMINATE, IDC_SWITCH, IDC_LOCK] {
+        win::enable(win::hwnd_from_id(hwnd, id), false);
+    }
+    win::set_text(
+        win::hwnd_from_id(hwnd, IDC_CHANGE_PASSWORD),
+        if app.has_password {
+            "Change password"
+        } else {
+            SET_ADMIN_PASSWORD
+        },
+    );
+}
+
+fn show_window(hwnd: HWND, visible: bool) {
+    // SAFETY: hwnd is a live child window.
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+            hwnd,
+            if visible { SW_SHOW } else { SW_HIDE },
+        );
+    }
+}
+
+fn selected_profile(hwnd: HWND, app: &AppState) -> Option<Profile> {
+    let list = win::hwnd_from_id(hwnd, IDC_LIST);
+    // SAFETY: list is a live ListView control; -1 requests the first selected item.
+    let index = unsafe { SendMessageW(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize) };
+    if index < 0 {
+        return None;
+    }
+    app.profiles.get(index as usize).cloned()
+}
+
+unsafe extern "system" fn main_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let pointer = win::user_data(hwnd) as *mut AppState;
+    if pointer.is_null() {
+        return win::default_proc(hwnd, msg, wparam, lparam);
+    }
+    match msg {
+        WM_SIZE => {
+            layout_main(hwnd);
+            0
+        }
+        WM_DPICHANGED => {
+            let suggested = lparam as *const RECT;
+            if !suggested.is_null() {
+                let rect = unsafe { *suggested };
+                // SAFETY: suggested rect is supplied by DefWindowProc for WM_DPICHANGED.
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                layout_main(hwnd);
+            }
+            0
+        }
+        WM_COMMAND => {
+            let id = win::lo_word(wparam) as i32;
+            let notification = win::hi_word(wparam);
+            if notification == BN_CLICKED {
+                let app = unsafe { &mut *pointer };
+                handle_command(hwnd, app, id);
+            }
+            0
+        }
+        WM_CTLCOLORSTATIC => win::static_color_proc(hwnd, msg, wparam, lparam),
+        WM_CLOSE => {
+            // SAFETY: destroying the main window ends the message loop.
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_DESTROY => {
+            // SAFETY: posts WM_QUIT to the message loop.
+            unsafe {
+                PostQuitMessage(0);
+            }
+            0
+        }
+        _ => win::default_proc(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn handle_command(hwnd: HWND, app: &mut AppState, id: i32) {
+    match id {
+        IDC_RETRY => connect_and_load(hwnd, app),
+        IDC_ADD => {
+            if !ensure_admin_grant(hwnd, app) {
+                return;
+            }
+            let form = ProfileForm::new();
+            if run_profile_dialog(hwnd, app, form).is_some() {
+                reload(hwnd, app);
+            }
+        }
+        IDC_EDIT => {
+            let Some(profile) = selected_profile(hwnd, app) else {
+                message_box(hwnd, "Select an application first.", "Husk", MB_OK);
+                return;
+            };
+            if !ensure_admin_grant(hwnd, app) {
+                return;
+            }
+            let form = ProfileForm::from_profile(&profile);
+            if run_profile_dialog(hwnd, app, form).is_some() {
+                reload(hwnd, app);
+            }
+        }
+        IDC_REMOVE => {
+            let Some(profile) = selected_profile(hwnd, app) else {
+                message_box(hwnd, "Select an application first.", "Husk", MB_OK);
+                return;
+            };
+            if !ensure_admin_grant(hwnd, app) {
+                return;
+            }
+            let confirmed = message_box(
+                hwnd,
+                &format!("Remove the profile for {}?", profile.name),
+                "Husk",
+                MB_YESNO | MB_ICONWARNING,
+            ) == IDYES;
+            if !confirmed {
+                return;
+            }
+            match send_request(app, "remove_profile", json!({"profile_id": profile.id})) {
+                Ok(_) => reload(hwnd, app),
+                Err(message) => {
+                    message_box(hwnd, &message, "Husk", MB_OK | MB_ICONERROR);
+                }
+            }
+        }
+        IDC_VFS => {
+            let Some(profile) = selected_profile(hwnd, app) else {
+                message_box(hwnd, "Select an application first.", "Husk", MB_OK);
+                return;
+            };
+            if !profile.is_isolated() {
+                message_box(
+                    hwnd,
+                    "Virtual filesystem management applies only to isolated profiles.",
+                    "Husk",
+                    MB_OK,
+                );
+                return;
+            }
+            if !ensure_admin_grant(hwnd, app) {
+                return;
+            }
+            if let Some(client) = app.client.as_mut() {
+                let client_ptr: *mut UiClient = client;
+                run_vfs_dialog(hwnd, client_ptr, &profile.id);
+            }
+        }
+        IDC_RESET => {
+            let Some(profile) = selected_profile(hwnd, app) else {
+                message_box(hwnd, "Select an application first.", "Husk", MB_OK);
+                return;
+            };
+            if !ensure_admin_grant(hwnd, app) {
+                return;
+            }
+            if let Some(client) = app.client.as_mut() {
+                let client_ptr: *mut UiClient = client;
+                if run_destructive_dialog(hwnd, client_ptr, &profile, DestructiveKind::Reset)
+                    .is_some()
+                {
+                    reload(hwnd, app);
+                }
+            }
+        }
+        IDC_DELETE => {
+            let Some(profile) = selected_profile(hwnd, app) else {
+                message_box(hwnd, "Select an application first.", "Husk", MB_OK);
+                return;
+            };
+            if !ensure_admin_grant(hwnd, app) {
+                return;
+            }
+            if let Some(client) = app.client.as_mut() {
+                let client_ptr: *mut UiClient = client;
+                if run_destructive_dialog(hwnd, client_ptr, &profile, DestructiveKind::Delete)
+                    .is_some()
+                {
+                    reload(hwnd, app);
+                }
+            }
+        }
+        IDC_CHANGE_IDENTITY => {
+            let Some(profile) = selected_profile(hwnd, app) else {
+                message_box(hwnd, "Select an application first.", "Husk", MB_OK);
+                return;
+            };
+            if !profile.is_isolated() {
+                message_box(
+                    hwnd,
+                    "Identity mode applies only to isolated profiles.",
+                    "Husk",
+                    MB_OK,
+                );
+                return;
+            }
+            if !ensure_admin_grant(hwnd, app) {
+                return;
+            }
+            if let Some(client) = app.client.as_mut() {
+                let client_ptr: *mut UiClient = client;
+                if run_identity_dialog(hwnd, client_ptr, &profile).is_some() {
+                    reload(hwnd, app);
+                }
+            }
+        }
+        IDC_CHANGE_PASSWORD => {
+            if !app.has_password {
+                if let Some(client) = app.client.as_mut() {
+                    let client_ptr: *mut UiClient = client;
+                    if run_password_dialog(hwnd, client_ptr, PasswordMode::Setup).is_some() {
+                        app.has_password = true;
+                        apply_list(hwnd, app);
+                    }
+                }
+                return;
+            }
+            if !ensure_admin_grant(hwnd, app) {
+                return;
+            }
+            if let Some(client) = app.client.as_mut() {
+                let client_ptr: *mut UiClient = client;
+                if run_password_dialog(hwnd, client_ptr, PasswordMode::Change).is_some() {
+                    message_box(
+                        hwnd,
+                        "Sandbox administrator password changed.",
+                        "Husk",
+                        MB_OK,
+                    );
+                }
+            }
+        }
+        IDC_LAUNCH | IDC_TERMINATE | IDC_SWITCH | IDC_LOCK => {
+            // Wired with the launch/AppLock service methods.
+        }
+        _ => {}
+    }
+}
+
+fn send_request(app: &mut AppState, method: &str, params: Value) -> Result<Value, String> {
+    let Some(client) = app.client.as_mut() else {
+        return Err("Not connected to the Husk service.".into());
+    };
+    client
+        .request(method, params)
+        .map_err(|error| error.message)
+}
+
+fn ensure_admin_grant(hwnd: HWND, app: &mut AppState) -> bool {
+    let now = win::now_ms();
+    if let Some(expires_at) = app.grant_expires_at
+        && now < expires_at
+    {
+        return true;
+    }
+    let Some(client) = app.client.as_mut() else {
+        return false;
+    };
+    let client_ptr: *mut UiClient = client;
+    match run_password_dialog(hwnd, client_ptr, PasswordMode::Authenticate) {
+        Some(value) => {
+            app.grant_expires_at = value.get("grant_expires_at").and_then(Value::as_u64);
+            true
+        }
+        None => false,
+    }
+}
+
+unsafe fn client_request(
+    client: *mut UiClient,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    // SAFETY: the caller owns the AppState whose UiClient lives across the modal dialog.
+    let client = unsafe { &mut *client };
+    client
+        .request(method, params)
+        .map_err(|error| error.message)
+}
+
+// ---------- Dialog construction helpers ----------
+
+const WS_LABEL: u32 = WS_CHILD | WS_VISIBLE;
+const WS_BUTTON: u32 = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32;
+const WS_DEFAULT_BUTTON: u32 = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32;
+const WS_EDIT: u32 = WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP;
+const WS_RADIO: u32 = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON as u32;
+const WS_CHECK: u32 = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32;
+
+fn register_dialog_class(
+    name: &str,
+    proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+) -> Result<(), String> {
+    win::register_class(name, Some(proc))
+}
+
+fn create_dialog(
+    parent: HWND,
+    class: &str,
+    title: &str,
+    width: i32,
+    height: i32,
+    background: i32,
+) -> Result<HWND, String> {
+    let parent_rect = win::window_rect(parent);
+    let x = parent_rect.left + ((parent_rect.right - parent_rect.left) - width).max(0) / 2;
+    let y = parent_rect.top + ((parent_rect.bottom - parent_rect.top) - height).max(0) / 2;
+    let class_wide = crate::wide(class);
+    let title_wide = crate::wide(title);
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+    // SAFETY: class is registered; title is a valid UTF-16 string.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            class_wide.as_ptr(),
+            title_wide.as_ptr(),
+            style,
+            x.max(0),
+            y.max(0),
+            width,
+            height,
+            parent,
+            std::ptr::null_mut(),
+            win::module_handle(),
+            std::ptr::null(),
+        )
+    };
+    if hwnd.is_null() {
+        return Err(format!(
+            "cannot create dialog: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let _ = background;
+    Ok(hwnd)
+}
+
+fn label(parent: HWND, text: &str, x: i32, y: i32, width: i32, height: i32) -> HWND {
+    win::child(parent, "STATIC", text, WS_LABEL, 0, 0, x, y, width, height)
+}
+
+fn label_id(parent: HWND, text: &str, id: i32, x: i32, y: i32, width: i32, height: i32) -> HWND {
+    win::child(parent, "STATIC", text, WS_LABEL, 0, id, x, y, width, height)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn button(
+    parent: HWND,
+    text: &str,
+    id: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    default: bool,
+) -> HWND {
+    win::child(
+        parent,
+        "BUTTON",
+        text,
+        if default {
+            WS_DEFAULT_BUTTON
+        } else {
+            WS_BUTTON
+        },
+        0,
+        id,
+        x,
+        y,
+        width,
+        height,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edit(
+    parent: HWND,
+    id: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    password: bool,
+    multiline: bool,
+) -> HWND {
+    let mut style = WS_EDIT | WS_TABSTOP;
+    if password {
+        style |= ES_PASSWORD as u32;
+    }
+    if multiline {
+        style |= (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32 | WS_VSCROLL;
+    }
+    win::child(
+        parent,
+        "EDIT",
+        "",
+        style,
+        WS_EX_CLIENTEDGE,
+        id,
+        x,
+        y,
+        width,
+        height,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn radio(
+    parent: HWND,
+    text: &str,
+    id: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    group: bool,
+) -> HWND {
+    let style = WS_RADIO | if group { WS_GROUP } else { 0 };
+    win::child(parent, "BUTTON", text, style, 0, id, x, y, width, height)
+}
+
+fn checkbox(parent: HWND, text: &str, id: i32, x: i32, y: i32, width: i32, height: i32) -> HWND {
+    win::child(parent, "BUTTON", text, WS_CHECK, 0, id, x, y, width, height)
+}
+
+fn combo(parent: HWND, id: i32, x: i32, y: i32, width: i32, height: i32, items: &[&str]) -> HWND {
+    let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32;
+    let hwnd = win::child(parent, "COMBOBOX", "", style, 0, id, x, y, width, height);
+    for item in items {
+        let item_wide = crate::wide(item);
+        // SAFETY: combo is a live control and item is a NUL-terminated UTF-16 string.
+        unsafe {
+            SendMessageW(hwnd, CB_ADDSTRING, 0, item_wide.as_ptr() as isize);
+        }
+    }
+    hwnd
+}
+
+fn is_checked(hwnd: HWND) -> bool {
+    // SAFETY: hwnd is a live button control.
+    (unsafe { SendMessageW(hwnd, BM_GETCHECK, 0, 0) })
+        == windows_sys::Win32::UI::Controls::BST_CHECKED as isize
+}
+
+fn set_checked(hwnd: HWND, checked: bool) {
+    let state = if checked {
+        windows_sys::Win32::UI::Controls::BST_CHECKED
+    } else {
+        windows_sys::Win32::UI::Controls::BST_UNCHECKED
+    };
+    // SAFETY: hwnd is a live button control.
+    unsafe {
+        SendMessageW(hwnd, BM_SETCHECK, state as usize, 0);
+    }
+}
+
+fn combo_selected(hwnd: HWND) -> i32 {
+    // SAFETY: hwnd is a live combo box control.
+    unsafe { SendMessageW(hwnd, CB_GETCURSEL, 0, 0) as i32 }
+}
+
+fn combo_select(hwnd: HWND, index: usize) {
+    // SAFETY: hwnd is a live combo box control.
+    unsafe {
+        SendMessageW(hwnd, CB_SETCURSEL, index, 0);
+    }
+}
+
+fn show_dialog_error(hwnd: HWND, error_id: i32, message: &str) {
+    win::set_text(win::hwnd_from_id(hwnd, error_id), message);
+}
+
+fn pick_file(parent: HWND, title: &str, filter: &str) -> Option<String> {
+    let mut buffer = vec![0u16; 1024];
+    let filter_wide: Vec<u16> = filter.encode_utf16().chain(std::iter::once(0)).collect();
+    let title_wide = crate::wide(title);
+    // SAFETY: OPENFILENAMEW is a plain C struct zero-initialized with live buffers.
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = parent;
+    ofn.lpstrFilter = filter_wide.as_ptr();
+    ofn.lpstrFile = buffer.as_mut_ptr();
+    ofn.nMaxFile = buffer.len() as u32;
+    ofn.lpstrTitle = title_wide.as_ptr();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    // SAFETY: GetOpenFileNameW displays the common dialog with the fields above.
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let end = buffer.iter().position(|unit| *unit == 0).unwrap_or(0);
+    Some(String::from_utf16_lossy(&buffer[..end]))
+}
+
+// ---------- Password dialog ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasswordMode {
+    Setup,
+    Authenticate,
+    Change,
+}
+
+struct PasswordDialogState {
+    client: *mut UiClient,
+    mode: PasswordMode,
+    result: Option<Value>,
+}
+
+const PASSWORD_CLASS: &str = "HuskPasswordDialog";
+
+fn run_password_dialog(parent: HWND, client: *mut UiClient, mode: PasswordMode) -> Option<Value> {
+    register_dialog_class(PASSWORD_CLASS, password_wndproc).ok()?;
+    let s = |value: i32| win::dpi_scale(parent, value);
+    let (title, prompts): (&str, Vec<(&str, i32)>) = match mode {
+        PasswordMode::Setup => (
+            SET_ADMIN_PASSWORD,
+            vec![
+                ("Sandbox administrator password", PW_FIELD1),
+                ("Confirm password", PW_FIELD2),
+            ],
+        ),
+        PasswordMode::Authenticate => (
+            "Sandbox administrator password",
+            vec![("Sandbox administrator password", PW_FIELD1)],
+        ),
+        PasswordMode::Change => (
+            "Change sandbox administrator password",
+            vec![(CURRENT_PASSWORD, PW_FIELD1), (NEW_PASSWORD, PW_FIELD2)],
+        ),
+    };
+    let hwnd = create_dialog(parent, PASSWORD_CLASS, title, s(440), s(280), 0).ok()?;
+    let mut y = s(16);
+    label(hwnd, title, s(16), y, s(408), s(22));
+    y += s(32);
+    for (prompt, id) in &prompts {
+        label(hwnd, prompt, s(16), y, s(408), s(20));
+        y += s(24);
+        edit(hwnd, *id, s(16), y, s(408), s(24), true, false);
+        y += s(32);
+    }
+    label_id(hwnd, "", DLG_ERROR, s(16), s(176), s(408), s(44));
+    button(hwnd, "OK", DLG_OK, s(220), s(232), s(90), s(28), true);
+    button(
+        hwnd,
+        "Cancel",
+        DLG_CANCEL,
+        s(322),
+        s(232),
+        s(90),
+        s(28),
+        false,
+    );
+    let state = Box::into_raw(Box::new(PasswordDialogState {
+        client,
+        mode,
+        result: None,
+    }));
+    win::set_user_data(hwnd, state as isize);
+    win::modal_loop(hwnd, parent);
+    let state = unsafe { Box::from_raw(state) };
+    state.result
+}
+
+unsafe extern "system" fn password_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let pointer = win::user_data(hwnd) as *mut PasswordDialogState;
+    if pointer.is_null() {
+        return win::default_proc(hwnd, msg, wparam, lparam);
+    }
+    match msg {
+        WM_COMMAND => {
+            let id = win::lo_word(wparam) as i32;
+            if win::hi_word(wparam) == BN_CLICKED {
+                match id {
+                    DLG_OK => {
+                        let state = unsafe { &mut *pointer };
+                        password_submit(hwnd, state);
+                    }
+                    DLG_CANCEL => {
+                        // SAFETY: closing the dialog ends its modal loop.
+                        unsafe {
+                            DestroyWindow(hwnd);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            // SAFETY: closing the dialog ends its modal loop.
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_CTLCOLORSTATIC => win::static_color_proc(hwnd, msg, wparam, lparam),
+        _ => win::default_proc(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn password_submit(hwnd: HWND, state: &mut PasswordDialogState) {
+    let first = win::get_text_and_wipe(win::hwnd_from_id(hwnd, PW_FIELD1));
+    let mut second = match state.mode {
+        PasswordMode::Authenticate => String::new(),
+        PasswordMode::Setup | PasswordMode::Change => {
+            win::get_text_and_wipe(win::hwnd_from_id(hwnd, PW_FIELD2))
+        }
+    };
+    let result = match state.mode {
+        PasswordMode::Setup => {
+            if first != second {
+                Err("Passwords do not match.".to_string())
+            } else {
+                unsafe {
+                    client_request(state.client, "setup_password", json!({"password": first}))
+                }
+            }
+        }
+        PasswordMode::Authenticate => unsafe {
+            client_request(state.client, "authenticate", json!({"password": first}))
+        },
+        PasswordMode::Change => unsafe {
+            client_request(
+                state.client,
+                "change_password",
+                json!({"current": first, "new": second}),
+            )
+        },
+    };
+    let mut first = first;
+    win::wipe_string(&mut first);
+    win::wipe_string(&mut second);
+    match result {
+        Ok(value) => {
+            state.result = Some(value);
+            // SAFETY: closing the dialog ends its modal loop.
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+        }
+        Err(message) => {
+            show_dialog_error(hwnd, DLG_ERROR, &message);
+            let field = win::hwnd_from_id(hwnd, PW_FIELD1);
+            // SAFETY: focus returns to the first password field after a failed attempt.
+            unsafe {
+                SetFocus(field);
+            }
+        }
+    }
+}
+
+// ---------- Profile add/edit dialog ----------
+
+struct ProfileDialogState {
+    client: *mut UiClient,
+    form: ProfileForm,
+    result: Option<Value>,
+}
+
+const PROFILE_CLASS: &str = "HuskProfileDialog";
+
+fn run_profile_dialog(parent: HWND, app: &mut AppState, form: ProfileForm) -> Option<Value> {
+    let client = app.client.as_mut()? as *mut UiClient;
+    register_dialog_class(PROFILE_CLASS, profile_wndproc).ok()?;
+    let s = |value: i32| win::dpi_scale(parent, value);
+    let title = if form.is_edit() {
+        "Edit application"
+    } else {
+        ADD_APPLICATION
+    };
+    let hwnd = create_dialog(parent, PROFILE_CLASS, title, s(780), s(650), 0).ok()?;
+    label(hwnd, "Application name", s(16), s(12), s(400), s(20));
+    edit(hwnd, PF_NAME, s(16), s(32), s(732), s(24), false, false);
+    label(hwnd, "Executable", s(16), s(64), s(400), s(20));
+    edit(
+        hwnd,
+        PF_EXECUTABLE,
+        s(16),
+        s(84),
+        s(632),
+        s(24),
+        false,
+        false,
+    );
+    button(
+        hwnd,
+        "Browse…",
+        PF_BROWSE,
+        s(656),
+        s(83),
+        s(92),
+        s(26),
+        false,
+    );
+    label(hwnd, "Application identifier", s(16), s(116), s(400), s(20));
+    edit(hwnd, PF_APP_ID, s(16), s(136), s(732), s(24), false, false);
+    label(
+        hwnd,
+        "Process names (one per line)",
+        s(16),
+        s(168),
+        s(400),
+        s(20),
+    );
+    edit(
+        hwnd,
+        PF_PROCESS_NAMES,
+        s(16),
+        s(188),
+        s(732),
+        s(56),
+        false,
+        true,
+    );
+    label(
+        hwnd,
+        "Helper rules (process name, or name = full path)",
+        s(16),
+        s(252),
+        s(500),
+        s(20),
+    );
+    edit(hwnd, PF_HELPERS, s(16), s(272), s(732), s(48), false, true);
+    label(hwnd, "Launch mode", s(16), s(332), s(120), s(20));
+    radio(
+        hwnd,
+        "Isolated",
+        PF_MODE_ISOLATED,
+        s(120),
+        s(330),
+        s(130),
+        s(22),
+        true,
+    );
+    radio(
+        hwnd,
+        LAUNCHER_ONLY,
+        PF_MODE_LAUNCHER,
+        s(270),
+        s(330),
+        s(150),
+        s(22),
+        false,
+    );
+    label(hwnd, "Identity mode", s(16), s(360), s(120), s(20));
+    radio(
+        hwnd,
+        "Dedicated user",
+        PF_ID_DEDICATED,
+        s(120),
+        s(358),
+        s(140),
+        s(22),
+        true,
+    );
+    radio(
+        hwnd,
+        SHARED_IDENTITY,
+        PF_ID_SHARED,
+        s(270),
+        s(358),
+        s(150),
+        s(22),
+        false,
+    );
+    label(hwnd, "Network policy", s(16), s(390), s(120), s(20));
+    combo(
+        hwnd,
+        PF_NETWORK,
+        s(120),
+        s(388),
+        s(160),
+        s(200),
+        &["Allow", "Block", "Restrict"],
+    );
+    label(
+        hwnd,
+        "Permitted directories (one per line, read-only)",
+        s(16),
+        s(418),
+        s(500),
+        s(20),
+    );
+    edit(
+        hwnd,
+        PF_PERMITTED,
+        s(16),
+        s(438),
+        s(732),
+        s(48),
+        false,
+        true,
+    );
+    checkbox(hwnd, APPLOCK, PF_APPLOCK, s(16), s(496), s(110), s(22));
+    label(hwnd, IDLE_TIMEOUT_MINUTES, s(150), s(498), s(180), s(20));
+    edit(hwnd, PF_TIMEOUT, s(340), s(496), s(80), s(24), false, false);
+    label_id(hwnd, "", PF_WARNING, s(16), s(528), s(732), s(42));
+    label_id(hwnd, "", PF_ERROR, s(16), s(572), s(732), s(34));
+    button(hwnd, "Save", DLG_OK, s(546), s(608), s(100), s(28), true);
+    button(
+        hwnd,
+        "Cancel",
+        DLG_CANCEL,
+        s(656),
+        s(608),
+        s(92),
+        s(28),
+        false,
+    );
+
+    apply_profile_form_to_controls(hwnd, &form);
+    let state = Box::into_raw(Box::new(ProfileDialogState {
+        client,
+        form,
+        result: None,
+    }));
+    win::set_user_data(hwnd, state as isize);
+    profile_sync_controls(hwnd, unsafe { &mut (*state).form });
+    win::modal_loop(hwnd, parent);
+    let state = unsafe { Box::from_raw(state) };
+    state.result
+}
+
+fn apply_profile_form_to_controls(hwnd: HWND, form: &ProfileForm) {
+    win::set_text(win::hwnd_from_id(hwnd, PF_NAME), &form.name);
+    win::set_text(win::hwnd_from_id(hwnd, PF_EXECUTABLE), &form.executable);
+    win::set_text(win::hwnd_from_id(hwnd, PF_APP_ID), &form.app_id);
+    win::set_text(
+        win::hwnd_from_id(hwnd, PF_PROCESS_NAMES),
+        &form.process_names_text,
+    );
+    win::set_text(win::hwnd_from_id(hwnd, PF_HELPERS), &form.helper_rules_text);
+    win::set_text(
+        win::hwnd_from_id(hwnd, PF_PERMITTED),
+        &form.permitted_paths_text,
+    );
+    win::set_text(
+        win::hwnd_from_id(hwnd, PF_TIMEOUT),
+        &form.idle_timeout_minutes.to_string(),
+    );
+    set_checked(
+        win::hwnd_from_id(hwnd, PF_MODE_ISOLATED),
+        form.launch_mode == Some(LaunchMode::Isolated),
+    );
+    set_checked(
+        win::hwnd_from_id(hwnd, PF_MODE_LAUNCHER),
+        form.launch_mode == Some(LaunchMode::LauncherOnly),
+    );
+    set_checked(
+        win::hwnd_from_id(hwnd, PF_ID_DEDICATED),
+        form.identity_mode == Some(IdentityMode::DedicatedUser),
+    );
+    set_checked(
+        win::hwnd_from_id(hwnd, PF_ID_SHARED),
+        form.identity_mode == Some(IdentityMode::ExistingUser),
+    );
+    set_checked(win::hwnd_from_id(hwnd, PF_APPLOCK), form.applock_enabled);
+    combo_select(
+        win::hwnd_from_id(hwnd, PF_NETWORK),
+        match form.network_policy {
+            NetworkPolicy::Allow => 0,
+            NetworkPolicy::Block => 1,
+            NetworkPolicy::Restrict => 2,
+        },
+    );
+}
+
+fn profile_sync_controls(hwnd: HWND, form: &mut ProfileForm) {
+    form.name = win::get_text(win::hwnd_from_id(hwnd, PF_NAME));
+    form.executable = win::get_text(win::hwnd_from_id(hwnd, PF_EXECUTABLE));
+    form.app_id = win::get_text(win::hwnd_from_id(hwnd, PF_APP_ID));
+    form.process_names_text = win::get_text(win::hwnd_from_id(hwnd, PF_PROCESS_NAMES));
+    form.helper_rules_text = win::get_text(win::hwnd_from_id(hwnd, PF_HELPERS));
+    form.permitted_paths_text = win::get_text(win::hwnd_from_id(hwnd, PF_PERMITTED));
+    form.launch_mode = if is_checked(win::hwnd_from_id(hwnd, PF_MODE_ISOLATED)) {
+        Some(LaunchMode::Isolated)
+    } else if is_checked(win::hwnd_from_id(hwnd, PF_MODE_LAUNCHER)) {
+        Some(LaunchMode::LauncherOnly)
+    } else {
+        None
+    };
+    form.identity_mode = if is_checked(win::hwnd_from_id(hwnd, PF_ID_SHARED)) {
+        Some(IdentityMode::ExistingUser)
+    } else if is_checked(win::hwnd_from_id(hwnd, PF_ID_DEDICATED)) {
+        Some(IdentityMode::DedicatedUser)
+    } else {
+        None
+    };
+    form.network_policy = match combo_selected(win::hwnd_from_id(hwnd, PF_NETWORK)) {
+        1 => NetworkPolicy::Block,
+        2 => NetworkPolicy::Restrict,
+        _ => NetworkPolicy::Allow,
+    };
+    form.applock_enabled = is_checked(win::hwnd_from_id(hwnd, PF_APPLOCK));
+    form.idle_timeout_minutes = win::get_text(win::hwnd_from_id(hwnd, PF_TIMEOUT))
+        .trim()
+        .parse()
+        .unwrap_or(0);
+
+    let identity_enabled = form.launch_mode == Some(LaunchMode::Isolated);
+    win::enable(win::hwnd_from_id(hwnd, PF_ID_DEDICATED), identity_enabled);
+    win::enable(win::hwnd_from_id(hwnd, PF_ID_SHARED), identity_enabled);
+    win::set_text(win::hwnd_from_id(hwnd, PF_WARNING), &form.warning_text());
+    win::enable(win::hwnd_from_id(hwnd, DLG_OK), form.save_enabled());
+}
+
+unsafe extern "system" fn profile_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let pointer = win::user_data(hwnd) as *mut ProfileDialogState;
+    if pointer.is_null() {
+        return win::default_proc(hwnd, msg, wparam, lparam);
+    }
+    match msg {
+        WM_COMMAND => {
+            let id = win::lo_word(wparam) as i32;
+            let notification = win::hi_word(wparam);
+            let state = unsafe { &mut *pointer };
+            if notification == EN_CHANGE || notification == CBN_SELCHANGE {
+                profile_sync_controls(hwnd, &mut state.form);
+                return 0;
+            }
+            if notification != BN_CLICKED {
+                return 0;
+            }
+            match id {
+                DLG_OK => profile_submit(hwnd, state),
+                DLG_CANCEL => {
+                    // SAFETY: closing the dialog ends its modal loop.
+                    unsafe {
+                        DestroyWindow(hwnd);
+                    }
+                }
+                PF_BROWSE => {
+                    if let Some(path) = pick_file(
+                        hwnd,
+                        "Select application executable",
+                        "Programs (*.exe)\0*.exe\0All files (*.*)\0*.*\0\0",
+                    ) {
+                        win::set_text(win::hwnd_from_id(hwnd, PF_EXECUTABLE), &path);
+                        profile_sync_controls(hwnd, &mut state.form);
+                    }
+                }
+                PF_MODE_ISOLATED => {
+                    set_checked(win::hwnd_from_id(hwnd, PF_MODE_ISOLATED), true);
+                    set_checked(win::hwnd_from_id(hwnd, PF_MODE_LAUNCHER), false);
+                    profile_sync_controls(hwnd, &mut state.form);
+                }
+                PF_MODE_LAUNCHER => {
+                    set_checked(win::hwnd_from_id(hwnd, PF_MODE_LAUNCHER), true);
+                    set_checked(win::hwnd_from_id(hwnd, PF_MODE_ISOLATED), false);
+                    profile_sync_controls(hwnd, &mut state.form);
+                }
+                PF_ID_DEDICATED => {
+                    set_checked(win::hwnd_from_id(hwnd, PF_ID_DEDICATED), true);
+                    set_checked(win::hwnd_from_id(hwnd, PF_ID_SHARED), false);
+                    profile_sync_controls(hwnd, &mut state.form);
+                }
+                PF_ID_SHARED => {
+                    set_checked(win::hwnd_from_id(hwnd, PF_ID_SHARED), true);
+                    set_checked(win::hwnd_from_id(hwnd, PF_ID_DEDICATED), false);
+                    profile_sync_controls(hwnd, &mut state.form);
+                }
+                PF_APPLOCK => {
+                    profile_sync_controls(hwnd, &mut state.form);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            // SAFETY: closing the dialog ends its modal loop.
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_CTLCOLORSTATIC => win::static_color_proc(hwnd, msg, wparam, lparam),
+        _ => win::default_proc(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn profile_submit(hwnd: HWND, state: &mut ProfileDialogState) {
+    profile_sync_controls(hwnd, &mut state.form);
+    let profile = match state.form.validate() {
+        Ok(profile) => profile,
+        Err(errors) => {
+            show_dialog_error(hwnd, PF_ERROR, &errors.join(" "));
+            return;
+        }
+    };
+    let Ok(profile_value) = serde_json::to_value(&profile) else {
+        show_dialog_error(hwnd, PF_ERROR, "Cannot serialize the profile.");
+        return;
+    };
+    let (method, params) = if state.form.is_edit() {
+        ("update_profile", json!({"profile": profile_value}))
+    } else {
+        ("add_profile", profile_value)
+    };
+    match unsafe { client_request(state.client, method, params) } {
+        Ok(value) => {
+            state.result = Some(value);
+            // SAFETY: closing the dialog ends its modal loop.
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+        }
+        Err(message) => show_dialog_error(hwnd, PF_ERROR, &message),
+    }
+}
+
+// ---------- Virtual filesystem dialog ----------
+
+struct VfsDialogState {
+    client: *mut UiClient,
+    profile_id: String,
+}
+
+const VFS_CLASS: &str = "HuskVfsDialog";
+
+fn run_vfs_dialog(parent: HWND, client: *mut UiClient, profile_id: &str) {
+    if register_dialog_class(VFS_CLASS, vfs_wndproc).is_err() {
+        return;
+    }
+    let s = |value: i32| win::dpi_scale(parent, value);
+    let Ok(hwnd) = create_dialog(parent, VFS_CLASS, VIRTUAL_FILESYSTEM, s(640), s(480), 0) else {
+        return;
+    };
+    label(hwnd, VIRTUAL_FILESYSTEM, s(16), s(12), s(300), s(22));
+    label(hwnd, "Sandbox path", s(16), s(44), s(120), s(20));
+    edit(hwnd, VFS_PATH, s(16), s(64), s(592), s(24), false, false);
+    label(
+        hwnd,
+        "Host source path (import)",
+        s(16),
+        s(96),
+        s(220),
+        s(20),
+    );
+    edit(hwnd, VFS_SOURCE, s(16), s(116), s(500), s(24), false, false);
+    button(
+        hwnd,
+        "Browse…",
+        VFS_BROWSE,
+        s(528),
+        s(115),
+        s(80),
+        s(26),
+        false,
+    );
+    let list = win::child(
+        hwnd,
+        "LISTBOX",
+        "",
+        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WS_VSCROLL | (LBS_NOINTEGRALHEIGHT as u32),
+        0,
+        VFS_LIST,
+        s(16),
+        s(156),
+        s(592),
+        s(220),
+    );
+    let _ = list;
+    button(
+        hwnd,
+        "Refresh",
+        VFS_REFRESH,
+        s(16),
+        s(388),
+        s(90),
+        s(28),
+        false,
+    );
+    button(
+        hwnd,
+        "Import",
+        VFS_IMPORT,
+        s(118),
+        s(388),
+        s(90),
+        s(28),
+        false,
+    );
+    button(
+        hwnd,
+        "Delete",
+        VFS_DELETE,
+        s(220),
+        s(388),
+        s(90),
+        s(28),
+        false,
+    );
+    button(
+        hwnd,
+        "Close",
+        DLG_CANCEL,
+        s(518),
+        s(388),
+        s(90),
+        s(28),
+        true,
+    );
+    label_id(hwnd, "", DLG_ERROR, s(16), s(424), s(592), s(40));
+
+    let state = Box::into_raw(Box::new(VfsDialogState {
+        client,
+        profile_id: profile_id.to_string(),
+    }));
+    win::set_user_data(hwnd, state as isize);
+    vfs_refresh(hwnd, unsafe { &*state });
+    win::modal_loop(hwnd, parent);
+    drop(unsafe { Box::from_raw(state) });
+}
+
+fn vfs_refresh(hwnd: HWND, state: &VfsDialogState) {
+    let path = win::get_text(win::hwnd_from_id(hwnd, VFS_PATH));
+    let result = unsafe {
+        client_request(
+            state.client,
+            "vfs_list",
+            json!({"profile_id": state.profile_id, "path": path}),
+        )
+    };
+    let list = win::hwnd_from_id(hwnd, VFS_LIST);
+    // SAFETY: list is a live list box control.
+    unsafe {
+        SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    }
+    match result {
+        Ok(value) => {
+            show_dialog_error(hwnd, DLG_ERROR, "");
+            if let Some(entries) = value.get("entries").and_then(Value::as_array) {
+                for entry in entries {
+                    let text = if let Some(text) = entry.as_str() {
+                        text.to_string()
+                    } else if let Some(object) = entry.as_object() {
+                        let name = object
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let is_dir = object
+                            .get("is_dir")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if is_dir {
+                            format!("{name}/")
+                        } else {
+                            name.to_string()
+                        }
+                    } else {
+                        continue;
+                    };
+                    let wide_text = crate::wide(&text);
+                    // SAFETY: list is a live list box and wide_text is NUL-terminated.
+                    unsafe {
+                        SendMessageW(list, LB_ADDSTRING, 0, wide_text.as_ptr() as isize);
+                    }
+                }
+            }
+        }
+        Err(message) => show_dialog_error(hwnd, DLG_ERROR, &message),
+    }
+}
+
+unsafe extern "system" fn vfs_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let pointer = win::user_data(hwnd) as *mut VfsDialogState;
+    if pointer.is_null() {
+        return win::default_proc(hwnd, msg, wparam, lparam);
+    }
+    match msg {
+        WM_COMMAND => {
+            let id = win::lo_word(wparam) as i32;
+            if win::hi_word(wparam) == BN_CLICKED {
+                let state = unsafe { &*pointer };
+                match id {
+                    DLG_CANCEL => {
+                        // SAFETY: closing the dialog ends its modal loop.
+                        unsafe {
+                            DestroyWindow(hwnd);
+                        }
+                    }
+                    VFS_REFRESH => vfs_refresh(hwnd, state),
+                    VFS_BROWSE => {
+                        if let Some(path) =
+                            pick_file(hwnd, "Select file to import", "All files (*.*)\0*.*\0\0")
+                        {
+                            win::set_text(win::hwnd_from_id(hwnd, VFS_SOURCE), &path);
+                        }
+                    }
+                    VFS_IMPORT => {
+                        let path = win::get_text(win::hwnd_from_id(hwnd, VFS_PATH));
+                        let source = win::get_text(win::hwnd_from_id(hwnd, VFS_SOURCE));
+                        match unsafe {
+                            client_request(
+                                state.client,
+                                "vfs_import",
+                                json!({
+                                    "profile_id": state.profile_id,
+                                    "path": path,
+                                    "source_path": source,
+                                }),
+                            )
+                        } {
+                            Ok(_) => vfs_refresh(hwnd, state),
+                            Err(message) => show_dialog_error(hwnd, DLG_ERROR, &message),
+                        }
+                    }
+                    VFS_DELETE => {
+                        let path = win::get_text(win::hwnd_from_id(hwnd, VFS_PATH));
+                        match unsafe {
+                            client_request(
+                                state.client,
+                                "vfs_delete",
+                                json!({"profile_id": state.profile_id, "path": path}),
+                            )
+                        } {
+                            Ok(_) => vfs_refresh(hwnd, state),
+                            Err(message) => show_dialog_error(hwnd, DLG_ERROR, &message),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            // SAFETY: closing the dialog ends its modal loop.
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_CTLCOLORSTATIC => win::static_color_proc(hwnd, msg, wparam, lparam),
+        _ => win::default_proc(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ---------- Reset/Delete dialog ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DestructiveKind {
+    Reset,
+    Delete,
+}
+
+struct DestructiveState {
+    client: *mut UiClient,
+    profile_id: String,
+    kind: DestructiveKind,
+    has_checkbox: bool,
+    result: Option<Value>,
+}
+
+const DESTRUCTIVE_CLASS: &str = "HuskDestructiveDialog";
+
+fn run_destructive_dialog(
+    parent: HWND,
+    client: *mut UiClient,
+    profile: &Profile,
+    kind: DestructiveKind,
+) -> Option<Value> {
+    register_dialog_class(DESTRUCTIVE_CLASS, destructive_wndproc).ok()?;
+    let s = |value: i32| win::dpi_scale(parent, value);
+    let title = match kind {
+        DestructiveKind::Reset => RESET_SANDBOX_DATA,
+        DestructiveKind::Delete => DELETE_SANDBOX_DATA,
+    };
+    let hwnd = create_dialog(parent, DESTRUCTIVE_CLASS, title, s(480), s(250), 0).ok()?;
+    label(hwnd, title, s(16), s(16), s(448), s(22));
+    label(
+        hwnd,
+        &format!(
+            "Remove the redirected filesystem and registry data for {}?",
+            profile.name
+        ),
+        s(16),
+        s(44),
+        s(448),
+        s(44),
+    );
+    let has_checkbox = kind == DestructiveKind::Delete
+        && profile.identity_mode == Some(IdentityMode::DedicatedUser);
+    if has_checkbox {
+        checkbox(
+            hwnd,
+            DELETE_WINDOWS_USER,
+            DESTRUCTIVE_CHECK,
+            s(16),
+            s(96),
+            s(300),
+            s(22),
+        );
+    }
+    label_id(hwnd, "", DLG_ERROR, s(16), s(124), s(448), s(44));
+    button(hwnd, title, DLG_OK, s(220), s(196), s(140), s(28), true);
+    button(
+        hwnd,
+        "Cancel",
+        DLG_CANCEL,
+        s(372),
+        s(196),
+        s(92),
+        s(28),
+        false,
+    );
+    let state = Box::into_raw(Box::new(DestructiveState {
+        client,
+        profile_id: profile.id.clone(),
+        kind,
+        has_checkbox,
+        result: None,
+    }));
+    win::set_user_data(hwnd, state as isize);
+    win::modal_loop(hwnd, parent);
+    let state = unsafe { Box::from_raw(state) };
+    state.result
+}
+
+unsafe extern "system" fn destructive_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let pointer = win::user_data(hwnd) as *mut DestructiveState;
+    if pointer.is_null() {
+        return win::default_proc(hwnd, msg, wparam, lparam);
+    }
+    match msg {
+        WM_COMMAND => {
+            let id = win::lo_word(wparam) as i32;
+            if win::hi_word(wparam) == BN_CLICKED {
+                let state = unsafe { &mut *pointer };
+                match id {
+                    DLG_CANCEL => {
+                        // SAFETY: closing the dialog ends its modal loop.
+                        unsafe {
+                            DestroyWindow(hwnd);
+                        }
+                    }
+                    DLG_OK => {
+                        let delete_user = state.has_checkbox
+                            && is_checked(win::hwnd_from_id(hwnd, DESTRUCTIVE_CHECK));
+                        let (method, params) = match state.kind {
+                            DestructiveKind::Reset => {
+                                ("reset_sandbox", json!({"profile_id": state.profile_id}))
+                            }
+                            DestructiveKind::Delete => (
+                                "delete_sandbox",
+                                json!({
+                                    "profile_id": state.profile_id,
+                                    "delete_user": delete_user,
+                                }),
+                            ),
+                        };
+                        match unsafe { client_request(state.client, method, params) } {
+                            Ok(value) => {
+                                state.result = Some(value);
+                                // SAFETY: closing the dialog ends its modal loop.
+                                unsafe {
+                                    DestroyWindow(hwnd);
+                                }
+                            }
+                            Err(message) => show_dialog_error(hwnd, DLG_ERROR, &message),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            // SAFETY: closing the dialog ends its modal loop.
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_CTLCOLORSTATIC => win::static_color_proc(hwnd, msg, wparam, lparam),
+        _ => win::default_proc(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ---------- Identity change dialog ----------
+
+struct IdentityState {
+    client: *mut UiClient,
+    profile_id: String,
+    result: Option<Value>,
+}
+
+const IDENTITY_CLASS: &str = "HuskIdentityDialog";
+
+fn run_identity_dialog(parent: HWND, client: *mut UiClient, profile: &Profile) -> Option<Value> {
+    register_dialog_class(IDENTITY_CLASS, identity_wndproc).ok()?;
+    let s = |value: i32| win::dpi_scale(parent, value);
+    let hwnd = create_dialog(
+        parent,
+        IDENTITY_CLASS,
+        CHANGE_IDENTITY_MODE,
+        s(460),
+        s(240),
+        0,
+    )
+    .ok()?;
+    label(hwnd, CHANGE_IDENTITY_MODE, s(16), s(16), s(428), s(22));
+    label(
+        hwnd,
+        "Existing sandbox data is preserved without migrating, merging, or deleting it.",
+        s(16),
+        s(44),
+        s(428),
+        s(32),
+    );
+    let dedicated = radio(
+        hwnd,
+        "Dedicated user",
+        IDENTITY_DEDICATED,
+        s(16),
+        s(84),
+        s(180),
+        s(22),
+        true,
+    );
+    let shared = radio(
+        hwnd,
+        SHARED_IDENTITY,
+        IDENTITY_SHARED,
+        s(210),
+        s(84),
+        s(180),
+        s(22),
+        false,
+    );
+    set_checked(
+        dedicated,
+        profile.identity_mode == Some(IdentityMode::DedicatedUser),
+    );
+    set_checked(
+        shared,
+        profile.identity_mode == Some(IdentityMode::ExistingUser),
+    );
+    label_id(hwnd, "", DLG_ERROR, s(16), s(128), s(428), s(40));
+    button(hwnd, "OK", DLG_OK, s(220), s(190), s(100), s(28), true);
+    button(
+        hwnd,
+        "Cancel",
+        DLG_CANCEL,
+        s(332),
+        s(190),
+        s(92),
+        s(28),
+        false,
+    );
+    let state = Box::into_raw(Box::new(IdentityState {
+        client,
+        profile_id: profile.id.clone(),
+        result: None,
+    }));
+    win::set_user_data(hwnd, state as isize);
+    win::modal_loop(hwnd, parent);
+    let state = unsafe { Box::from_raw(state) };
+    state.result
+}
+
+unsafe extern "system" fn identity_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let pointer = win::user_data(hwnd) as *mut IdentityState;
+    if pointer.is_null() {
+        return win::default_proc(hwnd, msg, wparam, lparam);
+    }
+    match msg {
+        WM_COMMAND => {
+            let id = win::lo_word(wparam) as i32;
+            if win::hi_word(wparam) == BN_CLICKED {
+                let state = unsafe { &mut *pointer };
+                match id {
+                    DLG_CANCEL => {
+                        // SAFETY: closing the dialog ends its modal loop.
+                        unsafe {
+                            DestroyWindow(hwnd);
+                        }
+                    }
+                    IDENTITY_DEDICATED => {
+                        set_checked(win::hwnd_from_id(hwnd, IDENTITY_DEDICATED), true);
+                        set_checked(win::hwnd_from_id(hwnd, IDENTITY_SHARED), false);
+                    }
+                    IDENTITY_SHARED => {
+                        set_checked(win::hwnd_from_id(hwnd, IDENTITY_SHARED), true);
+                        set_checked(win::hwnd_from_id(hwnd, IDENTITY_DEDICATED), false);
+                    }
+                    DLG_OK => {
+                        let identity_mode = if is_checked(win::hwnd_from_id(hwnd, IDENTITY_SHARED))
+                        {
+                            "existing_user"
+                        } else {
+                            "dedicated_user"
+                        };
+                        match unsafe {
+                            client_request(
+                                state.client,
+                                "change_identity",
+                                json!({
+                                    "profile_id": state.profile_id,
+                                    "identity_mode": identity_mode,
+                                }),
+                            )
+                        } {
+                            Ok(value) => {
+                                state.result = Some(value);
+                                // SAFETY: closing the dialog ends its modal loop.
+                                unsafe {
+                                    DestroyWindow(hwnd);
+                                }
+                            }
+                            Err(message) => show_dialog_error(hwnd, DLG_ERROR, &message),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            // SAFETY: closing the dialog ends its modal loop.
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_CTLCOLORSTATIC => win::static_color_proc(hwnd, msg, wparam, lparam),
+        _ => win::default_proc(hwnd, msg, wparam, lparam),
+    }
+}

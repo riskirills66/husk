@@ -12,7 +12,7 @@ use crate::audit::{AuditEvent, AuditEventKind, AuditLog};
 use crate::auth::{self, AuthError, AuthPurpose, RateLimiter};
 use crate::config::{ConfigError, Store};
 use crate::ipc::{ErrorCode, Request, Response};
-use crate::model::{Config, Instance};
+use crate::model::{Config, IdentityMode, Instance, Profile, RemovedProfile};
 use crate::session;
 
 pub const UI_PIPE_NAME: &str = r"\\.\pipe\husk-ui";
@@ -651,6 +651,10 @@ impl ServiceCore {
             "setup_password" => self.handle_setup_password(request),
             "authenticate" => self.handle_authenticate(connection_id, request, now_ms),
             "change_password" => self.handle_change_password(connection_id, request, now_ms),
+            "add_profile" => self.handle_add_profile(connection_id, request, now_ms),
+            "update_profile" => self.handle_update_profile(connection_id, request, now_ms),
+            "remove_profile" => self.handle_remove_profile(connection_id, request, now_ms),
+            "change_identity" => self.handle_change_identity(connection_id, request, now_ms),
             other => Response::error(
                 request.id,
                 ErrorCode::Invalid,
@@ -854,6 +858,244 @@ impl ServiceCore {
         }
     }
 
+    fn persist_config(&self, event: AuditEvent) -> Result<(), ServiceError> {
+        self.store
+            .save_config(&self.config)
+            .map_err(|error| ServiceError::internal(error.to_string()))?;
+        self.record_audit(event)
+    }
+
+    fn handle_add_profile(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        let mut profile: Profile = match serde_json::from_value(request.params.clone()) {
+            Ok(profile) => profile,
+            Err(error) => {
+                return Response::error(
+                    request.id,
+                    ErrorCode::Invalid,
+                    format!("invalid profile: {error}"),
+                );
+            }
+        };
+        if profile.id.trim().is_empty() {
+            match new_guid() {
+                Ok(guid) => profile.id = guid,
+                Err(error) => return Self::error_response(request.id, error),
+            }
+        }
+        if profile.sandbox_guid.is_none() {
+            match new_guid() {
+                Ok(guid) => profile.sandbox_guid = Some(guid),
+                Err(error) => return Self::error_response(request.id, error),
+            }
+        }
+        if let Err(message) = profile.validate() {
+            return Response::error(request.id, ErrorCode::Invalid, message);
+        }
+        if self
+            .config
+            .profiles
+            .iter()
+            .any(|item| item.id == profile.id)
+        {
+            return Response::error(request.id, ErrorCode::Conflict, "profile already exists");
+        }
+        let id = profile.id.clone();
+        self.config.profiles.push(profile.clone());
+        let event = AuditEvent::new(AuditEventKind::ProfileChange, self.owner_sid.clone(), "ok")
+            .profile(id)
+            .detail("profile added");
+        if let Err(error) = self.persist_config(event) {
+            return Self::error_response(request.id, error);
+        }
+        Response::ok(request.id, json!({"profile": profile}))
+    }
+
+    fn handle_update_profile(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        let profile: Profile = match request
+            .params
+            .get("profile")
+            .cloned()
+            .ok_or_else(|| "profile is required".to_string())
+            .and_then(|value| serde_json::from_value(value).map_err(|error| error.to_string()))
+        {
+            Ok(profile) => profile,
+            Err(message) => {
+                return Response::error(
+                    request.id,
+                    ErrorCode::Invalid,
+                    format!("invalid profile: {message}"),
+                );
+            }
+        };
+        if let Err(message) = profile.validate() {
+            return Response::error(request.id, ErrorCode::Invalid, message);
+        }
+        let Some(index) = self
+            .config
+            .profiles
+            .iter()
+            .position(|item| item.id == profile.id)
+        else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
+        };
+        let existing = &self.config.profiles[index];
+        if existing.identity_mode != profile.identity_mode
+            && self
+                .instances
+                .iter()
+                .any(|instance| instance.record.profile_id == profile.id)
+        {
+            return Response::error(
+                request.id,
+                ErrorCode::Conflict,
+                "identity mode cannot change while the sandbox instance exists",
+            );
+        }
+        let id = profile.id.clone();
+        self.config.profiles[index] = profile.clone();
+        let mut marked_restart = false;
+        for instance in &mut self.instances {
+            if instance.record.profile_id == id {
+                instance.restart_required = true;
+                marked_restart = true;
+            }
+        }
+        if marked_restart && let Err(error) = self.save_instances() {
+            return Self::error_response(request.id, error);
+        }
+        let event = AuditEvent::new(AuditEventKind::ProfileChange, self.owner_sid.clone(), "ok")
+            .profile(id)
+            .detail("profile updated");
+        if let Err(error) = self.persist_config(event) {
+            return Self::error_response(request.id, error);
+        }
+        Response::ok(request.id, json!({"profile": profile}))
+    }
+
+    fn handle_remove_profile(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let Some(index) = self
+            .config
+            .profiles
+            .iter()
+            .position(|profile| profile.id == profile_id)
+        else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
+        };
+        if self.config.profiles[index].is_isolated()
+            && self
+                .instances
+                .iter()
+                .any(|instance| instance.record.profile_id == profile_id)
+        {
+            return Response::error(
+                request.id,
+                ErrorCode::Conflict,
+                "terminate the sandbox before removing its profile",
+            );
+        }
+        let removed = self.config.profiles.remove(index);
+        self.config.removed_profiles.push(RemovedProfile {
+            profile_id: removed.id.clone(),
+            executable: removed.executable,
+            process_names: removed.process_names,
+        });
+        let event = AuditEvent::new(AuditEventKind::ProfileChange, self.owner_sid.clone(), "ok")
+            .profile(removed.id)
+            .detail("profile removed");
+        if let Err(error) = self.persist_config(event) {
+            return Self::error_response(request.id, error);
+        }
+        Response::ok(request.id, json!({"ok": true}))
+    }
+
+    fn handle_change_identity(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let identity_mode: IdentityMode = match request
+            .params
+            .get("identity_mode")
+            .cloned()
+            .ok_or_else(|| "identity_mode is required".to_string())
+            .and_then(|value| serde_json::from_value(value).map_err(|error| error.to_string()))
+        {
+            Ok(mode) => mode,
+            Err(message) => {
+                return Response::error(request.id, ErrorCode::Invalid, message);
+            }
+        };
+        let Some(index) = self
+            .config
+            .profiles
+            .iter()
+            .position(|profile| profile.id == profile_id)
+        else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
+        };
+        if !self.config.profiles[index].is_isolated() {
+            return Response::error(
+                request.id,
+                ErrorCode::Invalid,
+                "identity mode applies only to isolated profiles",
+            );
+        }
+        if self
+            .instances
+            .iter()
+            .any(|instance| instance.record.profile_id == profile_id)
+        {
+            return Response::error(
+                request.id,
+                ErrorCode::Conflict,
+                "identity mode cannot change while the sandbox instance exists",
+            );
+        }
+        self.config.profiles[index].identity_mode = Some(identity_mode);
+        let profile = self.config.profiles[index].clone();
+        let event = AuditEvent::new(AuditEventKind::IdentityChange, self.owner_sid.clone(), "ok")
+            .profile(profile_id)
+            .detail(format!("identity mode set to {}", identity_mode.label()));
+        if let Err(error) = self.persist_config(event) {
+            return Self::error_response(request.id, error);
+        }
+        Response::ok(request.id, json!({"profile": profile}))
+    }
+
     /// Writes launch history records atomically via the shared store.
     pub fn save_instances(&self) -> Result<(), ServiceError> {
         self.store
@@ -880,6 +1122,24 @@ impl ServiceCore {
         file.sync_data()
             .map_err(|error| ServiceError::internal(error.to_string()))
     }
+}
+
+/// Generates a random GUID with `CoCreateGuid` (no `uuid` crate).
+pub fn new_guid() -> Result<String, ServiceError> {
+    use windows_sys::Win32::System::Com::CoCreateGuid;
+    let mut guid = windows_sys::core::GUID::from_u128(0);
+    // SAFETY: guid is a valid out pointer for CoCreateGuid.
+    let result = unsafe { CoCreateGuid(&mut guid) };
+    if result < 0 {
+        return Err(ServiceError::internal(format!(
+            "CoCreateGuid failed with status {result:#x}"
+        )));
+    }
+    let d = guid.data4;
+    Ok(format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        guid.data1, guid.data2, guid.data3, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
+    ))
 }
 
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);

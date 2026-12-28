@@ -5,6 +5,7 @@ pub mod ipc;
 pub mod model;
 pub mod service;
 pub mod session;
+pub mod ui;
 
 use std::path::Path;
 
@@ -19,7 +20,7 @@ pub(crate) fn wide_opt(path: &Path) -> Option<Vec<u16>> {
     path.to_str().map(wide)
 }
 
-/// Entry wiring target for the `husk` binary. The UI replaces this in the next task.
+/// Entry wiring target for the `husk` binary.
 pub fn run() -> Result<(), String> {
-    Err(format!("{APP_NAME}: no launcher command is available yet"))
+    ui::run_ui()
 }

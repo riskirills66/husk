@@ -1,0 +1,815 @@
+pub mod main_window;
+
+use std::io::Write;
+
+use serde_json::Value;
+
+use crate::config::Store;
+use crate::ipc::{self, ErrorBody, Request, Response};
+use crate::model::{
+    AppLockConfig, EndpointRule, HelperRule, IdentityMode, LaunchMode, NetworkPolicy, Profile,
+};
+
+pub const LOADING_APPLICATIONS: &str = "Loading applications…";
+pub const NO_APPLICATIONS: &str = "No applications configured.";
+pub const NOT_ISOLATED: &str = "Not isolated";
+pub const ISOLATED: &str = "Isolated";
+pub const LAUNCHER_ONLY: &str = "Launcher-only";
+pub const DEDICATED_USER: &str = "Dedicated user";
+pub const SHARED_IDENTITY: &str = "Shared identity";
+pub const SHARED_IDENTITY_WARNING: &str =
+    "Shared identity — isolation is weaker than a dedicated sandbox user.";
+pub const LAUNCHER_ONLY_WARNING: &str = "This application runs without isolation. It can modify files, the registry, and the network like a normal application.";
+pub const BEST_EFFORT_DISCLAIMER: &str = "Unauthorized-launch detection is best-effort and happens after launch; it cannot prevent initial file, network, or child-process actions.";
+pub const LOCKED: &str = "Locked";
+pub const UNLOCKED: &str = "Unlocked";
+pub const LOCK: &str = "Lock";
+pub const UNLOCK: &str = "Unlock";
+pub const TERMINATE_SANDBOX: &str = "Terminate sandbox";
+pub const ADMIN_PASSWORD: &str = "Sandbox administrator password";
+pub const SET_ADMIN_PASSWORD: &str = "Set sandbox administrator password";
+pub const CURRENT_PASSWORD: &str = "Current password";
+pub const NEW_PASSWORD: &str = "New password";
+pub const UNLOCK_FAILED: &str = "Unlock failed";
+pub const APPLOCK: &str = "AppLock";
+pub const IDLE_TIMEOUT_MINUTES: &str = "Idle timeout (minutes)";
+pub const ALLOW: &str = "Allow";
+pub const BLOCK: &str = "Block";
+pub const RESTRICT: &str = "Restrict";
+pub const VIRTUAL_FILESYSTEM: &str = "Virtual filesystem";
+pub const PERMITTED_DIRECTORIES: &str = "Permitted directories";
+pub const RESET_SANDBOX_DATA: &str = "Reset sandbox data";
+pub const DELETE_SANDBOX_DATA: &str = "Delete sandbox data";
+pub const DELETE_WINDOWS_USER: &str = "Delete Windows user and profile";
+pub const CHANGE_IDENTITY_MODE: &str = "Change identity mode";
+pub const ADD_APPLICATION: &str = "Add application";
+
+pub fn rate_limit_message(seconds: u64) -> String {
+    format!("Too many attempts. Try again in {seconds} seconds.")
+}
+
+pub fn state_label(state: crate::model::InstanceState) -> &'static str {
+    state.label()
+}
+
+pub fn mode_label(mode: LaunchMode) -> &'static str {
+    mode.label()
+}
+
+pub fn mode_badge(mode: LaunchMode) -> &'static str {
+    match mode {
+        LaunchMode::Isolated => ISOLATED,
+        LaunchMode::LauncherOnly => NOT_ISOLATED,
+    }
+}
+
+pub fn identity_label(mode: IdentityMode) -> &'static str {
+    mode.label()
+}
+
+pub fn profile_mode_badge(profile: &Profile) -> &'static str {
+    match profile.launch_mode {
+        LaunchMode::Isolated => ISOLATED,
+        LaunchMode::LauncherOnly => NOT_ISOLATED,
+    }
+}
+
+pub fn profile_identity_badge(profile: &Profile) -> Option<&'static str> {
+    if profile.launch_mode == LaunchMode::Isolated {
+        profile.identity_mode.map(identity_label)
+    } else {
+        None
+    }
+}
+
+pub fn launcher_only_warning() -> &'static str {
+    LAUNCHER_ONLY_WARNING
+}
+
+pub fn shared_identity_warning() -> &'static str {
+    SHARED_IDENTITY_WARNING
+}
+
+pub fn network_policy_label(policy: NetworkPolicy) -> &'static str {
+    policy.label()
+}
+
+/// Editable profile fields backing the Add/Edit dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileForm {
+    pub id: Option<String>,
+    pub sandbox_guid: Option<String>,
+    pub name: String,
+    pub executable: String,
+    pub app_id: String,
+    pub process_names_text: String,
+    pub helper_rules_text: String,
+    pub launch_mode: Option<LaunchMode>,
+    pub identity_mode: Option<IdentityMode>,
+    pub network_policy: NetworkPolicy,
+    pub network_endpoints: Vec<EndpointRule>,
+    pub permitted_paths_text: String,
+    pub applock_enabled: bool,
+    pub idle_timeout_minutes: u32,
+    pub cleanup_required: bool,
+}
+
+impl Default for ProfileForm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProfileForm {
+    pub fn new() -> Self {
+        Self {
+            id: None,
+            sandbox_guid: None,
+            name: String::new(),
+            executable: String::new(),
+            app_id: String::new(),
+            process_names_text: String::new(),
+            helper_rules_text: String::new(),
+            launch_mode: None,
+            identity_mode: None,
+            network_policy: NetworkPolicy::Allow,
+            network_endpoints: Vec::new(),
+            permitted_paths_text: String::new(),
+            applock_enabled: true,
+            idle_timeout_minutes: 5,
+            cleanup_required: false,
+        }
+    }
+
+    pub fn from_profile(profile: &Profile) -> Self {
+        Self {
+            id: Some(profile.id.clone()),
+            sandbox_guid: profile.sandbox_guid.clone(),
+            name: profile.name.clone(),
+            executable: profile.executable.clone(),
+            app_id: profile.app_id.clone(),
+            process_names_text: profile.process_names.join("\n"),
+            helper_rules_text: profile
+                .helper_rules
+                .iter()
+                .map(|rule| match &rule.path {
+                    Some(path) => format!("{} = {}", rule.name, path),
+                    None => rule.name.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            launch_mode: Some(profile.launch_mode),
+            identity_mode: profile.identity_mode,
+            network_policy: profile.network_policy,
+            network_endpoints: profile.network_endpoints.clone(),
+            permitted_paths_text: profile.permitted_paths.join("\n"),
+            applock_enabled: profile.applock.enabled,
+            idle_timeout_minutes: (profile.applock.idle_timeout_ms / 60_000) as u32,
+            cleanup_required: profile.cleanup_required,
+        }
+    }
+
+    pub fn is_edit(&self) -> bool {
+        self.id.is_some()
+    }
+
+    pub fn shows_identity_choice(&self) -> bool {
+        self.launch_mode == Some(LaunchMode::Isolated)
+    }
+
+    pub fn process_names(&self) -> Vec<String> {
+        self.process_names_text
+            .split(['\n', ','])
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub fn helper_rules(&self) -> Vec<HelperRule> {
+        self.helper_rules_text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| match line.split_once('=') {
+                Some((name, path)) => HelperRule {
+                    name: name.trim().to_owned(),
+                    path: Some(path.trim().to_owned()),
+                },
+                None => HelperRule {
+                    name: line.to_owned(),
+                    path: None,
+                },
+            })
+            .collect()
+    }
+
+    pub fn permitted_paths(&self) -> Vec<String> {
+        self.permitted_paths_text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Validation rules mirrored by the Save button state.
+    pub fn validate(&self) -> Result<Profile, Vec<String>> {
+        let mut errors = Vec::new();
+        if self.name.trim().is_empty() {
+            errors.push("Application name is required.".to_string());
+        }
+        if self.executable.trim().is_empty() {
+            errors.push("Executable path is required.".to_string());
+        }
+        if self.app_id.trim().is_empty() {
+            errors.push("Application identifier is required.".to_string());
+        }
+        if self.process_names().is_empty() {
+            errors.push("At least one expected process name is required.".to_string());
+        }
+        let Some(launch_mode) = self.launch_mode else {
+            errors.push("Select a launch mode.".to_string());
+            return Err(errors);
+        };
+        let identity_mode = if launch_mode == LaunchMode::Isolated {
+            if self.identity_mode.is_none() {
+                errors.push("Select an identity mode for isolated profiles.".to_string());
+            }
+            self.identity_mode
+        } else {
+            None
+        };
+        if self.applock_enabled && self.idle_timeout_minutes == 0 {
+            errors.push("Idle timeout must be at least 1 minute.".to_string());
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        let profile = Profile {
+            id: self.id.clone().unwrap_or_else(|| "pending".into()),
+            name: self.name.trim().to_string(),
+            executable: self.executable.trim().to_string(),
+            app_id: self.app_id.trim().to_string(),
+            process_names: self.process_names(),
+            helper_rules: self.helper_rules(),
+            launch_mode,
+            identity_mode,
+            permitted_paths: self.permitted_paths(),
+            network_policy: self.network_policy,
+            network_endpoints: self.network_endpoints.clone(),
+            applock: AppLockConfig {
+                enabled: self.applock_enabled,
+                idle_timeout_ms: u64::from(self.idle_timeout_minutes) * 60_000,
+            },
+            sandbox_guid: self.sandbox_guid.clone(),
+            cleanup_required: self.cleanup_required,
+        };
+        match profile.validate() {
+            Ok(()) => Ok(Profile {
+                id: self.id.clone().unwrap_or_default(),
+                ..profile
+            }),
+            Err(message) => Err(vec![message]),
+        }
+    }
+
+    pub fn save_enabled(&self) -> bool {
+        self.validate().is_ok()
+    }
+
+    /// Warnings shown persistently below the mode/identity selectors.
+    pub fn warnings(&self) -> Vec<&'static str> {
+        let mut warnings = Vec::new();
+        match self.launch_mode {
+            Some(LaunchMode::LauncherOnly) => warnings.push(LAUNCHER_ONLY_WARNING),
+            Some(LaunchMode::Isolated)
+                if self.identity_mode == Some(IdentityMode::ExistingUser) =>
+            {
+                warnings.push(SHARED_IDENTITY_WARNING);
+            }
+            Some(LaunchMode::Isolated) | None => {}
+        }
+        warnings
+    }
+
+    pub fn warning_text(&self) -> String {
+        self.warnings().join("\n")
+    }
+}
+
+/// Small framed-JSON client for the owner-only UI pipe.
+pub struct UiClient {
+    stream: crate::service::PipeStream,
+    next_id: u64,
+}
+
+impl UiClient {
+    pub fn connect() -> Result<Self, String> {
+        let stream = crate::service::connect_pipe(crate::service::UI_PIPE_NAME)
+            .map_err(|error| format!("Cannot connect to the Husk service: {error}"))?;
+        Ok(Self { stream, next_id: 1 })
+    }
+
+    pub fn request(&mut self, method: &str, params: Value) -> Result<Value, ErrorBody> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = Request::new(id, method, params);
+        let frame = ipc::encode_frame(&request).map_err(|error| ErrorBody {
+            code: ipc::ErrorCode::Internal,
+            message: error.to_string(),
+        })?;
+        self.stream.write_all(&frame).map_err(|error| ErrorBody {
+            code: ipc::ErrorCode::Internal,
+            message: error.to_string(),
+        })?;
+        self.stream.flush().map_err(|error| ErrorBody {
+            code: ipc::ErrorCode::Internal,
+            message: error.to_string(),
+        })?;
+        let response = ipc::read_frame::<_, Response>(&mut self.stream)
+            .map_err(|error| ErrorBody {
+                code: ipc::ErrorCode::Internal,
+                message: error.to_string(),
+            })?
+            .ok_or_else(|| ErrorBody {
+                code: ipc::ErrorCode::Internal,
+                message: "The Husk service closed the connection.".into(),
+            })?;
+        if response.ok {
+            Ok(response.result.unwrap_or(Value::Null))
+        } else {
+            Err(response.error.unwrap_or(ErrorBody {
+                code: ipc::ErrorCode::Internal,
+                message: "The Husk service returned an error without details.".into(),
+            }))
+        }
+    }
+}
+
+pub fn error_message(error: &ErrorBody) -> String {
+    match error.code {
+        ipc::ErrorCode::RateLimited => error.message.clone(),
+        _ => error.message.clone(),
+    }
+}
+
+/// Entry point of the `husk` UI binary.
+pub fn run_ui() -> Result<(), String> {
+    main_window::run()
+}
+
+pub fn default_store() -> Store {
+    Store::open_default()
+}
+
+// ---------- Shared Win32 control helpers ----------
+
+#[cfg(windows)]
+pub(crate) mod win {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        COLOR_BTNFACE, DEFAULT_GUI_FONT, GetStockObject, GetSysColorBrush,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetClientRect,
+        GetDlgItem, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, IDC_ARROW, IsDialogMessageW, IsWindow, LoadCursorW, MSG, MoveWindow,
+        RegisterClassExW, SW_SHOW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
+        WM_CTLCOLORSTATIC, WNDCLASSEXW, WNDPROC,
+    };
+
+    static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+    pub fn hwnd_from_id(parent: HWND, id: i32) -> HWND {
+        // SAFETY: parent is a live window; GetDlgItem returns null if the child is absent.
+        unsafe { GetDlgItem(parent, id) }
+    }
+
+    pub fn set_text(hwnd: HWND, text: &str) {
+        // SAFETY: hwnd is a valid child control and text is NUL-terminated by wide().
+        unsafe {
+            SetWindowTextW(hwnd, crate::wide(text).as_ptr());
+        }
+    }
+
+    pub fn get_text(hwnd: HWND) -> String {
+        // SAFETY: hwnd is a valid control; lengths and buffers stay in bounds.
+        unsafe {
+            let length = GetWindowTextLengthW(hwnd).max(0) as usize;
+            if length == 0 {
+                return String::new();
+            }
+            let mut buffer = vec![0u16; length + 1];
+            let written = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
+            String::from_utf16_lossy(&buffer[..written.max(0) as usize])
+        }
+    }
+
+    pub fn wipe_string(value: &mut String) {
+        // SAFETY: overwriting bytes of a String does not change its UTF-8 validity.
+        unsafe {
+            for byte in value.as_bytes_mut() {
+                *byte = 0;
+            }
+        }
+        value.clear();
+    }
+
+    pub fn get_text_and_wipe(hwnd: HWND) -> String {
+        let text = get_text(hwnd);
+        set_text(hwnd, "");
+        text
+    }
+
+    pub fn enable(hwnd: HWND, enabled: bool) {
+        // SAFETY: hwnd is a valid child control.
+        unsafe {
+            EnableWindow(hwnd, i32::from(enabled));
+        }
+    }
+
+    pub fn stock_font() -> isize {
+        // SAFETY: GetStockObject returns a process-lifetime stock object.
+        unsafe { GetStockObject(DEFAULT_GUI_FONT) as isize }
+    }
+
+    pub(crate) fn module_handle() -> windows_sys::Win32::Foundation::HMODULE {
+        // SAFETY: null requests the module handle of the current executable.
+        unsafe { GetModuleHandleW(std::ptr::null()) }
+    }
+
+    pub fn register_class(name: &str, proc: WNDPROC) -> Result<(), String> {
+        if CLASS_REGISTERED.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let wide_name = crate::wide(name);
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: windows_sys::Win32::UI::WindowsAndMessaging::CS_HREDRAW
+                | windows_sys::Win32::UI::WindowsAndMessaging::CS_VREDRAW,
+            lpfnWndProc: proc,
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: module_handle(),
+            hIcon: std::ptr::null_mut(),
+            hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) },
+            hbrBackground: unsafe { GetSysColorBrush(COLOR_BTNFACE) },
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: wide_name.as_ptr(),
+            hIconSm: std::ptr::null_mut(),
+        };
+        // SAFETY: class is fully initialized with live string pointers during the call.
+        let atom = unsafe { RegisterClassExW(&class) };
+        if atom == 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(1410) {
+                CLASS_REGISTERED.store(false, Ordering::SeqCst);
+                return Err(format!("cannot register window class: {error}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn child(
+        parent: HWND,
+        class: &str,
+        text: &str,
+        style: u32,
+        ex_style: u32,
+        id: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> HWND {
+        let class_wide = crate::wide(class);
+        let text_wide = crate::wide(text);
+        // SAFETY: styles/ids are integers and strings are live NUL-terminated buffers.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                class_wide.as_ptr(),
+                text_wide.as_ptr(),
+                style,
+                x,
+                y,
+                width,
+                height,
+                parent,
+                id as usize as *mut core::ffi::c_void,
+                module_handle(),
+                std::ptr::null(),
+            )
+        };
+        if !hwnd.is_null() {
+            set_font(hwnd);
+        }
+        hwnd
+    }
+
+    pub fn set_font(hwnd: HWND) {
+        // SAFETY: hwnd is a valid control; WM_SETFONT takes a stock font handle.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_SETFONT,
+                stock_font() as usize,
+                1,
+            );
+        }
+    }
+
+    pub fn default_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        // SAFETY: forwarding unhandled messages to DefWindowProcW.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    pub fn static_color_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if msg == WM_CTLCOLORSTATIC {
+            // SAFETY: system brush for the dialog face color.
+            return unsafe { GetSysColorBrush(COLOR_BTNFACE) as LRESULT };
+        }
+        default_proc(hwnd, msg, wparam, lparam)
+    }
+
+    pub fn user_data(hwnd: HWND) -> isize {
+        // SAFETY: reading our own GWLP_USERDATA slot.
+        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
+    }
+
+    pub fn set_user_data(hwnd: HWND, value: isize) {
+        // SAFETY: writing our own GWLP_USERDATA slot.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, value);
+        }
+    }
+
+    pub fn dpi_scale(hwnd: HWND, value: i32) -> i32 {
+        let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        (value * dpi as i32 + 48) / 96
+    }
+
+    pub fn client_size(hwnd: HWND) -> (i32, i32) {
+        let mut rect = RECT::default();
+        // SAFETY: hwnd is a live window and rect is a valid out pointer.
+        unsafe {
+            GetClientRect(hwnd, &mut rect);
+        }
+        (rect.right - rect.left, rect.bottom - rect.top)
+    }
+
+    pub fn window_rect(hwnd: HWND) -> RECT {
+        let mut rect = RECT::default();
+        // SAFETY: hwnd is a live window and rect is a valid out pointer.
+        unsafe {
+            GetWindowRect(hwnd, &mut rect);
+        }
+        rect
+    }
+
+    pub fn show(hwnd: HWND) {
+        // SAFETY: hwnd is a live window.
+        unsafe {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+    }
+
+    pub fn place(hwnd: HWND, x: i32, y: i32, width: i32, height: i32) {
+        // SAFETY: hwnd is a live child window.
+        unsafe {
+            MoveWindow(hwnd, x, y, width.max(1), height.max(1), 1);
+        }
+    }
+
+    /// Modal message loop for a dialog window; returns after the window is destroyed.
+    pub fn modal_loop(hwnd: HWND, parent: HWND) {
+        enable(parent, false);
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        // SAFETY: standard GetMessage/IsDialogMessage/Dispatch sequence for a modal dialog.
+        unsafe {
+            while IsWindow(hwnd) != 0 {
+                let result = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+                if result <= 0 {
+                    break;
+                }
+                if IsDialogMessageW(hwnd, &msg) == 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+        enable(parent, true);
+    }
+
+    pub fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    pub fn hi_word(value: usize) -> u32 {
+        ((value >> 16) & 0xFFFF) as u32
+    }
+
+    pub fn lo_word(value: usize) -> u32 {
+        (value & 0xFFFF) as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::InstanceState;
+
+    #[test]
+    fn mode_and_identity_labels() {
+        assert_eq!(mode_badge(LaunchMode::Isolated), "Isolated");
+        assert_eq!(mode_badge(LaunchMode::LauncherOnly), "Not isolated");
+        assert_eq!(mode_label(LaunchMode::LauncherOnly), "Launcher-only");
+        assert_eq!(
+            identity_label(IdentityMode::DedicatedUser),
+            "Dedicated user"
+        );
+        assert_eq!(
+            identity_label(IdentityMode::ExistingUser),
+            "Shared identity"
+        );
+        let profile = Profile {
+            id: "p".into(),
+            name: "App".into(),
+            executable: r"C:\App\app.exe".into(),
+            app_id: "app".into(),
+            process_names: vec!["app.exe".into()],
+            helper_rules: vec![],
+            launch_mode: LaunchMode::LauncherOnly,
+            identity_mode: None,
+            permitted_paths: vec![],
+            network_policy: NetworkPolicy::Allow,
+            network_endpoints: vec![],
+            applock: AppLockConfig::default(),
+            sandbox_guid: None,
+            cleanup_required: false,
+        };
+        assert_eq!(profile_mode_badge(&profile), "Not isolated");
+        assert_eq!(profile_identity_badge(&profile), None);
+        let mut isolated = profile.clone();
+        isolated.launch_mode = LaunchMode::Isolated;
+        isolated.identity_mode = Some(IdentityMode::DedicatedUser);
+        assert_eq!(profile_mode_badge(&isolated), "Isolated");
+        assert_eq!(profile_identity_badge(&isolated), Some("Dedicated user"));
+        assert_eq!(
+            state_label(InstanceState::TerminatedUnauthorized),
+            "Terminated as unauthorized"
+        );
+    }
+
+    #[test]
+    fn warning_strings_are_exact() {
+        assert_eq!(
+            shared_identity_warning(),
+            "Shared identity — isolation is weaker than a dedicated sandbox user."
+        );
+        assert_eq!(
+            launcher_only_warning(),
+            "This application runs without isolation. It can modify files, the registry, and the network like a normal application."
+        );
+        assert_eq!(
+            BEST_EFFORT_DISCLAIMER,
+            "Unauthorized-launch detection is best-effort and happens after launch; it cannot prevent initial file, network, or child-process actions."
+        );
+        assert_eq!(
+            rate_limit_message(30),
+            "Too many attempts. Try again in 30 seconds."
+        );
+        assert_eq!(LOADING_APPLICATIONS, "Loading applications…");
+        assert_eq!(NO_APPLICATIONS, "No applications configured.");
+    }
+
+    fn valid_isolated_form() -> ProfileForm {
+        ProfileForm {
+            name: "Notes".into(),
+            executable: r"C:\Tools\notes.exe".into(),
+            app_id: "notes.app".into(),
+            process_names_text: "notes.exe\nnotes-helper.exe".into(),
+            launch_mode: Some(LaunchMode::Isolated),
+            identity_mode: Some(IdentityMode::DedicatedUser),
+            ..ProfileForm::new()
+        }
+    }
+
+    #[test]
+    fn form_validation_controls_save() {
+        let empty = ProfileForm::new();
+        assert!(!empty.save_enabled());
+        let errors = empty.validate().unwrap_err();
+        assert!(errors.len() >= 5);
+
+        let mut form = valid_isolated_form();
+        assert!(form.save_enabled());
+        let profile = form.validate().unwrap();
+        assert_eq!(profile.process_names, vec!["notes.exe", "notes-helper.exe"]);
+        assert_eq!(profile.applock.idle_timeout_ms, 300_000);
+
+        // Isolated requires an identity mode.
+        form.identity_mode = None;
+        assert!(!form.save_enabled());
+        assert!(
+            form.validate()
+                .unwrap_err()
+                .iter()
+                .any(|message| message.contains("identity"))
+        );
+
+        // Launcher-only clears identity and requires no identity selection.
+        form.launch_mode = Some(LaunchMode::LauncherOnly);
+        assert!(form.save_enabled());
+        assert!(!form.shows_identity_choice());
+        let profile = form.validate().unwrap();
+        assert_eq!(profile.identity_mode, None);
+        assert_eq!(profile.launch_mode, LaunchMode::LauncherOnly);
+
+        // Relative executable is rejected by profile validation.
+        let mut bad_path = valid_isolated_form();
+        bad_path.executable = "notes.exe".into();
+        assert!(!bad_path.save_enabled());
+        assert!(
+            bad_path
+                .validate()
+                .unwrap_err()
+                .iter()
+                .any(|message| message.contains("absolute"))
+        );
+
+        // Zero timeout with AppLock enabled is rejected; disabled is fine.
+        let mut zero_timeout = valid_isolated_form();
+        zero_timeout.idle_timeout_minutes = 0;
+        assert!(!zero_timeout.save_enabled());
+        zero_timeout.applock_enabled = false;
+        assert!(zero_timeout.save_enabled());
+
+        // No launch mode selected.
+        let mut no_mode = valid_isolated_form();
+        no_mode.launch_mode = None;
+        assert!(!no_mode.save_enabled());
+    }
+
+    #[test]
+    fn form_warnings_follow_selection() {
+        let mut form = valid_isolated_form();
+        assert!(form.warnings().is_empty());
+
+        form.launch_mode = Some(LaunchMode::LauncherOnly);
+        assert_eq!(form.warnings(), vec![LAUNCHER_ONLY_WARNING]);
+
+        form.launch_mode = Some(LaunchMode::Isolated);
+        form.identity_mode = Some(IdentityMode::ExistingUser);
+        assert_eq!(form.warnings(), vec![SHARED_IDENTITY_WARNING]);
+        assert_eq!(
+            form.warning_text(),
+            "Shared identity — isolation is weaker than a dedicated sandbox user."
+        );
+        assert!(form.shows_identity_choice());
+
+        form.identity_mode = Some(IdentityMode::DedicatedUser);
+        assert!(form.warnings().is_empty());
+    }
+
+    #[test]
+    fn form_parses_helper_rules_and_paths_and_round_trips() {
+        let mut form = valid_isolated_form();
+        form.helper_rules_text = "helper.exe = C:\\Tools\\helper.exe\nsecond.exe\n".into();
+        form.permitted_paths_text = "C:\\Shared\\Docs\n\nC:\\Shared\\Media".into();
+        form.network_policy = NetworkPolicy::Restrict;
+        form.applock_enabled = true;
+        form.idle_timeout_minutes = 15;
+        let mut profile = form.validate().unwrap();
+        profile.id = "p1".into();
+        assert_eq!(profile.helper_rules.len(), 2);
+        assert_eq!(
+            profile.helper_rules[0].path.as_deref(),
+            Some(r"C:\Tools\helper.exe")
+        );
+        assert_eq!(profile.helper_rules[1].path, None);
+        assert_eq!(profile.permitted_paths.len(), 2);
+        assert_eq!(profile.network_policy, NetworkPolicy::Restrict);
+        assert_eq!(profile.applock.idle_timeout_ms, 900_000);
+
+        let round_trip = ProfileForm::from_profile(&profile);
+        let again = round_trip.validate().unwrap();
+        assert_eq!(again.id, profile.id);
+        assert_eq!(again.process_names, profile.process_names);
+        assert_eq!(again.helper_rules, profile.helper_rules);
+        assert_eq!(again.permitted_paths, profile.permitted_paths);
+        assert_eq!(again.applock, profile.applock);
+        assert_eq!(again.network_policy, profile.network_policy);
+    }
+}

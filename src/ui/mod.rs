@@ -623,6 +623,18 @@ pub(crate) mod win {
     pub fn lo_word(value: usize) -> u32 {
         (value & 0xFFFF) as u32
     }
+
+    pub fn current_session_id() -> u32 {
+        let mut session_id: u32 = 0;
+        // SAFETY: ProcessIdToSessionId writes one u32 for the current UI process.
+        unsafe {
+            windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+                std::process::id(),
+                &mut session_id,
+            );
+        }
+        session_id
+    }
 }
 
 #[cfg(test)]

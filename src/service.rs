@@ -8,11 +8,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use crate::audit::rfc3339_utc;
 use crate::audit::{AuditEvent, AuditEventKind, AuditLog};
 use crate::auth::{self, AuthError, AuthPurpose, RateLimiter};
 use crate::config::{ConfigError, Store};
 use crate::ipc::{ErrorCode, Request, Response};
-use crate::model::{Config, IdentityMode, Instance, Profile, RemovedProfile};
+use crate::launcher::{self, LaunchContext, LaunchedProcess};
+use crate::model::{Config, IdentityMode, Instance, InstanceState, Profile, RemovedProfile};
 use crate::session;
 
 pub const UI_PIPE_NAME: &str = r"\\.\pipe\husk-ui";
@@ -562,6 +564,7 @@ pub struct ServiceCore {
     pub grants: GrantTable,
     pub config: Config,
     pub instances: Vec<Instance>,
+    pub processes: HashMap<String, LaunchedProcess>,
     #[cfg(windows)]
     pub session_hosts: HashMap<u32, PipeStream>,
     session_nonces: HashMap<u32, String>,
@@ -599,6 +602,7 @@ impl ServiceCore {
             grants: GrantTable::new(),
             config,
             instances,
+            processes: HashMap::new(),
             #[cfg(windows)]
             session_hosts: HashMap::new(),
             session_nonces: HashMap::new(),
@@ -655,6 +659,8 @@ impl ServiceCore {
             "update_profile" => self.handle_update_profile(connection_id, request, now_ms),
             "remove_profile" => self.handle_remove_profile(connection_id, request, now_ms),
             "change_identity" => self.handle_change_identity(connection_id, request, now_ms),
+            "launch" => self.handle_launch(request),
+            "terminate" => self.handle_terminate(request),
             other => Response::error(
                 request.id,
                 ErrorCode::Invalid,
@@ -1094,6 +1100,160 @@ impl ServiceCore {
             return Self::error_response(request.id, error);
         }
         Response::ok(request.id, json!({"profile": profile}))
+    }
+
+    fn audit_policy_failure(&self, profile_id: &str, detail: &str) {
+        let event = AuditEvent::new(AuditEventKind::PolicyFailure, "system", "failed")
+            .profile(profile_id)
+            .detail(detail);
+        let _ = self.record_audit(event);
+    }
+
+    fn handle_launch(&mut self, request: &Request) -> Response {
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let Some(session_id) = request
+            .params
+            .get("session_id")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+        else {
+            return Response::error(request.id, ErrorCode::Invalid, "session_id is required");
+        };
+        let profile = match self
+            .config
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+        {
+            Some(profile) => profile.clone(),
+            None => return Response::error(request.id, ErrorCode::NotFound, "profile not found"),
+        };
+        if let Some(existing) = self
+            .instances
+            .iter()
+            .find(|instance| instance.record.profile_id == profile_id)
+        {
+            if existing.record.state == InstanceState::Locked {
+                return Response::error(
+                    request.id,
+                    ErrorCode::LockRequired,
+                    "the sandbox is locked; unlock it to switch",
+                );
+            }
+            return Response::ok(request.id, json!({"instance": existing}));
+        }
+        let instance_number = self
+            .instances
+            .iter()
+            .filter(|instance| instance.record.profile_id == profile_id)
+            .map(|instance| instance.instance_number)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let instance_id = match new_guid() {
+            Ok(guid) => guid,
+            Err(error) => return Self::error_response(request.id, error),
+        };
+        let context = LaunchContext {
+            owner_sid: self.owner_sid.clone(),
+            session_id,
+            user_profile: launcher::user_profile_directory(session_id),
+            instance_id,
+            instance_number,
+            start_time: rfc3339_utc(SystemTime::now()),
+        };
+        let plan = match launcher::plan_launch(&profile, &context) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.audit_policy_failure(profile_id, &error.message);
+                return Response::error(request.id, error.code, error.message);
+            }
+        };
+        let launched = match launcher::launch_launcher_only(&plan) {
+            Ok(launched) => launched,
+            Err(error) => {
+                self.audit_policy_failure(profile_id, &error.message);
+                return Response::error(request.id, error.code, error.message);
+            }
+        };
+        let record = launcher::build_launch_record(&plan, launched.pid);
+        let instance = Instance {
+            record,
+            instance_number,
+            restart_required: false,
+        };
+        self.instances.push(instance.clone());
+        self.processes.insert(profile_id.to_string(), launched);
+        if let Err(error) = self.save_instances() {
+            if let Some(process) = self.processes.remove(profile_id) {
+                process.terminate_tree(launcher::GRACEFUL_TERMINATE_TIMEOUT_MS);
+            }
+            self.instances
+                .retain(|item| item.record.profile_id != profile_id);
+            return Self::error_response(request.id, error);
+        }
+        let event = AuditEvent::new(AuditEventKind::Launch, self.owner_sid.clone(), "ok")
+            .profile(profile_id)
+            .session(session_id)
+            .pid(instance.record.pid)
+            .detail(if profile.is_isolated() {
+                "launched isolated"
+            } else {
+                "launched launcher-only"
+            });
+        if let Err(error) = self.record_audit(event) {
+            if let Some(process) = self.processes.remove(profile_id) {
+                process.terminate_tree(launcher::GRACEFUL_TERMINATE_TIMEOUT_MS);
+            }
+            self.instances
+                .retain(|item| item.record.profile_id != profile_id);
+            let _ = self.save_instances();
+            return Self::error_response(request.id, error);
+        }
+        Response::ok(request.id, json!({"instance": instance}))
+    }
+
+    fn handle_terminate(&mut self, request: &Request) -> Response {
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let profile_id = profile_id.to_string();
+        let Some(index) = self
+            .instances
+            .iter()
+            .position(|instance| instance.record.profile_id == profile_id)
+        else {
+            return Response::error(
+                request.id,
+                ErrorCode::NotFound,
+                "no running instance for profile",
+            );
+        };
+        let mut instance = self.instances.remove(index);
+        if let Some(process) = self.processes.remove(&profile_id) {
+            process.terminate_tree(launcher::GRACEFUL_TERMINATE_TIMEOUT_MS);
+        }
+        instance.record.state = InstanceState::Stopped;
+        instance.record.terminal_status = Some("terminated".into());
+        if let Err(error) = self.append_history(&instance) {
+            self.instances.insert(index, instance);
+            let _ = self.save_instances();
+            return Self::error_response(request.id, error);
+        }
+        if let Err(error) = self.save_instances() {
+            return Self::error_response(request.id, error);
+        }
+        let event = AuditEvent::new(AuditEventKind::Terminate, self.owner_sid.clone(), "ok")
+            .profile(profile_id)
+            .session(instance.record.session_id)
+            .pid(instance.record.pid)
+            .detail("terminated process tree");
+        if let Err(error) = self.record_audit(event) {
+            return Self::error_response(request.id, error);
+        }
+        Response::ok(request.id, json!({"ok": true}))
     }
 
     /// Writes launch history records atomically via the shared store.

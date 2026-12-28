@@ -557,8 +557,16 @@ fn apply_list(hwnd: HWND, app: &mut AppState) {
     ] {
         win::enable(win::hwnd_from_id(hwnd, id), connected);
     }
-    // Launch, terminate, switch, and lock are wired when the service methods land.
-    for id in [IDC_LAUNCH, IDC_TERMINATE, IDC_SWITCH, IDC_LOCK] {
+    win::enable(
+        win::hwnd_from_id(hwnd, IDC_LAUNCH),
+        connected && !app.profiles.is_empty(),
+    );
+    win::enable(
+        win::hwnd_from_id(hwnd, IDC_TERMINATE),
+        connected && !app.instances.is_empty(),
+    );
+    // Switch and lock are wired with the AppLock service methods.
+    for id in [IDC_SWITCH, IDC_LOCK] {
         win::enable(win::hwnd_from_id(hwnd, id), false);
     }
     win::set_text(
@@ -809,8 +817,36 @@ fn handle_command(hwnd: HWND, app: &mut AppState, id: i32) {
                 }
             }
         }
-        IDC_LAUNCH | IDC_TERMINATE | IDC_SWITCH | IDC_LOCK => {
-            // Wired with the launch/AppLock service methods.
+        IDC_LAUNCH => {
+            let Some(profile) = selected_profile(hwnd, app) else {
+                message_box(hwnd, "Select an application first.", "Husk", MB_OK);
+                return;
+            };
+            match send_request(
+                app,
+                "launch",
+                json!({"profile_id": profile.id, "session_id": win::current_session_id()}),
+            ) {
+                Ok(_) => reload(hwnd, app),
+                Err(message) => {
+                    message_box(hwnd, &message, "Husk", MB_OK | MB_ICONERROR);
+                }
+            }
+        }
+        IDC_TERMINATE => {
+            let Some(profile) = selected_profile(hwnd, app) else {
+                message_box(hwnd, "Select an application first.", "Husk", MB_OK);
+                return;
+            };
+            match send_request(app, "terminate", json!({"profile_id": profile.id})) {
+                Ok(_) => reload(hwnd, app),
+                Err(message) => {
+                    message_box(hwnd, &message, "Husk", MB_OK | MB_ICONERROR);
+                }
+            }
+        }
+        IDC_SWITCH | IDC_LOCK => {
+            // Wired with the AppLock service methods.
         }
         _ => {}
     }

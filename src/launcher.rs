@@ -1,0 +1,873 @@
+use std::io;
+use std::path::Path;
+
+use serde_json::json;
+
+use crate::ipc::ErrorCode;
+use crate::model::{IdentityMode, InstanceState, LaunchMode, LaunchRecord, Profile};
+
+pub const DEFAULT_DESKTOP: &str = r"WinSta0\Default";
+pub const GRACEFUL_TERMINATE_TIMEOUT_MS: u64 = 3_000;
+
+/// Where the application identity token comes from at launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentitySource {
+    /// The requesting user's interactive session token (`WTSQueryUserToken`).
+    RequestingUserToken,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LaunchContext {
+    pub owner_sid: String,
+    pub session_id: u32,
+    pub user_profile: Option<String>,
+    pub instance_id: String,
+    pub instance_number: u32,
+    pub start_time: String,
+}
+
+/// Job object configuration for one launched process tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobPlan {
+    pub kill_on_job_close: bool,
+    pub silent_breakaway_ok: bool,
+    pub ui_restrictions: bool,
+}
+
+impl JobPlan {
+    pub fn launcher_only() -> Self {
+        Self {
+            kill_on_job_close: true,
+            silent_breakaway_ok: false,
+            ui_restrictions: false,
+        }
+    }
+
+    pub fn isolated() -> Self {
+        Self {
+            kill_on_job_close: true,
+            silent_breakaway_ok: false,
+            ui_restrictions: true,
+        }
+    }
+
+    pub fn limit_flags(&self) -> u32 {
+        let mut flags = 0u32;
+        if self.kill_on_job_close {
+            flags |= windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        }
+        if self.silent_breakaway_ok {
+            flags |= windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        }
+        flags
+    }
+
+    pub fn ui_restriction_flags(&self) -> u32 {
+        if self.ui_restrictions {
+            windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_HANDLES
+                | windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_READCLIPBOARD
+                | windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+                | windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                | windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                | windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_GLOBALATOMS
+                | windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_DESKTOP
+                | windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_EXITWINDOWS
+        } else {
+            0
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchPlan {
+    pub profile_id: String,
+    pub launch_mode: LaunchMode,
+    pub identity_mode: Option<IdentityMode>,
+    pub identity_source: IdentitySource,
+    pub identity_sid: String,
+    pub identity_name: Option<String>,
+    pub appcontainer_package_sid: Option<String>,
+    pub executable: String,
+    pub desktop_name: String,
+    pub working_directory: String,
+    pub environment_overrides: Vec<(String, String)>,
+    pub job: JobPlan,
+    pub applock_idle_timeout_ms: u64,
+    pub session_id: u32,
+    pub owner_sid: String,
+    pub instance_id: String,
+    pub instance_number: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl LaunchError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn policy(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::PolicyFailed, message)
+    }
+
+    pub fn session(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::SessionUnavailable, message)
+    }
+
+    pub fn identity(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::IdentityFailed, message)
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Internal, message)
+    }
+}
+
+impl std::fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for LaunchError {}
+
+/// Default working directory for a launcher-only launch: the requesting user's profile
+/// directory when known, otherwise the executable's directory.
+pub fn default_working_directory(
+    executable: &str,
+    user_profile: Option<&str>,
+) -> Result<String, LaunchError> {
+    if let Some(profile) = user_profile {
+        let profile = profile.trim();
+        if !profile.is_empty() && Path::new(profile).is_absolute() {
+            return Ok(profile.to_string());
+        }
+    }
+    let path = Path::new(executable);
+    if !path.is_absolute() {
+        return Err(LaunchError::policy("executable path must be absolute"));
+    }
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.to_string_lossy().into_owned())
+        .ok_or_else(|| LaunchError::policy("executable path has no parent directory"))
+}
+
+/// Builds the launch plan. Launcher-only never applies AppContainer, ACL, WFP, or registry
+/// policy and never falls back from an isolated request.
+pub fn plan_launch(profile: &Profile, context: &LaunchContext) -> Result<LaunchPlan, LaunchError> {
+    profile
+        .validate()
+        .map_err(|message| LaunchError::new(ErrorCode::Invalid, message))?;
+    if !Path::new(&profile.executable).is_absolute() {
+        return Err(LaunchError::policy("executable path must be absolute"));
+    }
+    match profile.launch_mode {
+        LaunchMode::LauncherOnly => {
+            let working_directory =
+                default_working_directory(&profile.executable, context.user_profile.as_deref())?;
+            Ok(LaunchPlan {
+                profile_id: profile.id.clone(),
+                launch_mode: LaunchMode::LauncherOnly,
+                identity_mode: None,
+                identity_source: IdentitySource::RequestingUserToken,
+                identity_sid: context.owner_sid.clone(),
+                identity_name: None,
+                appcontainer_package_sid: None,
+                executable: profile.executable.clone(),
+                desktop_name: DEFAULT_DESKTOP.to_string(),
+                working_directory,
+                environment_overrides: Vec::new(),
+                job: JobPlan::launcher_only(),
+                applock_idle_timeout_ms: 0,
+                session_id: context.session_id,
+                owner_sid: context.owner_sid.clone(),
+                instance_id: context.instance_id.clone(),
+                instance_number: context.instance_number,
+            })
+        }
+        LaunchMode::Isolated => Err(LaunchError::policy(
+            "isolated launch planning is not implemented yet",
+        )),
+    }
+}
+
+/// Builds the R28 launch record for a planned launch and its created process id.
+pub fn build_launch_record(plan: &LaunchPlan, pid: u32) -> LaunchRecord {
+    LaunchRecord {
+        instance_id: plan.instance_id.clone(),
+        profile_id: plan.profile_id.clone(),
+        owner_sid: plan.owner_sid.clone(),
+        session_id: plan.session_id,
+        pid,
+        start_time: crate::audit::rfc3339_utc(std::time::SystemTime::now()),
+        launch_mode: plan.launch_mode,
+        identity_mode: plan.identity_mode,
+        identity_sid: Some(plan.identity_sid.clone()),
+        identity_name: plan.identity_name.clone(),
+        appcontainer_sid: plan.appcontainer_package_sid.clone(),
+        desktop_name: plan.desktop_name.clone(),
+        applock_idle_timeout_ms: plan.applock_idle_timeout_ms,
+        state: InstanceState::Running,
+        terminal_status: None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminationDecision {
+    AlreadyStopped,
+    CloseWindows,
+    Wait,
+    TerminateJob,
+}
+
+/// Graceful then forced termination decision used for every launcher-managed tree.
+pub fn terminate_tree_decision(
+    remaining_processes: usize,
+    windows_close_sent: bool,
+    elapsed_ms: u64,
+) -> TerminationDecision {
+    if remaining_processes == 0 {
+        TerminationDecision::AlreadyStopped
+    } else if !windows_close_sent {
+        TerminationDecision::CloseWindows
+    } else if elapsed_ms < GRACEFUL_TERMINATE_TIMEOUT_MS {
+        TerminationDecision::Wait
+    } else {
+        TerminationDecision::TerminateJob
+    }
+}
+
+// ---------- Win32 process handling ----------
+
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+
+/// Owned Win32 handle closed on drop.
+#[derive(Debug)]
+pub struct OwnedHandle {
+    handle: HANDLE,
+}
+
+unsafe impl Send for OwnedHandle {}
+
+impl OwnedHandle {
+    /// # Safety
+    /// `handle` must be a valid owned handle that the caller transfers to this wrapper.
+    pub unsafe fn from_raw(handle: HANDLE) -> Option<Self> {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(Self { handle })
+        }
+    }
+
+    pub fn raw(&self) -> HANDLE {
+        self.handle
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned by this wrapper and closed exactly once.
+        unsafe {
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+/// A running launcher-managed process tree. The job handle kills the tree on service exit.
+pub struct LaunchedProcess {
+    pub pid: u32,
+    pub job: OwnedHandle,
+    pub process: OwnedHandle,
+}
+
+impl LaunchedProcess {
+    pub fn is_running(&self) -> bool {
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: process is an open process handle; zero timeout polls completion.
+        unsafe { WaitForSingleObject(self.process.raw(), 0) != WAIT_OBJECT_0 }
+    }
+
+    /// Closes top-level windows, waits up to the grace period, then terminates the job tree.
+    pub fn terminate_tree(&self, grace_ms: u64) -> bool {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        request_graceful_close(self.pid);
+        // SAFETY: process is an open process handle; the wait is bounded by grace_ms.
+        unsafe {
+            WaitForSingleObject(self.process.raw(), grace_ms.min(u32::MAX as u64) as u32);
+        }
+        // SAFETY: job is an open job handle; termination kills the whole tree.
+        unsafe { TerminateJobObject(self.job.raw(), 1) != 0 }
+    }
+}
+
+struct EnumContext {
+    pid: u32,
+}
+
+unsafe extern "system" fn close_window_for_pid(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    lparam: isize,
+) -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+    };
+    let context = lparam as *const EnumContext;
+    let mut window_pid: u32 = 0;
+    // SAFETY: context points to a stack value alive for the enumeration callback.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut window_pid);
+        if window_pid == (*context).pid {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+    1
+}
+
+/// Sends WM_CLOSE to every visible or hidden top-level window owned by `pid`.
+pub fn request_graceful_close(pid: u32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
+    let context = EnumContext { pid };
+    // SAFETY: callback and context are valid for the synchronous EnumWindows call.
+    unsafe {
+        EnumWindows(
+            Some(close_window_for_pid),
+            &context as *const EnumContext as isize,
+        );
+    }
+}
+
+fn token_sid(token: HANDLE) -> Result<String, LaunchError> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_USER, TokenUser};
+    let mut needed: u32 = 0;
+    // SAFETY: sizing call with a null buffer is documented.
+    unsafe {
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        return Err(LaunchError::identity("cannot size token user information"));
+    }
+    let mut buffer = vec![0u8; needed as usize];
+    // SAFETY: buffer is writable for `needed` bytes.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr() as *mut core::ffi::c_void,
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(LaunchError::identity("cannot read token user information"));
+    }
+    // SAFETY: buffer holds a TOKEN_USER with a valid SID pointer.
+    let token_user = unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const TOKEN_USER) };
+    let mut sid_string: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: token_user.User.Sid is a valid SID from GetTokenInformation.
+    if unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_string) } == 0 {
+        return Err(LaunchError::identity("cannot format token SID"));
+    }
+    let mut length = 0usize;
+    // SAFETY: ConvertSidToStringSidW returns a NUL-terminated UTF-16 string.
+    let sid = unsafe {
+        while *sid_string.add(length) != 0 {
+            length += 1;
+        }
+        let value = String::from_utf16_lossy(std::slice::from_raw_parts(sid_string, length));
+        LocalFree(sid_string as *mut core::ffi::c_void);
+        value
+    };
+    Ok(sid)
+}
+
+fn token_session_id(token: HANDLE) -> Result<u32, LaunchError> {
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenSessionId};
+    let mut session_id: u32 = u32::MAX;
+    let mut returned: u32 = 0;
+    // SAFETY: token is open and session_id is a valid 4-byte out buffer.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenSessionId,
+            &mut session_id as *mut u32 as *mut core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+            &mut returned,
+        )
+    } == 0
+    {
+        return Err(LaunchError::identity("cannot read token session id"));
+    }
+    Ok(session_id)
+}
+
+fn query_session_token(session_id: u32) -> Result<OwnedHandle, LaunchError> {
+    use windows_sys::Win32::System::RemoteDesktop::WTSQueryUserToken;
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: token is a valid out pointer; WTSQueryUserToken requires SYSTEM privilege.
+    if unsafe { WTSQueryUserToken(session_id, &mut token) } == 0 {
+        return Err(LaunchError::session(format!(
+            "cannot obtain the interactive session token for session {session_id}"
+        )));
+    }
+    unsafe { OwnedHandle::from_raw(token) }
+        .ok_or_else(|| LaunchError::session("session token handle is invalid"))
+}
+
+/// Queries the requesting user's token for `session_id` and validates its SID and session.
+pub fn requesting_user_token(
+    session_id: u32,
+    expected_owner_sid: &str,
+) -> Result<OwnedHandle, LaunchError> {
+    let token = query_session_token(session_id)?;
+    let sid = token_sid(token.raw())?;
+    if sid != expected_owner_sid {
+        return Err(LaunchError::identity(
+            "session token does not belong to the requesting owner",
+        ));
+    }
+    let token_session = token_session_id(token.raw())?;
+    if token_session != session_id {
+        return Err(LaunchError::identity(
+            "session token does not match the requested session",
+        ));
+    }
+    Ok(token)
+}
+
+fn token_environment_block(token: HANDLE) -> Result<*mut core::ffi::c_void, LaunchError> {
+    use windows_sys::Win32::System::Environment::CreateEnvironmentBlock;
+    let mut block: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: token is open; block is an out pointer; inherit=false builds the identity env.
+    if unsafe { CreateEnvironmentBlock(&mut block, token, 0) } == 0 || block.is_null() {
+        return Err(LaunchError::identity(
+            "cannot build the identity environment block",
+        ));
+    }
+    Ok(block)
+}
+
+/// Reads USERPROFILE from the requesting user's environment for the default working directory.
+pub fn user_profile_directory(session_id: u32) -> Option<String> {
+    let token = query_session_token(session_id).ok()?;
+    let block = token_environment_block(token.raw()).ok()?;
+    let value = read_environment_value(block, "USERPROFILE");
+    // SAFETY: block came from CreateEnvironmentBlock.
+    unsafe {
+        windows_sys::Win32::System::Environment::DestroyEnvironmentBlock(block);
+    }
+    value
+}
+
+/// Reads an entry from a UTF-16 double-NUL-terminated environment block.
+pub fn read_environment_value(block: *const core::ffi::c_void, key: &str) -> Option<String> {
+    if block.is_null() {
+        return None;
+    }
+    let prefix = format!("{key}=");
+    let prefix_lower = prefix.to_ascii_lowercase();
+    let mut pointer = block as *const u16;
+    // SAFETY: environment blocks are double-NUL-terminated UTF-16 entries.
+    unsafe {
+        loop {
+            if *pointer == 0 {
+                return None;
+            }
+            let mut length = 0usize;
+            while *pointer.add(length) != 0 {
+                length += 1;
+            }
+            let entry = String::from_utf16_lossy(std::slice::from_raw_parts(pointer, length));
+            if entry.len() >= prefix.len()
+                && entry[..prefix.len()].eq_ignore_ascii_case(&prefix_lower)
+            {
+                return Some(entry[prefix.len()..].to_string());
+            }
+            pointer = pointer.add(length + 1);
+        }
+    }
+}
+
+fn create_job(plan: &JobPlan) -> Result<OwnedHandle, LaunchError> {
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    // SAFETY: null attributes name an unnamed job object.
+    let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    let Some(job) = (unsafe { OwnedHandle::from_raw(handle) }) else {
+        return Err(LaunchError::internal(format!(
+            "cannot create job object: {}",
+            io::Error::last_os_error()
+        )));
+    };
+    // SAFETY: JOBOBJECT_EXTENDED_LIMIT_INFORMATION is a plain C struct.
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    info.BasicLimitInformation.LimitFlags = plan.limit_flags();
+    // SAFETY: job is open and info is a valid extended-limit structure.
+    if unsafe {
+        SetInformationJobObject(
+            job.raw(),
+            JobObjectExtendedLimitInformation,
+            &info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    } == 0
+    {
+        return Err(LaunchError::internal(format!(
+            "cannot configure job object: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let ui_flags = plan.ui_restriction_flags();
+    if ui_flags != 0 {
+        let restrictions = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+            UIRestrictionsClass: ui_flags,
+        };
+        // SAFETY: job is open and restrictions is a valid UI restriction structure.
+        if unsafe {
+            SetInformationJobObject(
+                job.raw(),
+                JobObjectBasicUIRestrictions,
+                &restrictions as *const JOBOBJECT_BASIC_UI_RESTRICTIONS as *const core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+            )
+        } == 0
+        {
+            return Err(LaunchError::internal(format!(
+                "cannot configure job UI restrictions: {}",
+                io::Error::last_os_error()
+            )));
+        }
+    }
+    Ok(job)
+}
+
+/// Creates the suspended process on the planned desktop, assigns it to the job, and resumes it.
+pub fn launch_launcher_only(plan: &LaunchPlan) -> Result<LaunchedProcess, LaunchError> {
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, PROCESS_INFORMATION,
+        ResumeThread, STARTUPINFOW,
+    };
+    if plan.launch_mode != LaunchMode::LauncherOnly {
+        return Err(LaunchError::policy(
+            "launcher-only execution requires a launcher-only plan",
+        ));
+    }
+    if plan.appcontainer_package_sid.is_some() || !plan.environment_overrides.is_empty() {
+        return Err(LaunchError::policy(
+            "launcher-only plan must not carry sandbox policy",
+        ));
+    }
+    if !Path::new(&plan.executable).is_file() {
+        return Err(LaunchError::policy(
+            "the configured executable does not exist",
+        ));
+    }
+    if plan.desktop_name != DEFAULT_DESKTOP {
+        return Err(LaunchError::policy(
+            "launcher-only applications must run on the default desktop",
+        ));
+    }
+    let token = requesting_user_token(plan.session_id, &plan.owner_sid)?;
+    let environment = token_environment_block(token.raw())?;
+    let job = match create_job(&plan.job) {
+        Ok(job) => job,
+        Err(error) => {
+            // SAFETY: environment came from CreateEnvironmentBlock.
+            unsafe {
+                windows_sys::Win32::System::Environment::DestroyEnvironmentBlock(environment);
+            }
+            return Err(error);
+        }
+    };
+
+    let executable_wide = crate::wide(&plan.executable);
+    let mut command_line = crate::wide(&format!("\"{}\"", plan.executable));
+    let mut desktop_wide = crate::wide(&plan.desktop_name);
+    let working_directory_wide = crate::wide(&plan.working_directory);
+    // SAFETY: STARTUPINFOW is a plain C struct; zeroed with cb set is documented.
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    startup.lpDesktop = desktop_wide.as_mut_ptr();
+    let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+    // SAFETY: token, strings, environment block, and out structure are valid for the call.
+    let created = unsafe {
+        CreateProcessAsUserW(
+            token.raw(),
+            executable_wide.as_ptr(),
+            command_line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            environment,
+            working_directory_wide.as_ptr(),
+            &startup,
+            &mut process_info,
+        )
+    };
+    let create_error = io::Error::last_os_error();
+    // SAFETY: environment block came from CreateEnvironmentBlock.
+    unsafe {
+        windows_sys::Win32::System::Environment::DestroyEnvironmentBlock(environment);
+    }
+    if created == 0 {
+        return Err(LaunchError::identity(format!(
+            "cannot start the application: {create_error}"
+        )));
+    }
+    let Some(process) = (unsafe { OwnedHandle::from_raw(process_info.hProcess) }) else {
+        return Err(LaunchError::internal("created process handle is invalid"));
+    };
+    let thread = unsafe { OwnedHandle::from_raw(process_info.hThread) };
+    // SAFETY: both handles are valid; process is suspended and not yet assigned to the job.
+    if unsafe { AssignProcessToJobObject(job.raw(), process.raw()) } == 0 {
+        let error = io::Error::last_os_error();
+        // SAFETY: terminating the suspended process leaves the host unchanged.
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), 1);
+        }
+        return Err(LaunchError::internal(format!(
+            "cannot assign process to job: {error}"
+        )));
+    }
+    let Some(thread) = thread else {
+        // SAFETY: process is open; fail closed on a missing thread handle.
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), 1);
+        }
+        return Err(LaunchError::internal("created thread handle is invalid"));
+    };
+    // SAFETY: thread handle is valid and the process is assigned to the job.
+    let resumed = unsafe { ResumeThread(thread.raw()) };
+    if resumed == u32::MAX {
+        let error = io::Error::last_os_error();
+        // SAFETY: process is open and still suspended/unstarted.
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), 1);
+        }
+        return Err(LaunchError::internal(format!(
+            "cannot resume the application process: {error}"
+        )));
+    }
+    drop(thread);
+    Ok(LaunchedProcess {
+        pid: process_info.dwProcessId,
+        job,
+        process,
+    })
+}
+
+pub fn launch_response_payload(instance: &crate::model::Instance) -> serde_json::Value {
+    json!({"instance": instance})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AppLockConfig, NetworkPolicy};
+
+    fn launcher_only_profile() -> Profile {
+        Profile {
+            id: "p1".into(),
+            name: "Notes".into(),
+            executable: r"C:\Tools\notes.exe".into(),
+            app_id: "notes.app".into(),
+            process_names: vec!["notes.exe".into()],
+            helper_rules: vec![],
+            launch_mode: LaunchMode::LauncherOnly,
+            identity_mode: None,
+            permitted_paths: vec![],
+            network_policy: NetworkPolicy::Allow,
+            network_endpoints: vec![],
+            applock: AppLockConfig::default(),
+            sandbox_guid: Some("guid-1".into()),
+            cleanup_required: false,
+        }
+    }
+
+    fn context() -> LaunchContext {
+        LaunchContext {
+            owner_sid: "S-1-5-21-1".into(),
+            session_id: 2,
+            user_profile: Some(r"C:\Users\owner".into()),
+            instance_id: "instance-1".into(),
+            instance_number: 1,
+            start_time: "2026-12-28T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn launcher_only_plan_uses_user_identity_and_default_desktop() {
+        let profile = launcher_only_profile();
+        let plan = plan_launch(&profile, &context()).unwrap();
+        assert_eq!(plan.launch_mode, LaunchMode::LauncherOnly);
+        assert_eq!(plan.identity_source, IdentitySource::RequestingUserToken);
+        assert_eq!(plan.identity_sid, "S-1-5-21-1");
+        assert_eq!(plan.identity_mode, None);
+        assert_eq!(plan.appcontainer_package_sid, None);
+        assert_eq!(plan.desktop_name, r"WinSta0\Default");
+        assert_eq!(plan.working_directory, r"C:\Users\owner");
+        assert!(plan.environment_overrides.is_empty());
+        assert_eq!(plan.session_id, 2);
+        assert_eq!(plan.applock_idle_timeout_ms, 0);
+        assert_eq!(plan.executable, r"C:\Tools\notes.exe");
+
+        // Default desktop is not a sandbox desktop.
+        assert!(!plan.desktop_name.starts_with("HuskSandbox-"));
+    }
+
+    #[test]
+    fn working_directory_falls_back_to_executable_directory() {
+        assert_eq!(
+            default_working_directory(r"C:\Tools\notes.exe", None).unwrap(),
+            r"C:\Tools"
+        );
+        assert_eq!(
+            default_working_directory(r"C:\Tools\notes.exe", Some("")).unwrap(),
+            r"C:\Tools"
+        );
+        // A relative profile path is ignored in favour of the executable directory.
+        assert_eq!(
+            default_working_directory(r"C:\Tools\notes.exe", Some("relative")).unwrap(),
+            r"C:\Tools"
+        );
+        assert!(default_working_directory("relative.exe", None).is_err());
+
+        let mut context = context();
+        context.user_profile = None;
+        let plan = plan_launch(&launcher_only_profile(), &context).unwrap();
+        assert_eq!(plan.working_directory, r"C:\Tools");
+    }
+
+    #[test]
+    fn job_plan_creates_kill_on_close_without_breakaway() {
+        let job = JobPlan::launcher_only();
+        assert!(job.kill_on_job_close);
+        assert!(!job.silent_breakaway_ok);
+        assert!(!job.ui_restrictions);
+        let flags = job.limit_flags();
+        assert_ne!(
+            flags & windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            0
+        );
+        assert_eq!(
+            flags & windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+            0
+        );
+        assert_eq!(job.ui_restriction_flags(), 0);
+
+        let isolated = JobPlan::isolated();
+        assert_ne!(isolated.ui_restriction_flags(), 0);
+    }
+
+    #[test]
+    fn launch_record_contains_r28_fields() {
+        let plan = plan_launch(&launcher_only_profile(), &context()).unwrap();
+        let record = build_launch_record(&plan, 4242);
+        assert_eq!(record.profile_id, "p1");
+        assert_eq!(record.owner_sid, "S-1-5-21-1");
+        assert_eq!(record.session_id, 2);
+        assert_eq!(record.pid, 4242);
+        assert!(!record.start_time.is_empty());
+        assert_eq!(record.launch_mode, LaunchMode::LauncherOnly);
+        assert_eq!(record.identity_mode, None);
+        assert_eq!(record.identity_sid.as_deref(), Some("S-1-5-21-1"));
+        assert_eq!(record.appcontainer_sid, None);
+        assert_eq!(record.desktop_name, r"WinSta0\Default");
+        assert_eq!(record.applock_idle_timeout_ms, 0);
+        assert_eq!(record.state, InstanceState::Running);
+
+        // The JSON form carries every field.
+        let value = serde_json::to_value(&record).unwrap();
+        for field in [
+            "profile_id",
+            "owner_sid",
+            "session_id",
+            "pid",
+            "start_time",
+            "launch_mode",
+            "identity_mode",
+            "applock_idle_timeout_ms",
+        ] {
+            assert!(
+                value.get(field).is_some(),
+                "missing launch record field {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminate_tree_decisions_graceful_then_forced() {
+        assert_eq!(
+            terminate_tree_decision(0, false, 0),
+            TerminationDecision::AlreadyStopped
+        );
+        assert_eq!(
+            terminate_tree_decision(1, false, 0),
+            TerminationDecision::CloseWindows
+        );
+        assert_eq!(
+            terminate_tree_decision(1, true, 0),
+            TerminationDecision::Wait
+        );
+        assert_eq!(
+            terminate_tree_decision(3, true, GRACEFUL_TERMINATE_TIMEOUT_MS - 1),
+            TerminationDecision::Wait
+        );
+        assert_eq!(
+            terminate_tree_decision(3, true, GRACEFUL_TERMINATE_TIMEOUT_MS),
+            TerminationDecision::TerminateJob
+        );
+        assert_eq!(
+            terminate_tree_decision(3, true, GRACEFUL_TERMINATE_TIMEOUT_MS + 500),
+            TerminationDecision::TerminateJob
+        );
+    }
+
+    #[test]
+    fn isolated_launch_never_falls_back_to_launcher_only() {
+        let mut profile = launcher_only_profile();
+        profile.launch_mode = LaunchMode::Isolated;
+        profile.identity_mode = Some(IdentityMode::ExistingUser);
+        let error = plan_launch(&profile, &context()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PolicyFailed);
+        assert!(error.message.contains("isolated"));
+    }
+
+    #[test]
+    fn invalid_profile_is_rejected_before_launch() {
+        let mut profile = launcher_only_profile();
+        profile.executable = "relative.exe".into();
+        let error = plan_launch(&profile, &context()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Invalid);
+    }
+
+    #[test]
+    fn environment_block_value_reader() {
+        let block: Vec<u16> = "USERPROFILE=C:\\Users\\owner\0HOME=C:\\Users\\owner\0\0"
+            .encode_utf16()
+            .collect();
+        let value =
+            read_environment_value(block.as_ptr() as *const core::ffi::c_void, "USERPROFILE");
+        assert_eq!(value.as_deref(), Some(r"C:\Users\owner"));
+        assert_eq!(
+            read_environment_value(block.as_ptr() as *const core::ffi::c_void, "MISSING"),
+            None
+        );
+    }
+}

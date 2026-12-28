@@ -2,6 +2,7 @@ pub mod audit;
 pub mod auth;
 pub mod config;
 pub mod ipc;
+pub mod launcher;
 pub mod model;
 pub mod service;
 pub mod session;

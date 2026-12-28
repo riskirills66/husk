@@ -1,0 +1,1622 @@
+use std::collections::HashMap;
+use std::fmt;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+use crate::audit::{AuditEvent, AuditEventKind, AuditLog};
+use crate::auth::{self, AuthError, AuthPurpose, RateLimiter};
+use crate::config::{ConfigError, Store};
+use crate::ipc::{ErrorCode, Request, Response};
+use crate::model::{Config, Instance};
+use crate::session;
+
+pub const UI_PIPE_NAME: &str = r"\\.\pipe\husk-ui";
+pub const SERVICE_NAME: &str = "huskd";
+pub const SERVICE_DISPLAY_NAME: &str = "Husk Sandbox Launcher";
+pub const GRANT_TTL_MS: u64 = 5 * 60 * 1000;
+
+/// Error codes returned through the IPC envelope.
+#[derive(Debug, Clone)]
+pub struct ServiceError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl ServiceError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Internal, message)
+    }
+
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Invalid, message)
+    }
+
+    pub fn auth_required(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::AuthRequired, message)
+    }
+}
+
+impl fmt::Display for ServiceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ServiceError {}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Identity facts gathered from the connecting process token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientIdentity {
+    pub user_sid: String,
+    pub is_appcontainer: bool,
+    pub image_path: String,
+    pub session_id: u32,
+}
+
+/// Only the designated owner SID, a non-AppContainer token, and the installed UI image may use
+/// the management pipe.
+pub fn authorize_client(owner_sid: &str, client: &ClientIdentity) -> Result<(), ServiceError> {
+    if client.is_appcontainer {
+        return Err(ServiceError::new(
+            ErrorCode::PolicyFailed,
+            "AppContainer clients cannot use the management pipe",
+        ));
+    }
+    if owner_sid.trim().is_empty() || client.user_sid != owner_sid {
+        return Err(ServiceError::auth_required(
+            "client is not the designated owner",
+        ));
+    }
+    if !is_ui_image(&client.image_path) {
+        return Err(ServiceError::new(
+            ErrorCode::PolicyFailed,
+            "client image is not the installed husk UI",
+        ));
+    }
+    Ok(())
+}
+
+fn is_ui_image(image_path: &str) -> bool {
+    let trimmed = image_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.is_absolute() {
+        return false;
+    }
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.eq_ignore_ascii_case("husk.exe"))
+        .unwrap_or(false)
+}
+
+/// Validates a string SID before it is interpolated into SDDL.
+pub fn validate_sid(sid: &str) -> Result<(), ServiceError> {
+    let Some(rest) = sid.strip_prefix("S-1-") else {
+        return Err(ServiceError::invalid("owner SID is not valid"));
+    };
+    if rest.is_empty()
+        || sid.len() > 184
+        || !rest
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '-')
+    {
+        return Err(ServiceError::invalid("owner SID is not valid"));
+    }
+    Ok(())
+}
+
+/// Pipe DACL: deny AppContainer SIDs first, then allow SYSTEM, Administrators, and the owner.
+pub fn pipe_sddl(owner_sid: &str) -> Result<String, ServiceError> {
+    validate_sid(owner_sid)?;
+    Ok(format!(
+        "D:PAI(D;;GA;;;S-1-15-2-1)(D;;GA;;;S-1-15-2-2)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{owner_sid})"
+    ))
+}
+
+/// Connection-bound management grant table; grants last five minutes and end on disconnect.
+#[derive(Debug, Default, Clone)]
+pub struct GrantTable {
+    grants: HashMap<u64, u64>,
+}
+
+impl GrantTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn grant(&mut self, connection_id: u64, now_ms: u64) -> u64 {
+        let expires_at = now_ms.saturating_add(GRANT_TTL_MS);
+        self.grants.insert(connection_id, expires_at);
+        expires_at
+    }
+
+    pub fn check(&mut self, connection_id: u64, now_ms: u64) -> Result<(), ServiceError> {
+        match self.grants.get(&connection_id).copied() {
+            Some(expires_at) if now_ms < expires_at => Ok(()),
+            Some(_) => {
+                self.grants.remove(&connection_id);
+                Err(ServiceError::auth_required(
+                    "sandbox administrator authentication has expired",
+                ))
+            }
+            None => Err(ServiceError::auth_required(
+                "sandbox administrator authentication is required",
+            )),
+        }
+    }
+
+    pub fn revoke(&mut self, connection_id: u64) {
+        self.grants.remove(&connection_id);
+    }
+
+    pub fn revoke_all(&mut self) {
+        self.grants.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.grants.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.grants.is_empty()
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct PipeStream {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+unsafe impl Send for PipeStream {}
+
+#[cfg(windows)]
+impl PipeStream {
+    fn from_handle(handle: windows_sys::Win32::Foundation::HANDLE) -> Self {
+        Self { handle }
+    }
+
+    pub fn handle(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.handle
+    }
+}
+
+#[cfg(windows)]
+impl Read for PipeStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
+        use windows_sys::Win32::Storage::FileSystem::ReadFile;
+        let mut read: u32 = 0;
+        // SAFETY: buf is valid for buf.len() bytes and read points to a valid u32.
+        let ok = unsafe {
+            ReadFile(
+                self.handle,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+                return Ok(0);
+            }
+            return Err(error);
+        }
+        Ok(read as usize)
+    }
+}
+
+#[cfg(windows)]
+impl Write for PipeStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        use windows_sys::Win32::Storage::FileSystem::WriteFile;
+        let mut written: u32 = 0;
+        // SAFETY: buf is valid for buf.len() bytes and written points to a valid u32.
+        let ok = unsafe {
+            WriteFile(
+                self.handle,
+                buf.as_ptr(),
+                buf.len() as u32,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(written as usize)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PipeStream {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        // SAFETY: the handle is owned by this stream and closed once.
+        unsafe {
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn create_pipe_with_sddl(name: &str, sddl: &str) -> io::Result<PipeStream> {
+    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::System::Pipes::{
+        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+        PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: sddl is a NUL-terminated UTF-16 string and descriptor is an out pointer.
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            crate::wide(sddl).as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if converted == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    // SAFETY: pipe name and security descriptor are valid for the duration of the call.
+    let handle = unsafe {
+        CreateNamedPipeW(
+            crate::wide(name).as_ptr(),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            65_536,
+            65_536,
+            0,
+            &attributes,
+        )
+    };
+    // SAFETY: descriptor came from ConvertStringSecurityDescriptorToSecurityDescriptorW.
+    unsafe {
+        LocalFree(descriptor);
+    }
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(PipeStream::from_handle(handle))
+}
+
+#[cfg(windows)]
+pub fn accept_pipe(pipe: &PipeStream) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED;
+    use windows_sys::Win32::System::Pipes::ConnectNamedPipe;
+    // SAFETY: the handle is an open pipe instance; blocking connect uses no OVERLAPPED.
+    let ok = unsafe { ConnectNamedPipe(pipe.handle, std::ptr::null_mut()) };
+    if ok != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32) {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(windows)]
+pub fn connect_pipe(name: &str) -> io::Result<PipeStream> {
+    use windows_sys::Win32::Foundation::{
+        ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
+    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+    let wide_name = crate::wide(name);
+    for _ in 0..50 {
+        // SAFETY: name is NUL-terminated UTF-16; null attributes/template are valid.
+        let handle = unsafe {
+            CreateFileW(
+                wide_name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE {
+            return Ok(PipeStream::from_handle(handle));
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) {
+            return Err(error);
+        }
+        // SAFETY: WaitNamedPipeW takes a valid NUL-terminated pipe name.
+        unsafe {
+            WaitNamedPipeW(wide_name.as_ptr(), 200);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "timed out connecting to named pipe",
+    ))
+}
+
+#[cfg(windows)]
+fn wide_ptr_to_string(pointer: *const u16) -> String {
+    if pointer.is_null() {
+        return String::new();
+    }
+    let mut length = 0usize;
+    // SAFETY: the pointer is a NUL-terminated UTF-16 string returned by Win32.
+    unsafe {
+        while *pointer.add(length) != 0 {
+            length += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(pointer, length))
+    }
+}
+
+#[cfg(windows)]
+pub fn query_client_identity(pipe: &PipeStream) -> Result<ClientIdentity, ServiceError> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenIsAppContainer, TokenSessionId,
+        TokenUser,
+    };
+    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+
+    let mut pid: u32 = 0;
+    // SAFETY: pipe is an open pipe handle and pid is a valid out pointer.
+    if unsafe { GetNamedPipeClientProcessId(pipe.handle, &mut pid) } == 0 {
+        return Err(ServiceError::new(
+            ErrorCode::PolicyFailed,
+            "cannot identify pipe client process",
+        ));
+    }
+    // SAFETY: OpenProcess with query rights on the reported client PID.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Err(ServiceError::new(
+            ErrorCode::PolicyFailed,
+            "cannot open pipe client process",
+        ));
+    }
+    let result = (|| -> Result<ClientIdentity, ServiceError> {
+        let mut image_buffer = [0u16; 1024];
+        let mut image_size = image_buffer.len() as u32;
+        // SAFETY: image_buffer is writable for image_size UTF-16 units.
+        if unsafe {
+            QueryFullProcessImageNameW(process, 0, image_buffer.as_mut_ptr(), &mut image_size)
+        } == 0
+        {
+            return Err(ServiceError::new(
+                ErrorCode::PolicyFailed,
+                "cannot read pipe client image path",
+            ));
+        }
+        let image_path = String::from_utf16_lossy(&image_buffer[..image_size as usize]);
+
+        let mut token = std::ptr::null_mut();
+        // SAFETY: process is open and token is an out pointer.
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+            return Err(ServiceError::new(
+                ErrorCode::PolicyFailed,
+                "cannot open pipe client token",
+            ));
+        }
+        let token_result = (|| -> Result<ClientIdentity, ServiceError> {
+            let mut needed: u32 = 0;
+            // First call sizes the TOKEN_USER buffer.
+            // SAFETY: null buffer with zero length is the documented sizing call.
+            unsafe {
+                GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+            }
+            if needed == 0 {
+                return Err(ServiceError::new(
+                    ErrorCode::PolicyFailed,
+                    "cannot size pipe client token user",
+                ));
+            }
+            let mut buffer = vec![0u8; needed as usize];
+            // SAFETY: buffer is aligned enough for TOKEN_USER (Vec<u8> from allocator is
+            // suitably aligned for u32/usize on Windows) and needed bytes long.
+            if unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    buffer.as_mut_ptr() as *mut core::ffi::c_void,
+                    needed,
+                    &mut needed,
+                )
+            } == 0
+            {
+                return Err(ServiceError::new(
+                    ErrorCode::PolicyFailed,
+                    "cannot read pipe client token user",
+                ));
+            }
+            // SAFETY: buffer holds a TOKEN_USER whose Sid pointer is valid inside buffer.
+            let token_user: TOKEN_USER =
+                unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const TOKEN_USER) };
+            let mut sid_string: windows_sys::core::PWSTR = std::ptr::null_mut();
+            // SAFETY: token_user.User.Sid is a valid SID from GetTokenInformation.
+            if unsafe {
+                windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW(
+                    token_user.User.Sid,
+                    &mut sid_string,
+                )
+            } == 0
+            {
+                return Err(ServiceError::new(
+                    ErrorCode::PolicyFailed,
+                    "cannot format pipe client SID",
+                ));
+            }
+            let user_sid = wide_ptr_to_string(sid_string);
+            // SAFETY: sid_string was allocated by ConvertSidToStringSidW with LocalAlloc.
+            unsafe {
+                LocalFree(sid_string as *mut core::ffi::c_void);
+            }
+
+            let mut is_appcontainer: u32 = 1;
+            let mut returned: u32 = 0;
+            // SAFETY: token is open; buffer is a 4-byte u32 for TokenIsAppContainer.
+            if unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenIsAppContainer,
+                    &mut is_appcontainer as *mut u32 as *mut core::ffi::c_void,
+                    std::mem::size_of::<u32>() as u32,
+                    &mut returned,
+                )
+            } == 0
+            {
+                // Fail closed if the token cannot be classified.
+                is_appcontainer = 1;
+            }
+
+            let mut session_id: u32 = u32::MAX;
+            let mut returned: u32 = 0;
+            // SAFETY: token is open; buffer is a 4-byte u32 for TokenSessionId.
+            if unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenSessionId,
+                    &mut session_id as *mut u32 as *mut core::ffi::c_void,
+                    std::mem::size_of::<u32>() as u32,
+                    &mut returned,
+                )
+            } == 0
+            {
+                return Err(ServiceError::new(
+                    ErrorCode::PolicyFailed,
+                    "cannot read pipe client session",
+                ));
+            }
+            Ok(ClientIdentity {
+                user_sid,
+                is_appcontainer: is_appcontainer != 0,
+                image_path,
+                session_id,
+            })
+        })();
+        // SAFETY: token was opened above and closed once.
+        unsafe {
+            CloseHandle(token);
+        }
+        token_result
+    })();
+    // SAFETY: process was opened above and closed once.
+    unsafe {
+        CloseHandle(process);
+    }
+    result
+}
+
+/// Shared in-memory service state.
+pub struct ServiceCore {
+    pub owner_sid: String,
+    pub store: Store,
+    pub audit: AuditLog,
+    pub limiter: RateLimiter,
+    pub grants: GrantTable,
+    pub config: Config,
+    pub instances: Vec<Instance>,
+    #[cfg(windows)]
+    pub session_hosts: HashMap<u32, PipeStream>,
+    session_nonces: HashMap<u32, String>,
+}
+
+impl ServiceCore {
+    pub fn new(owner_sid: String, store: Store) -> Result<Self, ServiceError> {
+        store.ensure_layout().map_err(|error| {
+            ServiceError::internal(format!("cannot create store layout: {error}"))
+        })?;
+        let config = match store.load_config() {
+            Ok(config) => config,
+            Err(ConfigError::Missing(_)) => {
+                let config = Config::new(owner_sid.clone());
+                store
+                    .save_config(&config)
+                    .map_err(|error| ServiceError::internal(error.to_string()))?;
+                config
+            }
+            Err(ConfigError::UnsupportedSchema(version)) => {
+                return Err(ServiceError::new(
+                    ErrorCode::PolicyFailed,
+                    format!("unsupported config schema version {version}"),
+                ));
+            }
+            Err(error) => return Err(ServiceError::internal(error.to_string())),
+        };
+        let instances = Self::load_instances(&store)?;
+        let audit = AuditLog::new(store.audit_path());
+        Ok(Self {
+            owner_sid,
+            store,
+            audit,
+            limiter: RateLimiter::new(),
+            grants: GrantTable::new(),
+            config,
+            instances,
+            #[cfg(windows)]
+            session_hosts: HashMap::new(),
+            session_nonces: HashMap::new(),
+        })
+    }
+
+    fn load_instances(store: &Store) -> Result<Vec<Instance>, ServiceError> {
+        let path = store.instances_path();
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        store
+            .load_json(&path)
+            .map_err(|error| ServiceError::internal(error.to_string()))
+    }
+
+    pub fn record_audit(&self, event: AuditEvent) -> Result<(), ServiceError> {
+        self.audit.append(&event).map_err(|error| {
+            ServiceError::new(
+                ErrorCode::AuditUnavailable,
+                format!("audit log unavailable: {error}"),
+            )
+        })
+    }
+
+    pub fn actor(&self) -> &str {
+        &self.owner_sid
+    }
+
+    pub fn register_session_nonce(&mut self, session_id: u32, nonce: String) {
+        self.session_nonces.insert(session_id, nonce);
+    }
+
+    pub fn verify_session_nonce(&self, session_id: u32, nonce: &str) -> bool {
+        self.session_nonces
+            .get(&session_id)
+            .map(|expected| session::verify_nonce(expected, nonce))
+            .unwrap_or(false)
+    }
+
+    pub fn handle_request(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        match request.method.as_str() {
+            "hello" => self.handle_hello(request),
+            "list" => self.handle_list(request),
+            "setup_password" => self.handle_setup_password(request),
+            "authenticate" => self.handle_authenticate(connection_id, request, now_ms),
+            "change_password" => self.handle_change_password(connection_id, request, now_ms),
+            other => Response::error(
+                request.id,
+                ErrorCode::Invalid,
+                format!("unknown method: {other}"),
+            ),
+        }
+    }
+
+    fn error_response(id: u64, error: ServiceError) -> Response {
+        Response::error(id, error.code, error.message)
+    }
+
+    fn rate_limited_error(id: u64, remaining_seconds: u64) -> Response {
+        Response::error(
+            id,
+            ErrorCode::RateLimited,
+            format!("Too many attempts. Try again in {remaining_seconds} seconds."),
+        )
+    }
+
+    fn handle_hello(&self, request: &Request) -> Response {
+        let protocol = request.params.get("protocol").and_then(Value::as_u64);
+        if protocol != Some(crate::PROTOCOL_VERSION as u64) {
+            return Response::error(
+                request.id,
+                ErrorCode::Invalid,
+                format!(
+                    "unsupported protocol version; expected {}",
+                    crate::PROTOCOL_VERSION
+                ),
+            );
+        }
+        Response::ok(
+            request.id,
+            json!({
+                "owner": self.owner_sid,
+                "has_password": self.store.auth_path().is_file(),
+                "profiles": self.config.profiles,
+                "instances": self.instances,
+            }),
+        )
+    }
+
+    fn handle_list(&self, request: &Request) -> Response {
+        Response::ok(
+            request.id,
+            json!({
+                "profiles": self.config.profiles,
+                "instances": self.instances,
+            }),
+        )
+    }
+
+    fn handle_setup_password(&mut self, request: &Request) -> Response {
+        let Some(password) = request.params.get("password").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "password is required");
+        };
+        if self.store.auth_path().exists() {
+            return Response::error(
+                request.id,
+                ErrorCode::Conflict,
+                "sandbox administrator password is already configured",
+            );
+        }
+        if let Err(error) = auth::setup_password(&self.store, password) {
+            return match error {
+                AuthError::InvalidPassword(message) => {
+                    Response::error(request.id, ErrorCode::Invalid, message)
+                }
+                AuthError::AlreadyConfigured => Response::error(
+                    request.id,
+                    ErrorCode::Conflict,
+                    "sandbox administrator password is already configured",
+                ),
+                other => Response::error(request.id, ErrorCode::Internal, other.to_string()),
+            };
+        }
+        let event = AuditEvent::new(AuditEventKind::AuthSuccess, self.actor(), "ok")
+            .detail("sandbox administrator password set up");
+        if let Err(error) = self.record_audit(event) {
+            return Self::error_response(request.id, error);
+        }
+        Response::ok(request.id, json!({"ok": true}))
+    }
+
+    fn handle_authenticate(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        if let Err(remaining) = self.limiter.check(AuthPurpose::Management, now_ms) {
+            let event = AuditEvent::new(AuditEventKind::AuthFailure, self.actor(), "rate_limited")
+                .detail("authentication attempt during cooldown");
+            if let Err(error) = self.record_audit(event) {
+                return Self::error_response(request.id, error);
+            }
+            return Self::rate_limited_error(request.id, remaining);
+        }
+        let Some(password) = request.params.get("password").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "password is required");
+        };
+        match auth::verify_stored_password(&self.store, password) {
+            Ok(true) => {
+                self.limiter.record_success(AuthPurpose::Management);
+                let expires_at = self.grants.grant(connection_id, now_ms);
+                let event = AuditEvent::new(AuditEventKind::AuthSuccess, self.actor(), "ok")
+                    .detail("management authentication succeeded");
+                if let Err(error) = self.record_audit(event) {
+                    return Self::error_response(request.id, error);
+                }
+                Response::ok(request.id, json!({"grant_expires_at": expires_at}))
+            }
+            Ok(false) => {
+                let cooldown = self.limiter.record_failure(AuthPurpose::Management, now_ms);
+                let event = AuditEvent::new(AuditEventKind::AuthFailure, self.actor(), "failed")
+                    .detail("management authentication failed");
+                if let Err(error) = self.record_audit(event) {
+                    return Self::error_response(request.id, error);
+                }
+                match cooldown {
+                    Err(remaining) => Self::rate_limited_error(request.id, remaining),
+                    Ok(()) => Response::error(
+                        request.id,
+                        ErrorCode::AuthFailed,
+                        "Sandbox administrator password is incorrect.",
+                    ),
+                }
+            }
+            Err(AuthError::NoPasswordConfigured) => Response::error(
+                request.id,
+                ErrorCode::Conflict,
+                "sandbox administrator password is not configured",
+            ),
+            Err(error) => Response::error(request.id, ErrorCode::Internal, error.to_string()),
+        }
+    }
+
+    fn handle_change_password(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        let Some(current) = request.params.get("current").and_then(Value::as_str) else {
+            return Response::error(
+                request.id,
+                ErrorCode::Invalid,
+                "current password is required",
+            );
+        };
+        let Some(new_password) = request.params.get("new").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "new password is required");
+        };
+        if let Err(remaining) = self.limiter.check(AuthPurpose::Management, now_ms) {
+            let event = AuditEvent::new(AuditEventKind::AuthFailure, self.actor(), "rate_limited")
+                .detail("password change during cooldown");
+            if let Err(error) = self.record_audit(event) {
+                return Self::error_response(request.id, error);
+            }
+            return Self::rate_limited_error(request.id, remaining);
+        }
+        match auth::change_password(&self.store, current, new_password) {
+            Ok(()) => {
+                self.limiter.record_success(AuthPurpose::Management);
+                let event = AuditEvent::new(AuditEventKind::AuthSuccess, self.actor(), "ok")
+                    .detail("sandbox administrator password changed");
+                if let Err(error) = self.record_audit(event) {
+                    return Self::error_response(request.id, error);
+                }
+                Response::ok(request.id, json!({"ok": true}))
+            }
+            Err(AuthError::WrongPassword) => {
+                let cooldown = self.limiter.record_failure(AuthPurpose::Management, now_ms);
+                let event = AuditEvent::new(AuditEventKind::AuthFailure, self.actor(), "failed")
+                    .detail("password change rejected: current password incorrect");
+                if let Err(error) = self.record_audit(event) {
+                    return Self::error_response(request.id, error);
+                }
+                match cooldown {
+                    Err(remaining) => Self::rate_limited_error(request.id, remaining),
+                    Ok(()) => Response::error(
+                        request.id,
+                        ErrorCode::AuthFailed,
+                        "Current password is incorrect.",
+                    ),
+                }
+            }
+            Err(AuthError::InvalidPassword(message)) => {
+                Response::error(request.id, ErrorCode::Invalid, message)
+            }
+            Err(AuthError::NoPasswordConfigured) => Response::error(
+                request.id,
+                ErrorCode::Conflict,
+                "sandbox administrator password is not configured",
+            ),
+            Err(error) => Response::error(request.id, ErrorCode::Internal, error.to_string()),
+        }
+    }
+
+    /// Writes launch history records atomically via the shared store.
+    pub fn save_instances(&self) -> Result<(), ServiceError> {
+        self.store
+            .save_json(&self.store.instances_path(), &self.instances)
+            .map_err(|error| ServiceError::internal(error.to_string()))
+    }
+
+    pub fn append_history(&self, instance: &Instance) -> Result<(), ServiceError> {
+        let path = self.store.history_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| ServiceError::internal(error.to_string()))?;
+        }
+        let mut line = serde_json::to_vec(&instance.record)
+            .map_err(|error| ServiceError::internal(error.to_string()))?;
+        line.push(b'\n');
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| ServiceError::internal(error.to_string()))?;
+        file.write_all(&line)
+            .map_err(|error| ServiceError::internal(error.to_string()))?;
+        file.sync_data()
+            .map_err(|error| ServiceError::internal(error.to_string()))
+    }
+}
+
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn handle_connection(mut stream: PipeStream, connection_id: u64, core: Arc<Mutex<ServiceCore>>) {
+    loop {
+        match crate::ipc::read_frame::<_, Request>(&mut stream) {
+            Ok(Some(request)) => {
+                let response = {
+                    let Ok(mut guard) = core.lock() else {
+                        let response = Response::error(
+                            request.id,
+                            ErrorCode::Internal,
+                            "service lock poisoned",
+                        );
+                        let _ = crate::ipc::write_frame(&mut stream, &response);
+                        break;
+                    };
+                    guard.handle_request(connection_id, &request, now_ms())
+                };
+                if crate::ipc::write_frame(&mut stream, &response).is_err() {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    // Grants are connection-bound and end on disconnect.
+    if let Ok(mut guard) = core.lock() {
+        guard.grants.revoke(connection_id);
+    }
+}
+
+#[cfg(windows)]
+pub fn run_ui_pipe_server(core: Arc<Mutex<ServiceCore>>, owner_sid: String) -> io::Result<()> {
+    let sddl = pipe_sddl(&owner_sid)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.message))?;
+    loop {
+        let pipe = create_pipe_with_sddl(UI_PIPE_NAME, &sddl)?;
+        if let Err(error) = accept_pipe(&pipe) {
+            eprintln!("husk service: accept failed: {error}");
+            continue;
+        }
+        let identity = match query_client_identity(&pipe) {
+            Ok(identity) => identity,
+            Err(error) => {
+                let event = AuditEvent::new(AuditEventKind::AuthFailure, "system", "rejected")
+                    .detail(error.message.clone());
+                if let Ok(guard) = core.lock() {
+                    let _ = guard.record_audit(event);
+                }
+                continue;
+            }
+        };
+        if let Err(error) = authorize_client(&owner_sid, &identity) {
+            let event =
+                AuditEvent::new(AuditEventKind::AuthFailure, "system", "rejected").detail(format!(
+                    "management pipe client rejected: {} (sid={}, image={})",
+                    error.message, identity.user_sid, identity.image_path
+                ));
+            if let Ok(guard) = core.lock() {
+                let _ = guard.record_audit(event);
+            }
+            continue;
+        }
+        let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
+        let core = Arc::clone(&core);
+        std::thread::spawn(move || handle_connection(pipe, connection_id, core));
+    }
+}
+
+/// Creates the internal pipe and starts the session host for one interactive session.
+#[cfg(windows)]
+pub fn start_session_host(
+    session_id: u32,
+    core: Arc<Mutex<ServiceCore>>,
+) -> Result<(), ServiceError> {
+    let owner_sid = core
+        .lock()
+        .map_err(|_| ServiceError::internal("service lock poisoned"))?
+        .owner_sid
+        .clone();
+    let nonce = session::generate_nonce().map_err(ServiceError::internal)?;
+    let pipe_name = session::session_pipe_name(session_id, &nonce);
+    let sddl = pipe_sddl(&owner_sid)?;
+    let pipe = create_pipe_with_sddl(&pipe_name, &sddl)
+        .map_err(|error| ServiceError::internal(format!("cannot create session pipe: {error}")))?;
+    {
+        let mut guard = core
+            .lock()
+            .map_err(|_| ServiceError::internal("service lock poisoned"))?;
+        guard.register_session_nonce(session_id, nonce.clone());
+    }
+    let expected_nonce = nonce.clone();
+    let accept_core = Arc::clone(&core);
+    std::thread::spawn(move || {
+        if let Err(error) = accept_pipe(&pipe) {
+            eprintln!("husk service: session pipe accept failed: {error}");
+            return;
+        }
+        let mut stream = pipe;
+        match crate::ipc::read_frame::<_, Request>(&mut stream) {
+            Ok(Some(request)) => {
+                if let Err(message) = session::verify_handshake(&expected_nonce, &request) {
+                    let _ = crate::ipc::write_frame(
+                        &mut stream,
+                        &Response::error(request.id, ErrorCode::AuthFailed, message),
+                    );
+                    return;
+                }
+                if crate::ipc::write_frame(
+                    &mut stream,
+                    &Response::ok(request.id, json!({"ok": true, "session_id": session_id})),
+                )
+                .is_err()
+                {
+                    return;
+                }
+            }
+            _ => return,
+        }
+        if let Ok(mut guard) = accept_core.lock() {
+            guard.session_hosts.insert(session_id, stream);
+        }
+    });
+    session::spawn_session_host(session_id, &pipe_name, &nonce).map_err(ServiceError::internal)
+}
+
+/// Called on service startup and after crash recovery.
+#[cfg(windows)]
+pub fn start_session_hosts(core: Arc<Mutex<ServiceCore>>) {
+    for session_id in session::active_session_ids() {
+        if let Err(error) = start_session_host(session_id, Arc::clone(&core)) {
+            eprintln!("husk service: cannot start session host for session {session_id}: {error}");
+        }
+    }
+}
+
+// ---------- SCM service installation and lifecycle ----------
+
+#[cfg(windows)]
+mod scm {
+    use super::*;
+    use std::sync::atomic::AtomicPtr;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SERVICE_EXISTS};
+    use windows_sys::Win32::System::Services::{
+        ChangeServiceConfig2W, ChangeServiceConfigW, CreateServiceW, DeleteService, OpenSCManagerW,
+        OpenServiceW, RegisterServiceCtrlHandlerExW, SC_ACTION, SC_ACTION_RESTART,
+        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
+        SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+        SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW, SERVICE_RUNNING, SERVICE_START_PENDING,
+        SERVICE_STATUS, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+        SetServiceStatus, StartServiceCtrlDispatcherW,
+    };
+
+    static STATUS_HANDLE: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+    fn report_status(state: u32, controls: u32, exit_code: u32) {
+        let handle = STATUS_HANDLE.load(Ordering::SeqCst);
+        if handle.is_null() {
+            return;
+        }
+        let status = SERVICE_STATUS {
+            dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+            dwCurrentState: state,
+            dwControlsAccepted: controls,
+            dwWin32ExitCode: exit_code,
+            dwServiceSpecificExitCode: 0,
+            dwCheckPoint: 0,
+            dwWaitHint: 0,
+        };
+        // SAFETY: handle was returned by RegisterServiceCtrlHandlerExW.
+        unsafe {
+            SetServiceStatus(handle, &status);
+        }
+    }
+
+    unsafe extern "system" fn control_handler(
+        control: u32,
+        _event_type: u32,
+        _event_data: *mut core::ffi::c_void,
+        _context: *mut core::ffi::c_void,
+    ) -> u32 {
+        match control {
+            SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                report_status(SERVICE_STOPPED, 0, 0);
+                // shortcut: SCM stop exits after reporting stopped; replace with a stop event
+                // when graceful sandbox cleanup lands.
+                std::process::exit(0);
+            }
+            windows_sys::Win32::System::Services::SERVICE_CONTROL_INTERROGATE => {
+                let handle = STATUS_HANDLE.load(Ordering::SeqCst);
+                if !handle.is_null() {
+                    let status = SERVICE_STATUS {
+                        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+                        dwCurrentState: SERVICE_RUNNING,
+                        dwControlsAccepted: SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+                        dwWin32ExitCode: 0,
+                        dwServiceSpecificExitCode: 0,
+                        dwCheckPoint: 0,
+                        dwWaitHint: 0,
+                    };
+                    // SAFETY: handle is the registered service status handle.
+                    unsafe {
+                        SetServiceStatus(handle, &status);
+                    }
+                }
+            }
+            _ => {}
+        }
+        0
+    }
+
+    unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core::PWSTR) {
+        let name = crate::wide(SERVICE_NAME);
+        // SAFETY: name is a live NUL-terminated UTF-16 string.
+        let handle = unsafe {
+            RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(control_handler), std::ptr::null())
+        };
+        if handle.is_null() {
+            return;
+        }
+        STATUS_HANDLE.store(handle, Ordering::SeqCst);
+        report_status(SERVICE_START_PENDING, 0, 0);
+
+        let store = Store::open_default();
+        let owner_sid = match store.load_config() {
+            Ok(config) => config.owner_sid,
+            Err(error) => {
+                eprintln!("husk service: cannot load config: {error}");
+                report_status(SERVICE_STOPPED, 0, 1);
+                return;
+            }
+        };
+        let core = match ServiceCore::new(owner_sid.clone(), store) {
+            Ok(core) => Arc::new(Mutex::new(core)),
+            Err(error) => {
+                eprintln!("husk service: cannot initialize: {error}");
+                report_status(SERVICE_STOPPED, 0, 1);
+                return;
+            }
+        };
+        start_session_hosts(Arc::clone(&core));
+        report_status(
+            SERVICE_RUNNING,
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+            0,
+        );
+        if let Err(error) = run_ui_pipe_server(core, owner_sid) {
+            eprintln!("husk service: pipe server failed: {error}");
+            report_status(SERVICE_STOPPED, 0, 1);
+        }
+    }
+
+    pub fn install(owner_sid: &str) -> Result<(), String> {
+        validate_sid(owner_sid).map_err(|error| error.message)?;
+        let store = Store::open_default();
+        store
+            .ensure_layout()
+            .map_err(|error| format!("cannot create store layout: {error}"))?;
+        let mut config = match store.load_config() {
+            Ok(config) => config,
+            Err(ConfigError::Missing(_)) => Config::new(owner_sid.to_string()),
+            Err(error) => return Err(error.to_string()),
+        };
+        config.owner_sid = owner_sid.to_string();
+        store
+            .save_config(&config)
+            .map_err(|error| format!("cannot save config: {error}"))?;
+
+        let exe = std::env::current_exe().map_err(|error| format!("current exe: {error}"))?;
+        let binary_path = format!("\"{}\"", exe.display());
+        let wide_name = crate::wide(SERVICE_NAME);
+        let wide_display = crate::wide(SERVICE_DISPLAY_NAME);
+        let wide_binary = crate::wide(&binary_path);
+        // SAFETY: null machine/database selects the local SCM.
+        let manager = unsafe {
+            OpenSCManagerW(
+                std::ptr::null(),
+                std::ptr::null(),
+                windows_sys::Win32::System::Services::SC_MANAGER_CONNECT
+                    | windows_sys::Win32::System::Services::SC_MANAGER_CREATE_SERVICE,
+            )
+        };
+        if manager.is_null() {
+            return Err(format!(
+                "cannot open service manager: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: all pointers reference NUL-terminated UTF-16 strings or null.
+        let mut service = unsafe {
+            CreateServiceW(
+                manager,
+                wide_name.as_ptr(),
+                wide_display.as_ptr(),
+                SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                wide_binary.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        if service.is_null() {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_SERVICE_EXISTS as i32) {
+                // SAFETY: manager and name are valid; update the existing service path.
+                service = unsafe { OpenServiceW(manager, wide_name.as_ptr(), SERVICE_ALL_ACCESS) };
+                if service.is_null() {
+                    // SAFETY: manager is open.
+                    unsafe {
+                        CloseHandle(manager);
+                    }
+                    return Err(format!(
+                        "cannot open existing service: {}",
+                        io::Error::last_os_error()
+                    ));
+                }
+                // SAFETY: service handle is open and pointers are valid.
+                let changed = unsafe {
+                    ChangeServiceConfigW(
+                        service,
+                        SERVICE_WIN32_OWN_PROCESS,
+                        SERVICE_AUTO_START,
+                        SERVICE_ERROR_NORMAL,
+                        wide_binary.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        wide_display.as_ptr(),
+                    )
+                };
+                if changed == 0 {
+                    let error = io::Error::last_os_error();
+                    // SAFETY: service and manager are open handles.
+                    unsafe {
+                        CloseHandle(service);
+                        CloseHandle(manager);
+                    }
+                    return Err(format!("cannot update service: {error}"));
+                }
+            } else {
+                // SAFETY: manager is open.
+                unsafe {
+                    CloseHandle(manager);
+                }
+                return Err(format!("cannot create service: {error}"));
+            }
+        }
+        let mut actions = [
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 5_000,
+            },
+            SC_ACTION {
+                Type: SC_ACTION_RESTART,
+                Delay: 30_000,
+            },
+            SC_ACTION {
+                Type: windows_sys::Win32::System::Services::SC_ACTION_NONE,
+                Delay: 0,
+            },
+        ];
+        let mut failure = SERVICE_FAILURE_ACTIONSW {
+            dwResetPeriod: 86_400,
+            lpRebootMsg: std::ptr::null_mut(),
+            lpCommand: std::ptr::null_mut(),
+            cActions: actions.len() as u32,
+            lpsaActions: actions.as_mut_ptr(),
+        };
+        // SAFETY: service is open; failure points to a valid struct for the call.
+        let recovered = unsafe {
+            ChangeServiceConfig2W(
+                service,
+                SERVICE_CONFIG_FAILURE_ACTIONS,
+                &mut failure as *mut SERVICE_FAILURE_ACTIONSW as *const core::ffi::c_void,
+            )
+        };
+        // SAFETY: service and manager are open handles.
+        unsafe {
+            CloseHandle(service);
+            CloseHandle(manager);
+        }
+        if recovered == 0 {
+            return Err(format!(
+                "cannot set service recovery: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn uninstall() -> Result<(), String> {
+        let wide_name = crate::wide(SERVICE_NAME);
+        // SAFETY: null machine/database selects the local SCM.
+        let manager = unsafe {
+            OpenSCManagerW(
+                std::ptr::null(),
+                std::ptr::null(),
+                windows_sys::Win32::System::Services::SC_MANAGER_CONNECT,
+            )
+        };
+        if manager.is_null() {
+            return Err(format!(
+                "cannot open service manager: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: manager is open and name is a valid NUL-terminated UTF-16 string.
+        let service = unsafe { OpenServiceW(manager, wide_name.as_ptr(), SERVICE_ALL_ACCESS) };
+        if service.is_null() {
+            let error = io::Error::last_os_error();
+            // SAFETY: manager is open.
+            unsafe {
+                CloseHandle(manager);
+            }
+            return Err(format!("cannot open service: {error}"));
+        }
+        let mut status = SERVICE_STATUS::default();
+        // SAFETY: service is open; a stop attempt on a stopped service is harmless.
+        unsafe {
+            windows_sys::Win32::System::Services::ControlService(
+                service,
+                SERVICE_CONTROL_STOP,
+                &mut status,
+            );
+        }
+        // SAFETY: service is open.
+        let deleted = unsafe { DeleteService(service) };
+        let delete_error = io::Error::last_os_error();
+        // SAFETY: service and manager are open.
+        unsafe {
+            CloseHandle(service);
+            CloseHandle(manager);
+        }
+        if deleted == 0 {
+            return Err(format!("cannot delete service: {delete_error}"));
+        }
+        Ok(())
+    }
+
+    pub fn run() -> Result<(), String> {
+        let mut name = crate::wide(SERVICE_NAME);
+        let table = [
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: name.as_mut_ptr(),
+                lpServiceProc: Some(service_main),
+            },
+            SERVICE_TABLE_ENTRYW {
+                lpServiceName: std::ptr::null_mut(),
+                lpServiceProc: None,
+            },
+        ];
+        // SAFETY: table is a valid null-terminated array alive for the call.
+        let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+        if ok == 0 {
+            return Err(format!(
+                "cannot start service dispatcher: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// CLI entry for the `huskd` binary: install, uninstall, or run as the SCM service.
+pub fn huskd_main() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("install") => {
+            let mut owner: Option<String> = None;
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--owner" => {
+                        let value = args
+                            .get(index + 1)
+                            .ok_or_else(|| "--owner requires a SID value".to_string())?;
+                        owner = Some(value.clone());
+                        index += 2;
+                    }
+                    other => return Err(format!("unknown install option: {other}")),
+                }
+            }
+            let owner = owner.ok_or_else(|| "huskd install requires --owner <sid>".to_string())?;
+            #[cfg(windows)]
+            {
+                scm::install(&owner)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = owner;
+                Err("huskd is only supported on Windows".into())
+            }
+        }
+        Some("uninstall") => {
+            #[cfg(windows)]
+            {
+                scm::uninstall()
+            }
+            #[cfg(not(windows))]
+            {
+                Err("huskd is only supported on Windows".into())
+            }
+        }
+        Some("run") | None => {
+            #[cfg(windows)]
+            {
+                scm::run()
+            }
+            #[cfg(not(windows))]
+            {
+                Err("huskd is only supported on Windows".into())
+            }
+        }
+        Some(other) => Err(format!("unknown huskd command: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir()
+                .join(format!("husk-service-{tag}-{}-{nanos}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const OWNER: &str = "S-1-5-21-100-200-300-1001";
+
+    fn client(sid: &str, appcontainer: bool, image: &str) -> ClientIdentity {
+        ClientIdentity {
+            user_sid: sid.into(),
+            is_appcontainer: appcontainer,
+            image_path: image.into(),
+            session_id: 1,
+        }
+    }
+
+    #[test]
+    fn owner_sid_check_and_image_check() {
+        let good = client(OWNER, false, r"C:\Program Files\Husk\husk.exe");
+        authorize_client(OWNER, &good).unwrap();
+
+        let wrong_owner = client("S-1-5-21-999", false, r"C:\Program Files\Husk\husk.exe");
+        let error = authorize_client(OWNER, &wrong_owner).unwrap_err();
+        assert_eq!(error.code, ErrorCode::AuthRequired);
+
+        let wrong_image = client(OWNER, false, r"C:\Temp\notepad.exe");
+        let error = authorize_client(OWNER, &wrong_image).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PolicyFailed);
+
+        let relative_image = client(OWNER, false, "husk.exe");
+        assert!(authorize_client(OWNER, &relative_image).is_err());
+    }
+
+    #[test]
+    fn appcontainer_client_is_rejected_even_with_owner_sid() {
+        let app = client(OWNER, true, r"C:\Program Files\Husk\husk.exe");
+        let error = authorize_client(OWNER, &app).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PolicyFailed);
+        assert!(error.message.contains("AppContainer"));
+    }
+
+    #[test]
+    fn pipe_sddl_denies_appcontainers_and_grants_owner() {
+        let sddl = pipe_sddl(OWNER).unwrap();
+        assert!(sddl.starts_with("D:PAI(D;;GA;;;S-1-15-2-1)(D;;GA;;;S-1-15-2-2)"));
+        assert!(sddl.contains("(A;;GA;;;SY)"));
+        assert!(sddl.contains("(A;;GA;;;BA)"));
+        assert!(sddl.contains(&format!("(A;;GA;;;{OWNER})")));
+        // The deny ACEs must precede the allow ACEs.
+        assert!(sddl.find("(D;;GA;;;S-1-15-2-1)").unwrap() < sddl.find("(A;;GA;;;SY)").unwrap());
+        // SDDL injection is rejected.
+        assert!(pipe_sddl("S-1-5-21-1)(A;;GA;;;WD").is_err());
+        assert!(pipe_sddl("not-a-sid").is_err());
+    }
+
+    #[test]
+    fn admin_grant_expires_and_revokes() {
+        let mut grants = GrantTable::new();
+        let start = 1_000_000;
+        let expires_at = grants.grant(7, start);
+        assert_eq!(expires_at, start + GRANT_TTL_MS);
+        grants.check(7, start + GRANT_TTL_MS - 1).unwrap();
+        let error = grants.check(7, start + GRANT_TTL_MS).unwrap_err();
+        assert_eq!(error.code, ErrorCode::AuthRequired);
+        // Expired grant is removed.
+        assert!(grants.is_empty());
+
+        grants.grant(7, start);
+        grants.grant(8, start);
+        grants.revoke(7);
+        assert!(grants.check(7, start + 1).is_err());
+        grants.check(8, start + 1).unwrap();
+        grants.revoke_all();
+        assert!(grants.check(8, start + 1).is_err());
+    }
+
+    #[test]
+    fn service_auth_flow_rate_limit_and_password_change() {
+        let temp = TempDir::new("flow");
+        let store = Store::new(&temp.0);
+        let mut core = ServiceCore::new(OWNER.to_string(), store).unwrap();
+        let now = 5_000_000u64;
+
+        // Hello requires protocol 1.
+        let bad_hello = Request::new(1, "hello", json!({"protocol": 2}));
+        let response = core.handle_request(1, &bad_hello, now);
+        assert!(!response.ok);
+        assert_eq!(response.error.unwrap().code, ErrorCode::Invalid);
+        let hello = Request::new(2, "hello", json!({"protocol": 1}));
+        let response = core.handle_request(1, &hello, now);
+        assert!(response.ok);
+        let result = response.result.unwrap();
+        assert_eq!(result["owner"], OWNER);
+        assert_eq!(result["has_password"], false);
+
+        // Weak password rejected; valid setup succeeds once.
+        let weak = Request::new(3, "setup_password", json!({"password": "short"}));
+        assert_eq!(
+            core.handle_request(1, &weak, now).error.unwrap().code,
+            ErrorCode::Invalid
+        );
+        let setup = Request::new(
+            4,
+            "setup_password",
+            json!({"password": "correct horse battery"}),
+        );
+        assert!(core.handle_request(1, &setup, now).ok);
+        assert_eq!(
+            core.handle_request(1, &setup, now).error.unwrap().code,
+            ErrorCode::Conflict
+        );
+
+        // change_password needs a grant first.
+        let change = Request::new(
+            5,
+            "change_password",
+            json!({"current": "correct horse battery", "new": "a new long password"}),
+        );
+        assert_eq!(
+            core.handle_request(1, &change, now).error.unwrap().code,
+            ErrorCode::AuthRequired
+        );
+
+        // Five failures start a 30-second cooldown; correct password is refused during it.
+        let wrong = Request::new(6, "authenticate", json!({"password": "wrong password!!"}));
+        for _ in 0..4 {
+            let response = core.handle_request(1, &wrong, now);
+            assert_eq!(response.error.unwrap().code, ErrorCode::AuthFailed);
+        }
+        let response = core.handle_request(1, &wrong, now);
+        assert_eq!(response.error.unwrap().code, ErrorCode::RateLimited);
+        let correct = Request::new(
+            7,
+            "authenticate",
+            json!({"password": "correct horse battery"}),
+        );
+        let response = core.handle_request(1, &correct, now + 100);
+        let error = response.error.unwrap();
+        assert_eq!(error.code, ErrorCode::RateLimited);
+        assert!(error.message.contains("30 seconds"));
+
+        // After the cooldown, the correct password creates a connection-bound grant.
+        let response = core.handle_request(1, &correct, now + 30_000);
+        assert!(response.ok);
+        let grant_expires = response.result.unwrap()["grant_expires_at"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(grant_expires, now + 30_000 + GRANT_TTL_MS);
+        // A different connection does not inherit the grant.
+        assert_eq!(
+            core.handle_request(2, &change, now + 30_001)
+                .error
+                .unwrap()
+                .code,
+            ErrorCode::AuthRequired
+        );
+
+        // Wrong current password via change_password is rate-limited and does not change state.
+        let wrong_change = Request::new(
+            8,
+            "change_password",
+            json!({"current": "wrong current pass", "new": "a new long password"}),
+        );
+        assert_eq!(
+            core.handle_request(1, &wrong_change, now + 30_001)
+                .error
+                .unwrap()
+                .code,
+            ErrorCode::AuthFailed
+        );
+        // Correct current password replaces the verifier atomically.
+        assert!(core.handle_request(1, &change, now + 30_002).ok);
+        assert!(!auth::verify_stored_password(&core.store, "correct horse battery").unwrap());
+        assert!(auth::verify_stored_password(&core.store, "a new long password").unwrap());
+        // Grant expiry blocks further management actions 5 minutes later.
+        assert_eq!(
+            core.handle_request(1, &change, now + 30_002 + GRANT_TTL_MS)
+                .error
+                .unwrap()
+                .code,
+            ErrorCode::AuthRequired
+        );
+
+        // Audit log recorded auth events without any password text.
+        let log = fs::read_to_string(core.store.audit_path()).unwrap();
+        assert!(log.contains("\"auth_failure\""));
+        assert!(log.contains("\"auth_success\""));
+        assert!(!log.contains("correct horse battery"));
+        assert!(!log.contains("a new long password"));
+        assert!(!log.contains("wrong password"));
+    }
+}

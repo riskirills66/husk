@@ -660,6 +660,10 @@ impl ServiceCore {
             "update_profile" => self.handle_update_profile(connection_id, request, now_ms),
             "remove_profile" => self.handle_remove_profile(connection_id, request, now_ms),
             "change_identity" => self.handle_change_identity(connection_id, request, now_ms),
+            "set_permitted_paths" => {
+                self.handle_set_permitted_paths(connection_id, request, now_ms)
+            }
+            "set_network" => self.handle_set_network(connection_id, request, now_ms),
             "launch" => self.handle_launch(request),
             "terminate" => self.handle_terminate(request),
             "vfs_list" => self.handle_vfs_list(connection_id, request, now_ms),
@@ -1143,6 +1147,148 @@ impl ServiceCore {
                 "session host disconnected",
             )),
         }
+    }
+
+    fn mark_restart_required(&mut self, profile_id: &str) -> Result<(), ServiceError> {
+        let mut marked = false;
+        for instance in &mut self.instances {
+            if instance.record.profile_id == profile_id {
+                instance.restart_required = true;
+                marked = true;
+            }
+        }
+        if marked {
+            self.save_instances()?;
+        }
+        Ok(())
+    }
+
+    fn handle_set_permitted_paths(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let paths: Vec<String> = match request.params.get("paths").cloned() {
+            Some(value) => match serde_json::from_value(value) {
+                Ok(paths) => paths,
+                Err(error) => {
+                    return Response::error(
+                        request.id,
+                        ErrorCode::Invalid,
+                        format!("invalid paths: {error}"),
+                    );
+                }
+            },
+            None => Vec::new(),
+        };
+        let restricted = crate::sandbox::default_restricted_roots(r"C:\Users\default", r"C:\Users");
+        for path in &paths {
+            if let Err(error) = crate::sandbox::validate_permitted_path(path, &restricted) {
+                return Response::error(request.id, error.code, error.message);
+            }
+        }
+        let Some(index) = self
+            .config
+            .profiles
+            .iter()
+            .position(|profile| profile.id == profile_id)
+        else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
+        };
+        self.config.profiles[index].permitted_paths = paths;
+        let profile = self.config.profiles[index].clone();
+        if let Err(error) = self.mark_restart_required(profile_id) {
+            return Self::error_response(request.id, error);
+        }
+        let event = AuditEvent::new(AuditEventKind::ProfileChange, self.owner_sid.clone(), "ok")
+            .profile(profile_id)
+            .detail("permitted directories updated");
+        if let Err(error) = self.persist_config(event) {
+            return Self::error_response(request.id, error);
+        }
+        Response::ok(request.id, json!({"profile": profile}))
+    }
+
+    fn handle_set_network(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let policy: crate::model::NetworkPolicy = match request
+            .params
+            .get("policy")
+            .cloned()
+            .ok_or_else(|| "policy is required".to_string())
+            .and_then(|value| serde_json::from_value(value).map_err(|error| error.to_string()))
+        {
+            Ok(policy) => policy,
+            Err(message) => {
+                return Response::error(request.id, ErrorCode::Invalid, message);
+            }
+        };
+        let endpoints: Vec<crate::model::EndpointRule> = match request.params.get("endpoints") {
+            Some(value) => match serde_json::from_value(value.clone()) {
+                Ok(endpoints) => endpoints,
+                Err(error) => {
+                    return Response::error(
+                        request.id,
+                        ErrorCode::Invalid,
+                        format!("invalid network endpoints: {error}"),
+                    );
+                }
+            },
+            None => Vec::new(),
+        };
+        if endpoints.len() > crate::network::MAX_ENDPOINTS {
+            return Response::error(
+                request.id,
+                ErrorCode::Invalid,
+                format!(
+                    "at most {} network endpoints are allowed",
+                    crate::network::MAX_ENDPOINTS
+                ),
+            );
+        }
+        for endpoint in &endpoints {
+            if let Err(message) = endpoint.validate() {
+                return Response::error(request.id, ErrorCode::Invalid, message);
+            }
+        }
+        let Some(index) = self
+            .config
+            .profiles
+            .iter()
+            .position(|profile| profile.id == profile_id)
+        else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
+        };
+        self.config.profiles[index].network_policy = policy;
+        self.config.profiles[index].network_endpoints = endpoints;
+        let profile = self.config.profiles[index].clone();
+        if let Err(error) = self.mark_restart_required(profile_id) {
+            return Self::error_response(request.id, error);
+        }
+        let event = AuditEvent::new(AuditEventKind::ProfileChange, self.owner_sid.clone(), "ok")
+            .profile(profile_id)
+            .detail("network policy updated");
+        if let Err(error) = self.persist_config(event) {
+            return Self::error_response(request.id, error);
+        }
+        Response::ok(request.id, json!({"profile": profile}))
     }
 
     fn audit_policy_failure(&self, profile_id: &str, detail: &str) {

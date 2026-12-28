@@ -331,6 +331,7 @@ pub struct LaunchedProcess {
     pub job: OwnedHandle,
     pub process: OwnedHandle,
     pub appcontainer_package_sid: Option<String>,
+    pub wfp_filter_ids: Vec<u64>,
 }
 
 impl LaunchedProcess {
@@ -350,7 +351,9 @@ impl LaunchedProcess {
             WaitForSingleObject(self.process.raw(), grace_ms.min(u32::MAX as u64) as u32);
         }
         // SAFETY: job is an open job handle; termination kills the whole tree.
-        unsafe { TerminateJobObject(self.job.raw(), 1) != 0 }
+        let terminated = unsafe { TerminateJobObject(self.job.raw(), 1) != 0 };
+        crate::network::remove_profile_filters(&self.wfp_filter_ids);
+        terminated
     }
 }
 
@@ -670,21 +673,33 @@ pub fn launch_isolated(
     let restricted = crate::sandbox::default_restricted_roots(&user_profile, r"C:\Users");
     crate::sandbox::validate_no_restricted_grants(&profile.permitted_paths, &restricted)
         .map_err(|error| LaunchError::new(error.code, error.message))?;
-    let storage = crate::sandbox::prepare_sandbox(store, profile, identity.token.raw(), &[])
-        .map_err(|error| LaunchError::new(error.code, error.message))?;
+    let capabilities = crate::network::appcontainer_capabilities();
+    let storage =
+        crate::sandbox::prepare_sandbox(store, profile, identity.token.raw(), &capabilities)
+            .map_err(|error| LaunchError::new(error.code, error.message))?;
     let package_sid = storage.appcontainer.package_sid.clone();
+    let wfp_filter_ids = match crate::network::apply_profile_network_policy(profile, &package_sid) {
+        Ok(ids) => ids,
+        Err(error) => return Err(LaunchError::new(error.code, error.message)),
+    };
     let mut granted_paths: Vec<String> = Vec::new();
     for path in &profile.permitted_paths {
         if let Err(error) = crate::sandbox::apply_permitted_read_grant(path, &package_sid) {
             for granted in &granted_paths {
                 let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
             }
+            crate::network::remove_profile_filters(&wfp_filter_ids);
             return Err(LaunchError::new(error.code, error.message));
         }
         granted_paths.push(path.clone());
     }
-    crate::sandbox::apply_low_integrity(identity.token.raw())
-        .map_err(|error| LaunchError::new(error.code, error.message))?;
+    if let Err(error) = crate::sandbox::apply_low_integrity(identity.token.raw()) {
+        for granted in &granted_paths {
+            let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
+        }
+        crate::network::remove_profile_filters(&wfp_filter_ids);
+        return Err(LaunchError::new(error.code, error.message));
+    }
     let environment_paths =
         crate::sandbox::environment_paths_for_package_root(&storage.paths.package_root);
     let mut effective_plan = plan.clone();
@@ -702,6 +717,7 @@ pub fn launch_isolated(
             for granted in &granted_paths {
                 let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
             }
+            crate::network::remove_profile_filters(&wfp_filter_ids);
             return Err(error);
         }
     };
@@ -716,6 +732,7 @@ pub fn launch_isolated(
             for granted in &granted_paths {
                 let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
             }
+            crate::network::remove_profile_filters(&wfp_filter_ids);
             return Err(error);
         }
     };
@@ -725,6 +742,7 @@ pub fn launch_isolated(
             for granted in &granted_paths {
                 let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
             }
+            crate::network::remove_profile_filters(&wfp_filter_ids);
             return Err(error);
         }
     };
@@ -736,12 +754,19 @@ pub fn launch_isolated(
         Some(&package_sid),
         &identity.sid,
     );
-    if result.is_err() {
-        for granted in &granted_paths {
-            let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
+    match result {
+        Ok(mut launched) => {
+            launched.wfp_filter_ids = wfp_filter_ids;
+            Ok(launched)
+        }
+        Err(error) => {
+            for granted in &granted_paths {
+                let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
+            }
+            crate::network::remove_profile_filters(&wfp_filter_ids);
+            Err(error)
         }
     }
-    result
 }
 
 /// Parses a double-NUL-terminated UTF-16 environment block into key/value pairs.
@@ -990,6 +1015,7 @@ fn spawn_process_in_job(
         job,
         process,
         appcontainer_package_sid: package_sid.map(str::to_string),
+        wfp_filter_ids: Vec::new(),
     })
 }
 

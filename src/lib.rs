@@ -2,6 +2,7 @@ pub mod api;
 pub mod applock;
 pub mod audit;
 pub mod auth;
+pub mod backup;
 pub mod config;
 pub mod identity;
 pub mod ipc;

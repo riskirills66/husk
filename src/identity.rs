@@ -438,6 +438,57 @@ impl SecretsStore {
         }
         Ok(())
     }
+
+    /// Returns the DPAPI-protected password blob for backup; never plaintext.
+    pub fn password_blob(&self, profile_id: &str) -> Result<Option<String>, IdentityError> {
+        let file = self.load()?;
+        Ok(file.entries.get(profile_id).cloned())
+    }
+
+    /// Validates that a backed-up DPAPI blob decrypts on this machine without storing it.
+    pub fn validate_password_blob(encoded: &str) -> Result<(), IdentityError> {
+        let blob = hex_decode(encoded)?;
+        let mut plain = dpapi_unprotect(&blob).map_err(|error| {
+            IdentityError::identity(format!(
+                "backup dedicated-user secret cannot be decrypted on this machine: {}",
+                error.message
+            ))
+        })?;
+        wipe_bytes(&mut plain);
+        Ok(())
+    }
+
+    /// Validates and stores a backed-up DPAPI blob after the restore is committed.
+    pub fn restore_password_blob(
+        &self,
+        profile_id: &str,
+        encoded: &str,
+    ) -> Result<(), IdentityError> {
+        Self::validate_password_blob(encoded)?;
+        let mut file = self.load()?;
+        file.entries
+            .insert(profile_id.to_string(), encoded.to_string());
+        self.save(&file)
+    }
+}
+
+/// Verifies that a backed-up dedicated account still exists with the recorded SID.
+pub fn verify_dedicated_account(profile: &Profile) -> Result<(), IdentityError> {
+    let name = profile.dedicated_user_name.as_deref().ok_or_else(|| {
+        IdentityError::identity(
+            "backup dedicated user name is missing; identity cannot be restored",
+        )
+    })?;
+    let expected_sid = profile.dedicated_user_sid.as_deref().ok_or_else(|| {
+        IdentityError::identity("backup dedicated user SID is missing; identity cannot be restored")
+    })?;
+    let actual_sid = lookup_account_sid(name).map_err(|error| {
+        IdentityError::identity(format!(
+            "backup dedicated Windows account {name} is missing; identity cannot be restored ({})",
+            error.message
+        ))
+    })?;
+    validate_dedicated_sid(expected_sid, &actual_sid)
 }
 
 // ---------- Win32 dedicated user and identity resolution ----------

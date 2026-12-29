@@ -8,11 +8,12 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
-    EM_GETSEL, EM_SETSEL, LVCOLUMNW, LVIF_TEXT, LVIR_BOUNDS, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
-    LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETITEMRECT, LVM_GETNEXTITEM, LVM_GETTOPINDEX,
-    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE,
-    LVM_SETITEMTEXTW, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT,
-    LVS_SHOWSELALWAYS, LVS_SINGLESEL, NM_CLICK, NM_DBLCLK, NM_RCLICK, NMHDR, NMITEMACTIVATE,
+    EM_GETSEL, EM_SETSEL, LVCOLUMNW, LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIS_FOCUSED,
+    LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETITEMRECT,
+    LVM_GETNEXTITEM, LVM_GETTOPINDEX, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVN_ITEMCHANGED,
+    LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS,
+    LVS_SINGLESEL, NM_CLICK, NM_DBLCLK, NM_RCLICK, NMHDR, NMITEMACTIVATE, NMLISTVIEW,
 };
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -27,15 +28,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnableMenuItem, GWL_STYLE, GWLP_USERDATA, GWLP_WNDPROC, GetCursorPos, GetMenu, GetMessageW,
     GetSubMenu, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, IDYES, IsDialogMessageW,
     KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LBN_DBLCLK,
-    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, MF_BYCOMMAND,
-    MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MessageBoxW, PostQuitMessage,
-    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetMenu, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN,
-    TrackPopupMenuEx, TranslateMessage, WM_CLEAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPY,
-    WM_CTLCOLORSTATIC, WM_CUT, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_NOTIFY, WM_PASTE,
-    WM_RBUTTONUP, WM_SIZE, WM_TIMER, WM_UNDO, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
-    WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_GROUP, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+    MB_YESNO, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MessageBoxW,
+    PostQuitMessage, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetMenu,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage, WM_CLEAR, WM_CLOSE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_COPY, WM_CTLCOLORSTATIC, WM_CUT, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
+    WM_NOTIFY, WM_PASTE, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WM_UNDO, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_GROUP, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::model::{IdentityMode, Instance, InstanceState, LaunchMode, NetworkPolicy, Profile};
@@ -777,8 +778,33 @@ fn update_selection_details(hwnd: HWND, app: &AppState) {
     win::set_text(win::hwnd_from_id(hwnd, IDC_DETAILS), &text);
 
     let connected = app.client.is_some() && app.error.is_none() && !app.loading;
-    for id in [IDC_ADD, IDC_CHANGE_PASSWORD] {
-        enable_menu_item(hwnd, id, connected);
+    let selected_state = selected.as_ref().and_then(|profile| {
+        app.instances
+            .iter()
+            .find(|instance| instance.record.profile_id == profile.id)
+            .map(|instance| instance.record.state)
+    });
+    let active = matches!(
+        selected_state,
+        Some(InstanceState::Running | InstanceState::Locked)
+    );
+    let isolated = selected.as_ref().map(Profile::is_isolated).unwrap_or(false);
+    let enabled = [
+        (IDC_ADD, connected),
+        (IDC_CHANGE_PASSWORD, connected),
+        (IDC_LAUNCH, connected && selected.is_some()),
+        (IDC_TERMINATE, connected && selected.is_some() && active),
+        (IDC_VFS, connected && selected.is_some() && isolated),
+        (
+            IDC_BACKUP,
+            connected && selected.is_some() && isolated && !active,
+        ),
+        (IDC_RESTORE, connected),
+        (IDC_REMOVE, connected && selected.is_some()),
+    ];
+    for (id, enabled) in enabled {
+        win::enable(win::hwnd_from_id(hwnd, id), enabled);
+        enable_menu_item(hwnd, id, enabled);
     }
 }
 
@@ -1923,6 +1949,56 @@ fn pick_file(parent: HWND, title: &str, filter: &str) -> Option<String> {
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
     // SAFETY: GetOpenFileNameW displays the common dialog with the fields above.
     let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let end = buffer.iter().position(|unit| *unit == 0).unwrap_or(0);
+    Some(String::from_utf16_lossy(&buffer[..end]))
+}
+
+fn sanitize_filename(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | ' ') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "sandbox".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn pick_save_file(parent: HWND, title: &str, filter: &str, default_name: &str) -> Option<String> {
+    let mut buffer = vec![0u16; 1024];
+    for (index, unit) in default_name
+        .encode_utf16()
+        .take(buffer.len().saturating_sub(1))
+        .enumerate()
+    {
+        buffer[index] = unit;
+    }
+    let filter_wide: Vec<u16> = filter.encode_utf16().chain(std::iter::once(0)).collect();
+    let title_wide = crate::wide(title);
+    let extension = crate::wide("huskbackup");
+    // SAFETY: OPENFILENAMEW is a plain C struct zero-initialized with live buffers.
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = parent;
+    ofn.lpstrFilter = filter_wide.as_ptr();
+    ofn.lpstrFile = buffer.as_mut_ptr();
+    ofn.nMaxFile = buffer.len() as u32;
+    ofn.lpstrTitle = title_wide.as_ptr();
+    ofn.lpstrDefExt = extension.as_ptr();
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    // SAFETY: GetSaveFileNameW displays the common dialog with the fields above.
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
     if ok == 0 {
         return None;
     }

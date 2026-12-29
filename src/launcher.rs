@@ -808,6 +808,13 @@ pub fn launch_isolated(
     )
     .map_err(|error| LaunchError::new(error.code, error.message))?;
     crate::debug_log("launch_isolated: application directory staged");
+    let restored =
+        crate::backup::apply_pending_restore(store, profile, &storage.paths.package_root)
+            .map_err(|error| LaunchError::new(error.code, error.message))?
+            .is_some();
+    if restored {
+        crate::debug_log("launch_isolated: restored pending VFS image");
+    }
     crate::debug_log("launch_isolated: applying network policy");
     let wfp_filter_ids = match crate::network::apply_profile_network_policy(profile, &package_sid) {
         Ok(ids) => ids,

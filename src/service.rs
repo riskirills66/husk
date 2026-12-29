@@ -2775,6 +2775,267 @@ impl ServiceCore {
         Response::ok(request.id, json!({"ok": true}))
     }
 
+    fn handle_backup_sandbox(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        _now_ms: u64,
+    ) -> Response {
+        if let Err(error) = self.grants.check(connection_id, _now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let Some(profile) = self
+            .config
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .cloned()
+        else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
+        };
+        if !profile.is_isolated() {
+            return Response::error(
+                request.id,
+                ErrorCode::Invalid,
+                "only isolated sandboxes can be backed up",
+            );
+        }
+        if self.instances.iter().any(|instance| {
+            instance.record.profile_id == profile_id
+                && matches!(
+                    instance.record.state,
+                    InstanceState::Running | InstanceState::Locked
+                )
+        }) {
+            return Response::error(
+                request.id,
+                ErrorCode::Conflict,
+                "stop the sandbox before backing it up",
+            );
+        }
+        let profile_guid = sandbox::normalize_profile_guid(&profile);
+        let metadata = match sandbox::read_sandbox_metadata(&self.store, &profile_guid) {
+            Ok(Some(metadata)) => metadata,
+            Ok(None) => {
+                return Response::error(
+                    request.id,
+                    ErrorCode::Conflict,
+                    "sandbox storage is not initialized; launch the application once first",
+                );
+            }
+            Err(error) => {
+                return Self::error_response(
+                    request.id,
+                    ServiceError::new(error.code, error.message),
+                );
+            }
+        };
+        let destination = match request
+            .params
+            .get("destination_path")
+            .and_then(Value::as_str)
+        {
+            Some(path) => std::path::PathBuf::from(path),
+            None => {
+                let path = crate::backup::default_backup_destination(&self.store, &profile);
+                if let Some(parent) = path.parent()
+                    && let Err(error) = fs::create_dir_all(parent)
+                {
+                    return Response::error(
+                        request.id,
+                        ErrorCode::Internal,
+                        format!("cannot create backup directory: {error}"),
+                    );
+                }
+                path
+            }
+        };
+        let secret_blob =
+            match crate::identity::SecretsStore::new(&self.store).password_blob(&profile.id) {
+                Ok(blob) => blob,
+                Err(error) => {
+                    return Response::error(request.id, ErrorCode::Internal, error.message);
+                }
+            };
+        let registry_hive = (profile.identity_mode == Some(IdentityMode::ExistingUser))
+            .then(|| self.store.sandbox_registry_hive(&profile_guid))
+            .filter(|path| path.is_file());
+        let package_root = std::path::PathBuf::from(&metadata.package_root);
+        let spec = crate::backup::BackupSpec {
+            profile: &profile,
+            metadata: Some(&metadata),
+            package_root: &package_root,
+            registry_hive: registry_hive.as_deref(),
+            secret_blob,
+        };
+        match crate::backup::write_backup(&spec, &destination) {
+            Ok(summary) => {
+                let event = AuditEvent::new(AuditEventKind::Backup, self.owner_sid.clone(), "ok")
+                    .profile(profile_id)
+                    .detail(format!(
+                        "sandbox backed up: {} file(s), {} folder(s), {} byte(s)",
+                        summary.files, summary.directories, summary.bytes
+                    ));
+                if let Err(error) = self.record_audit(event) {
+                    return Self::error_response(request.id, error);
+                }
+                Response::ok(request.id, json!({"backup": summary}))
+            }
+            Err(error) => {
+                Self::error_response(request.id, ServiceError::new(error.code, error.message))
+            }
+        }
+    }
+
+    fn handle_restore_sandbox(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        let Some(backup_path) = request.params.get("backup_path").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "backup_path is required");
+        };
+        let backup_path = std::path::PathBuf::from(backup_path);
+        let manifest = match crate::backup::read_manifest(&backup_path) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                return Self::error_response(
+                    request.id,
+                    ServiceError::new(error.code, error.message),
+                );
+            }
+        };
+        let mut restored = manifest.profile.clone();
+        if let Err(message) = restored.validate() {
+            return Response::error(request.id, ErrorCode::Invalid, message);
+        }
+        let Some(profile_guid) = restored.sandbox_guid.clone() else {
+            return Response::error(
+                request.id,
+                ErrorCode::Invalid,
+                "backup profile has no sandbox GUID",
+            );
+        };
+        if let Err(error) = crate::sandbox::validate_runtime_dlls(&restored.runtime_dlls) {
+            return Self::error_response(request.id, ServiceError::new(error.code, error.message));
+        }
+        let existing_index = self
+            .config
+            .profiles
+            .iter()
+            .position(|profile| profile.id == restored.id);
+        if self.instances.iter().any(|instance| {
+            instance.record.profile_id == restored.id
+                && matches!(
+                    instance.record.state,
+                    InstanceState::Running | InstanceState::Locked
+                )
+        }) {
+            return Response::error(
+                request.id,
+                ErrorCode::Conflict,
+                "stop the sandbox before restoring it",
+            );
+        }
+        if self.config.profiles.iter().any(|profile| {
+            profile.id != restored.id
+                && profile
+                    .sandbox_guid
+                    .as_deref()
+                    .map(|existing| existing.eq_ignore_ascii_case(&profile_guid))
+                    .unwrap_or(false)
+        }) {
+            return Response::error(
+                request.id,
+                ErrorCode::Conflict,
+                "backup sandbox GUID is already used by another profile",
+            );
+        }
+        if restored.is_isolated() && restored.identity_mode == Some(IdentityMode::DedicatedUser) {
+            if let Err(error) = crate::identity::verify_dedicated_account(&restored) {
+                return Response::error(request.id, error.code, error.message);
+            }
+            if let Some(blob) = &manifest.secret_blob
+                && let Err(error) = crate::identity::SecretsStore::validate_password_blob(blob)
+            {
+                return Response::error(request.id, error.code, error.message);
+            }
+            let has_secret = manifest.secret_blob.is_some()
+                || crate::identity::SecretsStore::new(&self.store)
+                    .password_blob(&restored.id)
+                    .ok()
+                    .flatten()
+                    .is_some();
+            if !has_secret {
+                return Response::error(
+                    request.id,
+                    ErrorCode::IdentityFailed,
+                    "backup has no dedicated-user secret and the account password is unavailable",
+                );
+            }
+        }
+        let previous_profile = existing_index.map(|index| self.config.profiles[index].clone());
+        if let Some(index) = existing_index
+            && let Err(error) = self.perform_sandbox_cleanup(index, CleanupMode::Reset, false)
+        {
+            return Self::error_response(request.id, error);
+        }
+        restored.cleanup_required = false;
+        if let Err(error) =
+            crate::backup::stage_pending_restore(&self.store, &profile_guid, &backup_path)
+        {
+            if let Some(index) = existing_index {
+                self.config.profiles[index].cleanup_required = true;
+                let _ = self.store.save_config(&self.config);
+            }
+            return Self::error_response(request.id, ServiceError::new(error.code, error.message));
+        }
+        if let Some(blob) = &manifest.secret_blob
+            && let Err(error) = crate::identity::SecretsStore::new(&self.store)
+                .restore_password_blob(&restored.id, blob)
+        {
+            if let Some(index) = existing_index
+                && let Some(previous) = previous_profile.clone()
+            {
+                self.config.profiles[index] = previous;
+            }
+            return Response::error(request.id, error.code, error.message);
+        }
+        let restored_id = restored.id.clone();
+        if let Some(index) = existing_index {
+            self.config.profiles[index] = restored.clone();
+        } else {
+            self.config.profiles.push(restored.clone());
+        }
+        self.config
+            .removed_profiles
+            .retain(|removed| removed.profile_id != restored_id);
+        let event = AuditEvent::new(AuditEventKind::Restore, self.owner_sid.clone(), "ok")
+            .profile(restored_id.clone())
+            .detail("sandbox restored from backup; VFS will apply on next launch");
+        if let Err(error) = self.persist_config(event) {
+            if let Some(index) = existing_index {
+                if let Some(previous) = previous_profile {
+                    self.config.profiles[index] = previous;
+                }
+            } else {
+                self.config.profiles.pop();
+            }
+            return Self::error_response(request.id, error);
+        }
+        Response::ok(
+            request.id,
+            json!({"profile": restored, "pending_vfs": true}),
+        )
+    }
+
     fn handle_vfs_delete(
         &mut self,
         connection_id: u64,
@@ -4444,6 +4705,88 @@ mod tests {
         assert!(!log.contains("correct horse battery"));
         assert!(!log.contains("a new long password"));
         assert!(!log.contains("wrong password"));
+    }
+
+    #[test]
+    fn backup_and_restore_service_requires_grant_and_restages_vfs_image() {
+        let temp = TempDir::new("backup-service");
+        let store = Store::new(&temp.0);
+        let mut core = ServiceCore::new(OWNER.to_string(), store.clone()).unwrap();
+        let now = 8_000_000u64;
+        let profile = isolated_profile("backup", "guid-backup", IdentityMode::ExistingUser);
+        let root = temp.0.join("package-backup");
+        write_profile_storage(&store, &profile, &root, "backup data");
+        core.config.profiles.push(profile);
+        let backup_path = temp.0.join("sample.huskbackup");
+
+        let unauth = core.handle_request(
+            9,
+            &Request::new(
+                1,
+                "backup_sandbox",
+                json!({"profile_id": "backup", "destination_path": backup_path.to_string_lossy()}),
+            ),
+            now,
+        );
+        assert_eq!(unauth.error.unwrap().code, ErrorCode::AuthRequired);
+        assert!(!backup_path.exists());
+
+        let setup = Request::new(
+            2,
+            "setup_password",
+            json!({"password": "correct horse battery"}),
+        );
+        assert!(core.handle_request(1, &setup, now).ok);
+        let auth = Request::new(
+            3,
+            "authenticate",
+            json!({"password": "correct horse battery"}),
+        );
+        assert!(core.handle_request(1, &auth, now + 1).ok);
+        let backup = core.handle_request(
+            1,
+            &Request::new(
+                4,
+                "backup_sandbox",
+                json!({"profile_id": "backup", "destination_path": backup_path.to_string_lossy()}),
+            ),
+            now + 2,
+        );
+        assert!(backup.ok, "{:?}", backup.error);
+        let summary = backup.result.unwrap()["backup"].clone();
+        assert_eq!(summary["files"], 1);
+        assert!(backup_path.is_file());
+
+        // Simulate a removed profile and lost storage, then restore the single-file image.
+        core.config.profiles.clear();
+        fs::remove_dir_all(&root).unwrap();
+        let restore = core.handle_request(
+            1,
+            &Request::new(
+                5,
+                "restore_sandbox",
+                json!({"backup_path": backup_path.to_string_lossy()}),
+            ),
+            now + 3,
+        );
+        assert!(restore.ok, "{:?}", restore.error);
+        assert_eq!(restore.result.as_ref().unwrap()["pending_vfs"], true);
+        assert_eq!(core.config.profiles.len(), 1);
+        let restored = core.config.profiles[0].clone();
+        assert_eq!(restored.id, "backup");
+        assert!(crate::backup::pending_restore_path(&store, "guid-backup").is_file());
+        let fresh_root = temp.0.join("fresh-package");
+        fs::create_dir_all(&fresh_root).unwrap();
+        crate::backup::apply_pending_restore(&store, &restored, &fresh_root).unwrap();
+        assert_eq!(
+            fs::read_to_string(fresh_root.join("config.txt")).unwrap(),
+            "backup data"
+        );
+        assert!(
+            fs::read_to_string(core.store.audit_path())
+                .unwrap()
+                .contains("\"event\":\"backup\"")
+        );
     }
 
     #[test]

@@ -2451,6 +2451,76 @@ fn find_sandbox_app_window() -> windows_sys::Win32::Foundation::HWND {
 }
 
 #[cfg(windows)]
+fn window_covers_screen(
+    rect: &windows_sys::Win32::Foundation::RECT,
+    screen_width: i32,
+    screen_height: i32,
+) -> bool {
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    (width >= screen_width - 8 && height >= screen_height - 8)
+        || (rect.top < SANDBOX_BAR_HEIGHT && height >= screen_height - SANDBOX_BAR_HEIGHT - 8)
+}
+
+#[cfg(windows)]
+fn enforce_sandbox_inset(app: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, GetWindowRect, IsIconic, IsZoomed, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE,
+        ShowWindow,
+    };
+    // Minimize/maximize initiated by the app must not leave it covering the title bar.
+    if unsafe { IsIconic(app) } != 0 {
+        // SAFETY: app is a live top-level window on this desktop.
+        unsafe {
+            ShowWindow(app, SW_RESTORE);
+        }
+    }
+    if unsafe { IsZoomed(app) } != 0 {
+        // SAFETY: app is a live top-level window on this desktop.
+        unsafe {
+            ShowWindow(app, SW_RESTORE);
+        }
+    }
+    let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let screen_height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let mut rect: RECT = unsafe {
+        let mut rect = std::mem::zeroed();
+        GetWindowRect(app, &mut rect);
+        rect
+    };
+    if window_covers_screen(&rect, screen_width, screen_height) {
+        apply_app_rect(app, bar_work_rect(screen_width, screen_height), false);
+        return;
+    }
+    let mut changed = false;
+    if rect.top < SANDBOX_BAR_HEIGHT {
+        let max_height = (screen_height - SANDBOX_BAR_HEIGHT).max(120);
+        let height = (rect.bottom - rect.top).min(max_height);
+        rect.top = SANDBOX_BAR_HEIGHT;
+        rect.bottom = rect.top + height;
+        changed = true;
+    }
+    if rect.left < 0 {
+        let delta = -rect.left;
+        rect.left = 0;
+        rect.right = (rect.right - delta).max(rect.left + 200);
+        changed = true;
+    }
+    if rect.right > screen_width {
+        rect.right = screen_width;
+        changed = true;
+    }
+    if rect.bottom > screen_height {
+        rect.bottom = screen_height;
+        changed = true;
+    }
+    if changed {
+        apply_app_rect(app, rect, false);
+    }
+}
+
+#[cfg(windows)]
 fn ensure_sandbox_app(state: &mut SandboxBarState) -> Option<windows_sys::Win32::Foundation::HWND> {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -2839,9 +2909,9 @@ fn create_sandbox_bar_window(
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         BS_OWNERDRAW, CreateWindowExW, GWLP_USERDATA, GetSystemMetrics, HWND_TOPMOST, IDC_ARROW,
-        LoadCursorW, RegisterClassW, SM_CXSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer,
-        SetWindowLongPtrW, SetWindowPos, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+        LoadCursorW, RegisterClassW, SM_CXSCREEN, SWP_NOACTIVATE, SetTimer, SetWindowLongPtrW,
+        SetWindowPos, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_POPUP, WS_TABSTOP, WS_VISIBLE,
     };
     static CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
     let registered = *CLASS_REGISTERED.get_or_init(|| {

@@ -544,6 +544,13 @@ pub(crate) mod win {
 
     pub fn register_class(name: &str, proc: WNDPROC) -> Result<(), String> {
         let wide_name = crate::wide(name);
+        // SAFETY: resource id 1 is the embedded application icon; module_handle is this exe.
+        let icon = unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::LoadIconW(
+                module_handle(),
+                std::ptr::without_provenance(1),
+            )
+        };
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: windows_sys::Win32::UI::WindowsAndMessaging::CS_HREDRAW

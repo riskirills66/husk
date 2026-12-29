@@ -31,7 +31,6 @@ pub struct LaunchContext {
 pub struct JobPlan {
     pub kill_on_job_close: bool,
     pub silent_breakaway_ok: bool,
-    pub ui_restrictions: bool,
 }
 
 impl JobPlan {
@@ -39,7 +38,6 @@ impl JobPlan {
         Self {
             kill_on_job_close: true,
             silent_breakaway_ok: false,
-            ui_restrictions: false,
         }
     }
 
@@ -47,7 +45,6 @@ impl JobPlan {
         Self {
             kill_on_job_close: true,
             silent_breakaway_ok: false,
-            ui_restrictions: true,
         }
     }
 
@@ -60,21 +57,6 @@ impl JobPlan {
             flags |= windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
         }
         flags
-    }
-
-    pub fn ui_restriction_flags(&self) -> u32 {
-        if self.ui_restrictions {
-            windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_HANDLES
-                | windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_READCLIPBOARD
-                | windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_WRITECLIPBOARD
-                | windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
-                | windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
-                | windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_GLOBALATOMS
-                | windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_DESKTOP
-                | windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_EXITWINDOWS
-        } else {
-            0
-        }
     }
 }
 
@@ -588,8 +570,8 @@ pub fn read_environment_value(block: *const core::ffi::c_void, key: &str) -> Opt
 
 fn create_job(plan: &JobPlan) -> Result<OwnedHandle, LaunchError> {
     use windows_sys::Win32::System::JobObjects::{
-        CreateJobObjectW, JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
     };
     // SAFETY: null attributes name an unnamed job object.
     let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -616,27 +598,6 @@ fn create_job(plan: &JobPlan) -> Result<OwnedHandle, LaunchError> {
             "cannot configure job object: {}",
             io::Error::last_os_error()
         )));
-    }
-    let ui_flags = plan.ui_restriction_flags();
-    if ui_flags != 0 {
-        let restrictions = JOBOBJECT_BASIC_UI_RESTRICTIONS {
-            UIRestrictionsClass: ui_flags,
-        };
-        // SAFETY: job is open and restrictions is a valid UI restriction structure.
-        if unsafe {
-            SetInformationJobObject(
-                job.raw(),
-                JobObjectBasicUIRestrictions,
-                &restrictions as *const JOBOBJECT_BASIC_UI_RESTRICTIONS as *const core::ffi::c_void,
-                std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
-            )
-        } == 0
-        {
-            return Err(LaunchError::internal(format!(
-                "cannot configure job UI restrictions: {}",
-                io::Error::last_os_error()
-            )));
-        }
     }
     Ok(job)
 }
@@ -1789,7 +1750,6 @@ mod tests {
         let job = JobPlan::launcher_only();
         assert!(job.kill_on_job_close);
         assert!(!job.silent_breakaway_ok);
-        assert!(!job.ui_restrictions);
         let flags = job.limit_flags();
         assert_ne!(
             flags & windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -1799,10 +1759,10 @@ mod tests {
             flags & windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
             0
         );
-        assert_eq!(job.ui_restriction_flags(), 0);
 
         let isolated = JobPlan::isolated();
-        assert_ne!(isolated.ui_restriction_flags(), 0);
+        assert!(isolated.kill_on_job_close);
+        assert!(!isolated.silent_breakaway_ok);
     }
 
     #[test]

@@ -473,12 +473,12 @@ pub fn sandbox_desktop_sddl(package_sid: &str) -> Result<String, String> {
         return Err("invalid package SID for desktop ACL".into());
     }
     Ok(format!(
-        "D:PAI(A;;0x001201FF;;;S-1-5-18)(A;;0x001200CF;;;{package_sid})"
+        "D:PAI(A;;0x001F01FF;;;S-1-5-18)(A;;0x000F00FF;;;{package_sid})"
     ))
 }
 
 const SANDBOX_DESKTOP_ACCESS: u32 = 0x0012_01FF;
-const WINSTA_PACKAGE_RIGHTS: u32 = 0x0000_0103; // enumerate desktops + read attributes + enumerate
+const WINSTA_PACKAGE_RIGHTS: u32 = 0x0002_0327; // default package access to a window station
 
 #[cfg(windows)]
 fn modify_window_station_ace(package_sid: &str, grant: bool) -> Result<(), String> {

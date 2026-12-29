@@ -1,0 +1,25 @@
+[package]
+name = "husk-installer"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "HuskSetup"
+path = "src/main.rs"
+
+[dependencies]
+windows-sys = { version = "0.60.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[workspace]

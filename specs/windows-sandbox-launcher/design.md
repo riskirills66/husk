@@ -508,10 +508,16 @@ isolated" and is never a fallback for a failed isolated launch.
      (signed Microsoft shell, taskbar, Start menu, input, and desktop components); never a
      wildcard/category such as "system program"; `cmd.exe`, `powershell.exe`, `pwsh.exe`,
      `wscript.exe`, `cscript.exe`, `mshta.exe`, `regedit.exe`, `mmc.exe`, and similar tools are
-     excluded;
-  4. otherwise unauthorized: append audit event, show an `unauthorized_termination` event in the
-     UI, attempt graceful close of the process's top-level windows for 3 seconds, then terminate
-     the process tree (parent/child snapshot for a non-job process) and force if needed.
+     excluded as system components;
+  4. registered or removed application profile: if the image matches a configured or removed
+     profile's executable/process names, it is unauthorized outside an active launch; append audit
+     event, show an `unauthorized_termination` event in the UI, attempt graceful close of the
+     process's top-level windows for 3 seconds, then terminate the process tree (parent/child
+     snapshot for a non-job process) and force if needed;
+  5. otherwise ignored: unrelated user and Windows processes are not terminated. In particular,
+     an unregistered interpreter or administrative tool is allowed to run as a normal user process;
+     it is blocked as a system component and terminated only when it belongs to a registered or
+     removed profile outside an active launch.
   - If a process's token/session/path cannot be read, log an `unverified` audit entry and do not
     kill it; this prevents killing protected OS processes while remaining best-effort.
   - A registered application started outside the launcher has no active record, so it is
@@ -681,12 +687,13 @@ isolated" and is never a fallback for a failed isolated launch.
   minimal, unreachable from AppContainer (pipe DACL/nonce), validates all commands, and never
   passes its token to the app. A compromise would still require escaping the AppContainer/desktop
   boundary; treat as a critical audit item.
-- **Process-policy false positives:** incomplete system allowlist could terminate legitimate
-  Windows UI components. Mitigation: exact signed system component list versioned per Windows
-  build, fail-safe no-kill on unreadable tokens, audit entries, and acceptance runs on supported
-  Windows builds. Rollback by installing the previous release and restarting the service; config
-  schema version 1 is preserved (no migration). Unknown future schema versions are refused, never
-  guessed.
+- **Process-policy false positives:** terminating unrelated processes would make the desktop
+  unusable; the monitor therefore terminates only processes matching a registered or removed
+  application profile outside an active launch. The system allowlist only exempts exact signed
+  shell components from profile matching; it never kills unregistered tools. Unreadable tokens
+  remain fail-safe no-kill. Rollback by installing the previous release and restarting the
+  service; config schema version 1 is preserved (no migration). Unknown future schema versions are
+  refused, never guessed.
 - **Rollback without migration:** all state is JSON files and OS-created sandbox storage; no
   database schema. Stopping/uninstalling the service, restoring the prior binary/config backup
   (operations doc), and deleting `%ProgramData%\Husk` only on explicit purge returns the machine

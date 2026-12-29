@@ -83,56 +83,40 @@ Paths outside `%ProgramData%\Husk` that Husk creates:
 
 ## Deploying
 
-Prerequisites: Windows x64, an elevated shell for installation/service commands, Rust toolchain
-(edition 2024) for building, and the owner's SID (`whoami /user` or
-`[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value` in PowerShell).
+Prerequisites: Windows x64 and the Rust toolchain (edition 2024) for building. Installation itself
+needs no shell commands: the installer elevates through UAC, determines the signed-in user from
+Explorer's token, registers the service with that owner SID, and adds the Start Menu shortcut.
 
 1. Run `bash scripts/check_gate.sh` on the exact commit being deployed; it must end with
    `all checks passed`. The gate does not run the elevated acceptance tests; run those on an
    elevated Windows test host before release (see below).
-2. Build and stage the four files:
+2. Build the single-file installer:
    ```powershell
-   cargo build --release --workspace
-   # outputs: target\release\husk.exe, huskd.exe, husk-session.exe, husk_registry.dll
+   bash scripts/build-installer.sh
+   # output: target\release\HuskSetup.exe
    ```
-   Copy all four into one install directory, for example `C:\Program Files\Husk\`. Keep
-   `husk.exe`, `husk-session.exe`, and `husk_registry.dll` beside `huskd.exe`; do not launch or
-   register a copy of `husk.exe` from another directory.
-3. Elevated install or update:
-   ```powershell
-   # Stop first when replacing binaries on an existing install.
-   & 'C:\Program Files\Husk\huskd.exe' stop
-   & 'C:\Program Files\Husk\huskd.exe' install --owner <owner-sid>
-   & 'C:\Program Files\Husk\huskd.exe' start
-   ```
-   `install` creates the ProgramData layout, secures its DACLs, backs up existing
-   `config.json`/`auth.json` to `.bak`, creates or updates the `huskd` SCM service (auto-start and
-   recovery actions), and records `--owner` as the owner SID. It does not start the service; run
-   `huskd.exe start` (or `sc.exe start huskd`). Re-running `install --owner <sid>` changes the
-   configured owner.
-4. To repair an existing install without manually reinstalling (requires a valid existing
-   `config.json`; refuses missing or future schema versions):
-   ```powershell
-   & 'C:\Program Files\Husk\huskd.exe' repair
-   ```
-   `repair` backs up `config.json`/`auth.json`, removes orphaned sandbox directories and their
-   AppContainer profiles that no configured profile owns, reconciles WFP by removing all
-   `HuskSandbox` provider filters, updates the service registration, and starts the service.
-5. Launch `husk.exe` from the install directory as the owner user. On the first connection
-   without `auth.json`, the UI asks to set the sandbox administrator password (at least 12
-   characters, at most 256 bytes). Management actions (profile edits, cleanup, identity changes)
-   require authenticating that password for the connection; the grant lasts five minutes and is
-   revoked when the UI disconnects. Failed attempts are rate-limited and audited.
-6. Smoke-test the install:
-   ```powershell
-   sc.exe query huskd
-   # expect STATE : 4 RUNNING
-   & 'C:\Program Files\Husk\husk.exe'
-   # UI must connect without "Cannot connect to the Husk service"; first run prompts for setup.
-   ```
-   Then create a Launcher-only test profile, launch and terminate it, and check that
-   `%ProgramData%\Husk\logs\audit.jsonl` records launch and termination events. Run the elevated
-   acceptance command below for the OS-boundary smoke set.
+   The script builds the workspace binaries first and then embeds `husk.exe`, `huskd.exe`,
+   `husk-session.exe`, and `husk_registry.dll` into `HuskSetup.exe`. Keep the installed four files
+   beside each other; the service only accepts the canonical installed `husk.exe` beside
+   `huskd.exe`.
+3. Double-click `target\release\HuskSetup.exe`, approve the UAC prompt, and confirm the install
+   prompt. The installer stops any existing Husk service, replaces `%ProgramFiles%\Husk`, runs
+   service registration with the active interactive user as owner, starts the service, creates
+   the **Husk Sandbox Launcher** Start Menu shortcut, and registers the Windows Settings
+   uninstall entry. Re-running it updates an existing install.
+4. Launch **Husk Sandbox Launcher** from the Start Menu. On the first connection without
+   `auth.json`, the UI asks to set the sandbox administrator password (at least 12 characters, at
+   most 256 bytes). Management actions (profile edits, cleanup, identity changes) require
+   authenticating that password for the connection; the grant lasts five minutes and is revoked
+   when the UI disconnects. Failed attempts are rate-limited and audited.
+5. Smoke-test the install: the service should be running, the Start Menu shortcut should open the
+   launcher without a console window, and `%ProgramData%\Husk\config.json` plus
+   `logs\audit.jsonl` should exist. Create a Launcher-only test profile, launch and terminate it,
+   and confirm audit entries. Run the elevated acceptance command below for the OS-boundary smoke
+   set.
+6. Service maintenance commands (`huskd repair`, `stop`, `start`, `uninstall`) remain available to
+   an elevated administrator for recovery and direct rollback; normal installation and removal use
+   `HuskSetup.exe` and Windows Settings.
 
 ## Rollback
 

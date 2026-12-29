@@ -316,8 +316,8 @@ pub fn spawn_session_host(session_id: u32, pipe: &str, nonce: &str) -> Result<()
         TOKEN_QUERY, TokenPrimary, TokenSessionId,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, PROCESS_INFORMATION,
-        STARTUPINFOW,
+        CREATE_NO_WINDOW, CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken,
+        PROCESS_INFORMATION, STARTUPINFOW,
     };
 
     let exe = std::env::current_exe().map_err(|error| format!("current exe: {error}"))?;
@@ -405,7 +405,7 @@ pub fn spawn_session_host(session_id: u32, pipe: &str, nonce: &str) -> Result<()
             std::ptr::null(),
             std::ptr::null(),
             0,
-            0,
+            CREATE_NO_WINDOW,
             std::ptr::null(),
             std::ptr::null(),
             &startup,

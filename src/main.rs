@@ -1,6 +1,8 @@
+#![windows_subsystem = "windows"]
+
 fn main() {
     if let Err(message) = husk::run() {
-        eprintln!("husk: {message}");
+        husk::show_error_dialog(&message);
         std::process::exit(1);
     }
 }

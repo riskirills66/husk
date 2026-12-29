@@ -170,8 +170,8 @@ THE SYSTEM SHALL terminate its child processes and update its status.
 
 ### R30 — Unauthorized process response
 
-WHEN an application process that is neither part of an active launcher launch record nor an explicitly permitted Windows system component appears
-THE SYSTEM SHALL log the event, attempt graceful termination, forcibly terminate the process tree when necessary, and show it as terminated as unauthorized.
+WHEN a process belonging to a registered or removed application profile appears without a matching active launcher launch record
+THE SYSTEM SHALL log the event, attempt graceful termination, forcibly terminate the process tree when necessary, and show it as terminated as unauthorized; unrelated user and Windows processes SHALL be left alone.
 
 ### R31 — Profile-specific helpers
 
@@ -185,7 +185,7 @@ THE SYSTEM SHALL authorize its executable and declared process family, SHALL req
 
 ### R33 — System components and powerful tools
 
-THE SYSTEM SHALL permit only explicitly listed Windows system components required for normal operation and SHALL keep interpreters and administrative tools blocked unless an active launcher launch or explicit registration authorizes them.
+THE SYSTEM SHALL permit explicitly listed Windows system components required for normal operation and SHALL NOT treat interpreters or administrative tools as system components; an interpreter or administrative tool SHALL be authorized only by an active launcher launch or explicit application registration, and SHALL be terminated outside a launch only when it belongs to such a registered or removed profile.
 
 ### R34 — Shell retained
 

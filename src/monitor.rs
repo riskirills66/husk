@@ -131,6 +131,7 @@ pub enum MonitorDecision {
         profile_id: String,
     },
     AuthorizedSystemComponent,
+    Ignored,
     Unauthorized {
         profile_id: Option<String>,
         reason: String,
@@ -283,29 +284,22 @@ pub fn evaluate_process(event: &ProcessEvent, context: &MonitorDecisionContext) 
         return MonitorDecision::AuthorizedSystemComponent;
     }
     if is_forbidden_tool(image_path) {
-        let (profile_id, _) =
-            attribute_profile(context, image_path).unwrap_or((None, String::new()));
-        return MonitorDecision::Unauthorized {
-            profile_id,
-            reason:
-                "interpreter or administrative tool is not authorized outside a launcher launch"
-                    .into(),
-        };
-    }
-    if allowed_system {
-        return MonitorDecision::Unauthorized {
-            profile_id: None,
-            reason: "system component is excluded from the allowlist".into(),
+        return match attribute_profile(context, image_path) {
+            Some((profile_id, _)) => MonitorDecision::Unauthorized {
+                profile_id,
+                reason:
+                    "interpreter or administrative tool is not authorized outside a launcher launch"
+                        .into(),
+            },
+            None => MonitorDecision::Ignored,
         };
     }
 
-    // 4. Everything else is unauthorized.
+    // 4. Only processes belonging to a registered or removed application profile are terminated.
+    // Unrelated user and system processes are left alone so normal desktop work is not disrupted.
     match attribute_profile(context, image_path) {
         Some((profile_id, reason)) => MonitorDecision::Unauthorized { profile_id, reason },
-        None => MonitorDecision::Unauthorized {
-            profile_id: None,
-            reason: "process is not part of an active launch or system component allowlist".into(),
-        },
+        None => MonitorDecision::Ignored,
     }
 }
 
@@ -1023,10 +1017,10 @@ mod tests {
         // A same-named binary outside the installed path is never trusted.
         let mut spoofed = event(r"C:\Temp\huskd.exe");
         spoofed.signature_verified = true;
-        assert!(matches!(
+        assert_eq!(
             evaluate_process(&spoofed, &context),
-            MonitorDecision::Unauthorized { .. }
-        ));
+            MonitorDecision::Ignored
+        );
     }
 
     #[test]
@@ -1095,16 +1089,16 @@ mod tests {
             evaluate_process(&helper, &path_context),
             MonitorDecision::AuthorizedHelper { .. }
         ));
-        assert!(matches!(
+        assert_eq!(
             evaluate_process(&event(r"C:\Other\helper-a.exe"), &path_context),
-            MonitorDecision::Unauthorized { .. }
-        ));
+            MonitorDecision::Ignored
+        );
 
         // A helper name never authorizes a different process name.
-        assert!(matches!(
+        assert_eq!(
             evaluate_process(&event(r"C:\Apps\App\helper-b.exe"), &context),
-            MonitorDecision::Unauthorized { .. }
-        ));
+            MonitorDecision::Ignored
+        );
 
         // Another profile's helper is only authorized while that profile is active.
         let mut second_context = trusted_context();
@@ -1112,10 +1106,10 @@ mod tests {
             name: "helper-of-b.exe".into(),
             path: None,
         }];
-        assert!(matches!(
+        assert_eq!(
             evaluate_process(&event(r"C:\Apps\B\helper-b.exe"), &second_context),
-            MonitorDecision::Unauthorized { .. }
-        ));
+            MonitorDecision::Ignored
+        );
         second_context.active_instances.push(ActiveInstanceRules {
             profile_id: "profile-b".into(),
             process_names: vec!["other.exe".into()],
@@ -1133,10 +1127,10 @@ mod tests {
             }
         );
         // helper-a is no longer allowed once profile-a's helper rule is replaced.
-        assert!(matches!(
+        assert_eq!(
             evaluate_process(&helper, &second_context),
-            MonitorDecision::Unauthorized { .. }
-        ));
+            MonitorDecision::Ignored
+        );
     }
 
     #[test]
@@ -1158,13 +1152,10 @@ mod tests {
             }
             other => panic!("expected unauthorized, got {other:?}"),
         }
-        assert!(matches!(
+        assert_eq!(
             evaluate_process(&event(r"C:\Temp\random.exe"), &context),
-            MonitorDecision::Unauthorized {
-                profile_id: None,
-                ..
-            }
-        ));
+            MonitorDecision::Ignored
+        );
     }
 
     #[test]
@@ -1184,10 +1175,10 @@ mod tests {
             MonitorDecision::AuthorizedSystemComponent
         );
         // Exact paths only: a same-named binary elsewhere is not a system component.
-        assert!(matches!(
+        assert_eq!(
             evaluate_process(&event(r"C:\Temp\explorer.exe"), &context),
-            MonitorDecision::Unauthorized { .. }
-        ));
+            MonitorDecision::Ignored
+        );
         for tool in [
             r"C:\Windows\System32\cmd.exe",
             r"C:\Windows\System32\powershell.exe",
@@ -1198,31 +1189,48 @@ mod tests {
             r"C:\Windows\regedit.exe",
             r"C:\Windows\System32\mmc.exe",
         ] {
-            match evaluate_process(&event(tool), &context) {
-                MonitorDecision::Unauthorized { reason, .. } => {
-                    assert!(
-                        reason.contains("interpreter") || reason.contains("administrative"),
-                        "tool: {tool}"
-                    );
-                }
-                other => panic!("expected interpreter blocked for {tool}, got {other:?}"),
-            }
+            assert_eq!(
+                evaluate_process(&event(tool), &context),
+                MonitorDecision::Ignored,
+                "unregistered tool: {tool}"
+            );
         }
-        // An interpreter listed in a corrupt allowlist is still blocked outside a launch.
+        // An interpreter listed in a corrupt allowlist is still not trusted outside a launch.
         let mut hostile = trusted_context();
         hostile
             .system_components
             .paths
             .push(r"C:\Windows\System32\cmd.exe".into());
-        assert!(matches!(
+        assert_eq!(
             evaluate_process(&event(r"C:\Windows\System32\cmd.exe"), &hostile),
-            MonitorDecision::Unauthorized { .. }
-        ));
+            MonitorDecision::Ignored
+        );
+        // A registered profile using an interpreter is unauthorized outside a launch.
+        let mut registered_tool = trusted_context();
+        registered_tool.configured_profiles.push(RegisteredApp {
+            profile_id: "profile-cmd".into(),
+            executable: r"C:\Windows\System32\cmd.exe".into(),
+            process_names: vec!["cmd.exe".into()],
+        });
+        registered_tool.active_instances.push(ActiveInstanceRules {
+            profile_id: "profile-cmd".into(),
+            process_names: vec!["cmd.exe".into()],
+            helper_rules: Vec::new(),
+            root_pid: 8000,
+            root_start_time: 4444,
+        });
+        match evaluate_process(&event(r"C:\Windows\System32\cmd.exe"), &registered_tool) {
+            MonitorDecision::Unauthorized { profile_id, reason } => {
+                assert_eq!(profile_id.as_deref(), Some("profile-cmd"));
+                assert!(reason.contains("interpreter") || reason.contains("administrative"));
+            }
+            other => panic!("expected registered interpreter blocked, got {other:?}"),
+        }
         // Inside an active launch the same interpreter is authorized via the job.
         let mut launched = event(r"C:\Windows\System32\cmd.exe");
-        launched.job_profile_id = Some("profile-a".into());
+        launched.job_profile_id = Some("profile-cmd".into());
         assert!(matches!(
-            evaluate_process(&launched, &context),
+            evaluate_process(&launched, &registered_tool),
             MonitorDecision::AuthorizedActiveLaunch { .. }
         ));
     }

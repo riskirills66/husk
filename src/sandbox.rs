@@ -643,7 +643,8 @@ fn apply_sddl_plan(plan: &AclPlan) -> Result<(), SandboxError> {
     use windows_sys::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
         GetSecurityDescriptorSacl, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID, SE_RESTORE_NAME,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_RESTORE_NAME,
+        UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
     let sddl = acl_plan_to_sddl(plan)?;
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -712,7 +713,12 @@ fn apply_sddl_plan(plan: &AclPlan) -> Result<(), SandboxError> {
             result = Err(SandboxError::internal("cannot read ACL label"));
         }
         if result.is_ok() {
-            let mut info = DACL_SECURITY_INFORMATION;
+            let mut info = DACL_SECURITY_INFORMATION
+                | if plan.protected {
+                    PROTECTED_DACL_SECURITY_INFORMATION
+                } else {
+                    UNPROTECTED_DACL_SECURITY_INFORMATION
+                };
             let owner_param = if plan.owner_sid.is_some() {
                 info |= OWNER_SECURITY_INFORMATION;
                 owner

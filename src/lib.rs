@@ -23,6 +23,23 @@ pub fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+pub fn show_error_dialog(message: &str) {
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            std::ptr::null_mut(),
+            wide(message).as_ptr(),
+            wide(APP_NAME).as_ptr(),
+            windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
+                | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("{message}");
+    }
+}
+
 pub(crate) fn wide_opt(path: &Path) -> Option<Vec<u16>> {
     path.to_str().map(wide)
 }

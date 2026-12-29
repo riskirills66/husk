@@ -98,16 +98,32 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   `src/ui/mod.rs`). Every 500 ms `huskd` polls a Toolhelp process snapshot and compares new
   processes against installed signed binaries, active launch records/job membership/helpers,
   and an exact versioned system-component allowlist; unreadable tokens produce an `unverified`
-  audit event and are not killed. Terminations are graceful-window close then tree kill after a
-  3 s timeout. The UI and docs state the best-effort disclaimer. **Why — the requirement needs
-  termination of outside-launcher applications without a kernel driver, and parent-PID checks
-  or signed environment tokens are spoofable or self-readable; job membership plus PID/start
-  time/launch records is the strongest available signal. **Trap — Do not present this as a
-  complete parent-process security boundary or prevention of initial file/network/child
-  actions, do not kill processes whose identity cannot be read, and do not widen the system list
-  to wildcards or interpreters (`cmd`, PowerShell, `regedit`, etc.). The 500 ms Toolhelp poll is
-  a deliberate shortcut: replace it with WMI `Win32_ProcessStartTrace` only when detection
-  latency is a requirement.
+  audit event and are not killed. Termination is limited to processes matching a registered or
+  removed application profile's executable/process names outside an active launch; unrelated
+  user and Windows processes are ignored, and interpreters are blocked as system components only
+  when registered or launched by the launcher. Terminations are graceful-window close then tree
+  kill after a 3 s timeout. The UI and docs state the best-effort disclaimer. **Why — the
+  requirement needs termination of outside-launcher registered applications without a kernel
+  driver, while the normal desktop must remain usable; parent-PID checks or signed environment
+  tokens are spoofable or self-readable, and job membership plus PID/start time/launch records
+  is the strongest available signal. **Trap — Do not present this as a complete parent-process
+  security boundary or prevention of initial file/network/child actions, do not kill processes
+  whose identity cannot be read, do not widen termination to arbitrary processes, and do not
+  widen the system list to wildcards or interpreters (`cmd`, PowerShell, `regedit`, etc.). The
+  500 ms Toolhelp poll is a deliberate shortcut: replace it with WMI `Win32_ProcessStartTrace`
+  only when detection latency is a requirement.
+
+- **Decision — One double-click desktop installer bundles the runtime as a single GUI
+  `HuskSetup.exe`** (`installer/src/main.rs`, `scripts/build-installer.sh`). The installer embeds
+  the four runtime files, self-elevates through UAC, resolves the active interactive user from
+  Explorer's token, runs the existing `huskd install --owner <sid>` path hidden, starts the
+  service, creates the all-users Start Menu shortcut, and registers a Windows Settings uninstall
+  entry. `husk.exe` and `husk-session.exe` use the Windows GUI subsystem so launch and service
+  startup show no console window. **Why — a non-technical user should double-click one file, not
+  run PowerShell, copy binaries, compute a SID, or call `sc`/`huskd` commands. **Trap — Do not
+  register `HuskSetup.exe` itself as the service binary, do not derive the owner from an elevated
+  account when UAC used different credentials (use the interactive Explorer token), and do not
+  remove the embedded DLL from the installed directory.
 
 - **Decision — No virtual machine, hypervisor, container image, or second Windows installation**
   (`Cargo.toml`, `src/sandbox.rs`, `src/network.rs`). The security boundary is Windows itself:

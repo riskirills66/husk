@@ -1756,7 +1756,7 @@ pub fn registry_broker_pipe_name(profile_guid: &str) -> String {
     } else {
         sanitized
     };
-    format!(r"\.\pipe\husk-registry-{sanitized}")
+    format!(r"\\.\pipe\husk-registry-{sanitized}")
 }
 
 pub fn registry_broker_pipe_sddl(package_sid: &str) -> Result<String, SandboxError> {
@@ -2229,7 +2229,7 @@ mod tests {
         // Broker pipe names are deterministic and SDDL grants only package SID + SYSTEM.
         assert_eq!(
             registry_broker_pipe_name("GUID-Shared"),
-            r"\.\pipe\husk-registry-guid-shared"
+            r"\\.\pipe\husk-registry-guid-shared"
         );
         let sddl = registry_broker_pipe_sddl("S-1-15-2-1").unwrap();
         assert!(sddl.contains("(A;;GA;;;S-1-5-18)"));

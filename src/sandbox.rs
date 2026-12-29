@@ -643,7 +643,7 @@ fn apply_sddl_plan(plan: &AclPlan) -> Result<(), SandboxError> {
     use windows_sys::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
         GetSecurityDescriptorSacl, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID,
+        PSECURITY_DESCRIPTOR, PSID, SE_RESTORE_NAME,
     };
     let sddl = acl_plan_to_sddl(plan)?;
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -671,6 +671,18 @@ fn apply_sddl_plan(plan: &AclPlan) -> Result<(), SandboxError> {
     let mut sacl: *mut ACL = std::ptr::null_mut();
     let mut sacl_defaulted = 0;
     let mut result = Ok(());
+    let mut owner_privilege = None;
+    if plan.owner_sid.is_some() {
+        match crate::privilege::enable(SE_RESTORE_NAME) {
+            Ok(privilege) => owner_privilege = Some(privilege),
+            Err(error) => {
+                result = Err(SandboxError::internal(format!(
+                    "cannot enable SeRestorePrivilege for {}: {error}",
+                    plan.path.display()
+                )));
+            }
+        }
+    }
     // SAFETY: descriptor is a valid security descriptor from ConvertStringSecurityDescriptor.
     unsafe {
         if plan.owner_sid.is_some()
@@ -732,6 +744,7 @@ fn apply_sddl_plan(plan: &AclPlan) -> Result<(), SandboxError> {
         }
         LocalFree(descriptor);
     }
+    drop(owner_privilege);
     result
 }
 

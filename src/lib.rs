@@ -8,6 +8,7 @@ pub mod launcher;
 pub mod model;
 pub mod monitor;
 pub mod network;
+pub(crate) mod privilege;
 pub mod sandbox;
 pub mod service;
 pub mod session;

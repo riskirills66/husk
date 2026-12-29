@@ -458,6 +458,88 @@ fn acceptance_desktop_acl_and_switch_rules() {
 
 #[test]
 #[ignore = "requires elevated Windows test host; set HUSK_ACCEPTANCE=1"]
+fn acceptance_store_acl_hardening_applies() {
+    if !acceptance_enabled() {
+        return;
+    }
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+
+    let root = env::temp_dir().join(format!(
+        "husk-acceptance-store-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let store = husk::config::Store::new(&root);
+    store.ensure_layout().unwrap();
+    std::fs::write(root.join("config.json"), b"{}").unwrap();
+    husk::sandbox::secure_store_directories(&store)
+        .expect("elevated host must be able to apply the protected store DACL");
+
+    let path_wide = husk::wide(&root.to_string_lossy());
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: valid path, out descriptor, and no optional SID/DACL outputs requested.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            path_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    assert_eq!(status, 0, "cannot read secured store ACL");
+    let mut sddl_pointer: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: descriptor came from GetNamedSecurityInfoW and sddl_pointer is an out pointer.
+    let converted = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut sddl_pointer,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(converted, 0, "cannot format secured store SDDL");
+    // SAFETY: sddl_pointer is NUL-terminated UTF-16 returned by Win32.
+    let sddl = unsafe {
+        let mut length = 0usize;
+        while *sddl_pointer.add(length) != 0 {
+            length += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(sddl_pointer, length))
+    };
+    // SAFETY: both allocations came from Win32 LocalAlloc paths.
+    unsafe {
+        LocalFree(sddl_pointer as *mut core::ffi::c_void);
+        LocalFree(descriptor);
+    }
+    assert!(sddl.contains("D:P"), "store DACL must be protected: {sddl}");
+    assert!(
+        sddl.contains("O:SY") || sddl.contains("O:S-1-5-18"),
+        "store owner must be SYSTEM: {sddl}"
+    );
+    assert!(
+        !sddl.contains(";BU)") && !sddl.contains(";S-1-5-32-545)"),
+        "Users must not retain access to the store: {sddl}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+#[ignore = "requires elevated Windows test host; set HUSK_ACCEPTANCE=1"]
 fn acceptance_lock_unlock_and_cleanup_fail_closed() {
     if !acceptance_enabled() {
         return;

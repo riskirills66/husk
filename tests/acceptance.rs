@@ -234,7 +234,7 @@ fn acceptance_registry_broker_isolates_sandbox_writes_from_host_hkcu() {
     }
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, KEY_READ, REG_SZ, RegCloseKey, RegCreateKeyExW,
-        RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+        RegDeleteKeyW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     let root = env::temp_dir().join(format!(
         "husk-acceptance-registry-{}-{}",
@@ -369,6 +369,7 @@ fn acceptance_registry_broker_isolates_sandbox_writes_from_host_hkcu() {
     unsafe {
         RegCloseKey(read_key);
         RegCloseKey(host_key);
+        RegDeleteKeyW(HKEY_CURRENT_USER, host_subkey.as_ptr());
     }
     let _ = std::fs::remove_dir_all(&root);
 }

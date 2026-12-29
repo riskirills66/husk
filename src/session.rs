@@ -1349,6 +1349,99 @@ impl Drop for RegistryBroker {
 
 static HIVE_INIT_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+struct BackupPrivilegeGuard {
+    token: windows_sys::Win32::Foundation::HANDLE,
+    previous: windows_sys::Win32::Security::TOKEN_PRIVILEGES,
+}
+
+impl Drop for BackupPrivilegeGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Security::AdjustTokenPrivileges;
+        // SAFETY: token is open and previous was returned by AdjustTokenPrivileges.
+        unsafe {
+            AdjustTokenPrivileges(
+                self.token,
+                0,
+                &self.previous,
+                std::mem::size_of::<windows_sys::Win32::Security::TOKEN_PRIVILEGES>() as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            CloseHandle(self.token);
+        }
+    }
+}
+
+fn enable_backup_privilege() -> Result<BackupPrivilegeGuard, RegistryError> {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_BACKUP_NAME,
+        SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = std::ptr::null_mut();
+    // SAFETY: current process pseudo-handle and token out pointer are valid.
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    } == 0
+    {
+        return Err(RegistryError::internal(format!(
+            "cannot open process token for backup privilege: status {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let mut luid = windows_sys::Win32::Foundation::LUID {
+        LowPart: 0,
+        HighPart: 0,
+    };
+    // SAFETY: luid is a writable pointer and SE_BACKUP_NAME is a static UTF-16 string.
+    if unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_BACKUP_NAME, &mut luid) } == 0 {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: token was opened above.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(token) };
+        return Err(RegistryError::internal(format!(
+            "cannot look up backup privilege: status {error}"
+        )));
+    }
+    let requested = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    let mut previous = TOKEN_PRIVILEGES::default();
+    let mut previous_len = 0u32;
+    // SAFETY: token is open and both state buffers are valid for one privilege.
+    unsafe { SetLastError(0) };
+    let ok = unsafe {
+        AdjustTokenPrivileges(
+            token,
+            0,
+            &requested,
+            std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
+            &mut previous,
+            &mut previous_len,
+        )
+    };
+    // SAFETY: GetLastError is only read after AdjustTokenPrivileges.
+    let last_error = unsafe { GetLastError() };
+    if ok == 0 || last_error != 0 {
+        // SAFETY: token was opened above.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(token) };
+        return Err(RegistryError::internal(format!(
+            "cannot enable SeBackupPrivilege: status {last_error}"
+        )));
+    }
+    Ok(BackupPrivilegeGuard { token, previous })
+}
+
 fn create_empty_hive_file(path: &Path) -> Result<(), RegistryError> {
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, REG_OPTION_NON_VOLATILE, RegCloseKey,
@@ -1359,6 +1452,7 @@ fn create_empty_hive_file(path: &Path) -> Result<(), RegistryError> {
             RegistryError::internal(format!("cannot create registry directory: {error}"))
         })?;
     }
+    let privilege = enable_backup_privilege()?;
     let sequence = HIVE_INIT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let subkey = format!("Software\\HuskHiveInit-{}-{sequence}", std::process::id());
     let subkey_wide = crate::wide(&subkey);
@@ -1385,6 +1479,7 @@ fn create_empty_hive_file(path: &Path) -> Result<(), RegistryError> {
     let path_wide = crate::wide(&path.to_string_lossy());
     // SAFETY: key is open and path_wide is NUL-terminated; null security attributes.
     let save_status = unsafe { RegSaveKeyW(key, path_wide.as_ptr(), std::ptr::null()) };
+    drop(privilege);
     // SAFETY: key was created above; delete temporary seed key and close handle.
     unsafe {
         RegCloseKey(key);

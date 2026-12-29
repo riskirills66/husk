@@ -36,6 +36,7 @@ pub const APPCONTAINER_CAPABILITIES: [&str; 2] = ["internetClient", "privateNetw
 const PROVIDER_KEY: GUID = GUID::from_u128(0x4855534b_0000_4000_8000_000000000001);
 const SUBLAYER_KEY: GUID = GUID::from_u128(0x4855534b_0000_4000_8000_000000000002);
 const FWP_E_ALREADY_EXISTS: u32 = 0x8032_0009;
+const FWP_E_NEVER_MATCH: u32 = 0x8032_0033;
 const PROTOCOL_TCP: u8 = 6;
 const PROTOCOL_UDP: u8 = 17;
 
@@ -665,6 +666,10 @@ impl WfpEngine {
         // SAFETY: engine handle is open and template is a valid struct for the call.
         let status =
             unsafe { FwpmFilterCreateEnumHandle0(self.handle, &template, &mut enum_handle) };
+        // WFP returns NEVER_MATCH when the provider has no filters yet.
+        if status == FWP_E_NEVER_MATCH {
+            return Ok(0);
+        }
         if status != 0 {
             return Err(NetworkError::internal(format!(
                 "cannot enumerate WFP filters: status {status:#x}"

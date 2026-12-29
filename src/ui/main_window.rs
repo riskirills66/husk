@@ -9,7 +9,7 @@ use windows_sys::Win32::UI::Controls::{
     LVCOLUMNW, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS,
     LVM_ENSUREVISIBLE, LVM_GETNEXTITEM, LVM_GETTOPINDEX, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
     LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVNI_SELECTED, LVS_REPORT, LVS_SHOWSELALWAYS,
-    LVS_SINGLESEL,
+    LVS_SINGLESEL, NM_DBLCLK, NMHDR, NMITEMACTIVATE,
 };
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -25,8 +25,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MB_ICONWARNING, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
     MF_STRING, MessageBoxW, PostQuitMessage, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
     SendMessageW, SetMenu, SetTimer, SetWindowPos, TranslateMessage, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_SIZE, WM_TIMER, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_GROUP,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_NOTIFY, WM_SIZE, WM_TIMER, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_GROUP,
     WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
@@ -145,7 +145,7 @@ pub fn run() -> Result<(), String> {
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 940,
-                660,
+                420,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 win::module_handle(),
@@ -758,6 +758,26 @@ unsafe extern "system" fn main_wndproc(
             }
             0
         }
+        WM_NOTIFY => {
+            if lparam != 0 {
+                let header = unsafe { &*(lparam as *const NMHDR) };
+                let list = win::hwnd_from_id(hwnd, IDC_LIST);
+                if header.hwndFrom == list && header.code == NM_DBLCLK {
+                    let item = unsafe { &*(lparam as *const NMITEMACTIVATE) };
+                    let app = unsafe { &mut *pointer };
+                    if !app.busy
+                        && !app.loading
+                        && item.iItem >= 0
+                        && let Some(profile) = app.profiles.get(item.iItem as usize).cloned()
+                    {
+                        app.busy = true;
+                        activate_profile(hwnd, app, &profile);
+                        app.busy = false;
+                    }
+                }
+            }
+            0
+        }
         WM_TIMER => {
             let app = unsafe { &mut *pointer };
             poll_service(hwnd, app);
@@ -952,16 +972,7 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
                 message_box(hwnd, "Select an application first.", "Husk", MB_OK);
                 return;
             };
-            match send_request(
-                app,
-                "launch",
-                json!({"profile_id": profile.id, "session_id": win::current_session_id()}),
-            ) {
-                Ok(_) => reload(hwnd, app),
-                Err(message) => {
-                    message_box(hwnd, &message, "Husk", MB_OK | MB_ICONERROR);
-                }
-            }
+            activate_profile(hwnd, app, &profile);
         }
         IDC_TERMINATE => {
             let Some(profile) = selected_profile(hwnd, app) else {
@@ -1022,6 +1033,42 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
             }
         }
         _ => {}
+    }
+}
+
+/// Launches a stopped profile or switches to an already-running isolated sandbox. A locked
+/// sandbox prompts for the sandbox administrator password before unlocking and switching.
+fn activate_profile(hwnd: HWND, app: &mut AppState, profile: &Profile) {
+    let locked = app.instances.iter().any(|instance| {
+        instance.record.profile_id == profile.id && instance.record.state == InstanceState::Locked
+    });
+    if locked {
+        let Some(client) = app.client.as_mut() else {
+            return;
+        };
+        let client_ptr: *mut UiClient = client;
+        if run_password_dialog(
+            hwnd,
+            client_ptr,
+            PasswordMode::Unlock {
+                profile_id: profile.id.clone(),
+            },
+        )
+        .is_some()
+        {
+            reload(hwnd, app);
+        }
+        return;
+    }
+    match send_request(
+        app,
+        "launch",
+        json!({"profile_id": profile.id, "session_id": win::current_session_id()}),
+    ) {
+        Ok(_) => reload(hwnd, app),
+        Err(message) => {
+            message_box(hwnd, &message, "Husk", MB_OK | MB_ICONERROR);
+        }
     }
 }
 

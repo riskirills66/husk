@@ -20,9 +20,14 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING, ReadFile, WriteFile};
+use windows_sys::Win32::System::Com::CoTaskMemAlloc;
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteValueW,
     RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+use windows_sys::Win32::UI::Shell::{
+    CSIDL_APPDATA, CSIDL_LOCAL_APPDATA, CSIDL_PROFILE, FOLDERID_LocalAppData, FOLDERID_Profile,
+    FOLDERID_RoamingAppData, SHGetFolderPathW, SHGetKnownFolderPath,
 };
 use windows_sys::core::{PCWSTR, PWSTR};
 
@@ -32,7 +37,7 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_PIPE_BUSY: u32 = 231;
 
-static TRAMPOLINES: [AtomicPtr<c_void>; 9] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 9];
+static TRAMPOLINES: [AtomicPtr<c_void>; 11] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 11];
 static HOOKS: OnceLock<Mutex<Vec<RawDetour>>> = OnceLock::new();
 static TOKENS: LazyLock<Mutex<HashMap<usize, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
@@ -52,6 +57,24 @@ const TRAMP_DELETE_VALUE: usize = 5;
 const TRAMP_ENUM_KEY: usize = 6;
 const TRAMP_ENUM_VALUE: usize = 7;
 const TRAMP_CLOSE: usize = 8;
+const TRAMP_KNOWN_FOLDER: usize = 9;
+const TRAMP_FOLDER_PATH: usize = 10;
+const S_OK: i32 = 0;
+const E_OUTOFMEMORY: i32 = 0x8007_000E_u32 as i32;
+
+type ShGetKnownFolderPathFn = unsafe extern "system" fn(
+    rfid: *const windows_sys::core::GUID,
+    dwflags: u32,
+    htoken: HANDLE,
+    ppszpath: *mut PWSTR,
+) -> i32;
+type ShGetFolderPathWFn = unsafe extern "system" fn(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    csidl: i32,
+    htoken: HANDLE,
+    dwflags: u32,
+    pszpath: PWSTR,
+) -> i32;
 
 type RegOpenKeyExWFn = unsafe extern "system" fn(HKEY, PCWSTR, u32, u32, *mut HKEY) -> u32;
 type RegCreateKeyExWFn = unsafe extern "system" fn(
@@ -716,11 +739,105 @@ unsafe extern "system" fn hook_reg_close_key(hkey: HKEY) -> u32 {
     }
 }
 
+fn same_guid(left: &windows_sys::core::GUID, right: &windows_sys::core::GUID) -> bool {
+    left.data1 == right.data1
+        && left.data2 == right.data2
+        && left.data3 == right.data3
+        && left.data4 == right.data4
+}
+
+fn redirected_known_folder(rfid: *const windows_sys::core::GUID) -> Option<String> {
+    if rfid.is_null() {
+        return None;
+    }
+    // SAFETY: rfid is a valid pointer supplied by the caller.
+    let id = unsafe { *rfid };
+    let variable = if same_guid(&id, &FOLDERID_RoamingAppData) {
+        "APPDATA"
+    } else if same_guid(&id, &FOLDERID_LocalAppData) {
+        "LOCALAPPDATA"
+    } else if same_guid(&id, &FOLDERID_Profile) {
+        "USERPROFILE"
+    } else {
+        return None;
+    };
+    std::env::var(variable)
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
+fn write_wide_path(path: &str, destination: *mut u16, capacity: usize) -> bool {
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    if wide.len() > capacity || destination.is_null() {
+        return false;
+    }
+    // SAFETY: caller-provided destination has room for wide.len() UTF-16 code units.
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), destination, wide.len());
+    }
+    true
+}
+
+/// Redirects shell known-folder lookups to the sandbox environment paths. Many applications
+/// (including eframe/dirs based apps) ignore APPDATA and call SHGetKnownFolderPath directly;
+/// without this the AppContainer token is denied when it tries to write under the host profile.
+unsafe extern "system" fn hook_get_known_folder_path(
+    rfid: *const windows_sys::core::GUID,
+    dwflags: u32,
+    htoken: HANDLE,
+    ppszpath: *mut PWSTR,
+) -> i32 {
+    if !ppszpath.is_null()
+        && let Some(path) = redirected_known_folder(rfid)
+    {
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: caller frees the returned string with CoTaskMemFree; allocate with the matching allocator.
+        let buffer = unsafe { CoTaskMemAlloc(wide.len() * std::mem::size_of::<u16>()) } as *mut u16;
+        if buffer.is_null() {
+            return E_OUTOFMEMORY;
+        }
+        // SAFETY: buffer has room for wide.len() code units.
+        unsafe {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), buffer, wide.len());
+            *ppszpath = buffer;
+        }
+        return S_OK;
+    }
+    let original: ShGetKnownFolderPathFn = original(TRAMP_KNOWN_FOLDER);
+    // SAFETY: forwarding identical arguments to the original function.
+    unsafe { original(rfid, dwflags, htoken, ppszpath) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn hook_get_folder_path_w(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    csidl: i32,
+    htoken: HANDLE,
+    dwflags: u32,
+    pszpath: PWSTR,
+) -> i32 {
+    let folder = match (csidl & 0xff) as u32 {
+        CSIDL_APPDATA => std::env::var("APPDATA").ok(),
+        CSIDL_LOCAL_APPDATA => std::env::var("LOCALAPPDATA").ok(),
+        CSIDL_PROFILE => std::env::var("USERPROFILE").ok(),
+        _ => None,
+    };
+    if let Some(path) = folder
+        && !path.is_empty()
+        && write_wide_path(&path, pszpath, 260)
+    {
+        return S_OK;
+    }
+    let original: ShGetFolderPathWFn = original(TRAMP_FOLDER_PATH);
+    // SAFETY: forwarding identical arguments to the original function.
+    unsafe { original(hwnd, csidl, htoken, dwflags, pszpath) }
+}
+
 fn install_hooks() -> bool {
     if HOOKS.get().is_some() {
         return true;
     }
-    let entries: [(*const (), *const (), usize); 9] = [
+    let entries: [(*const (), *const (), usize); 11] = [
         (
             RegOpenKeyExW as *const (),
             hook_reg_open_key_ex as *const (),
@@ -765,6 +882,16 @@ fn install_hooks() -> bool {
             RegCloseKey as *const (),
             hook_reg_close_key as *const (),
             TRAMP_CLOSE,
+        ),
+        (
+            SHGetKnownFolderPath as *const (),
+            hook_get_known_folder_path as *const (),
+            TRAMP_KNOWN_FOLDER,
+        ),
+        (
+            SHGetFolderPathW as *const (),
+            hook_get_folder_path_w as *const (),
+            TRAMP_FOLDER_PATH,
         ),
     ];
     let mut detours = Vec::with_capacity(entries.len());

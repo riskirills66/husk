@@ -988,11 +988,11 @@ fn spawn_process_in_job(
     let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
     let mut attribute_list: LPPROC_THREAD_ATTRIBUTE_LIST = std::ptr::null_mut();
-    let mut attribute_buffer: Vec<u8> = Vec::new();
+    let mut attribute_buffer: Vec<usize> = Vec::new();
     let mut package_psid: windows_sys::Win32::Security::PSID = std::ptr::null_mut();
     let mut capability_sids: Vec<windows_sys::Win32::Security::PSID> = Vec::new();
-    // The attribute list points at these buffers; keep them alive through CreateProcessAsUser.
-    let mut security_holder: Option<(Vec<SID_AND_ATTRIBUTES>, SECURITY_CAPABILITIES)> = None;
+    // UpdateProcThreadAttribute stores lpValue pointers until DeleteProcThreadAttributeList.
+    let mut security_holder: Option<(Vec<SID_AND_ATTRIBUTES>, Box<SECURITY_CAPABILITIES>)> = None;
     let mut creation_flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
     if let Some(package_sid) = package_sid {
         startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -1004,7 +1004,7 @@ fn spawn_process_in_job(
         if size == 0 {
             return Err(LaunchError::internal("cannot size process attribute list"));
         }
-        attribute_buffer = vec![0u8; size];
+        attribute_buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
         attribute_list = attribute_buffer.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
         // SAFETY: attribute_buffer is suitably sized for one attribute.
         if unsafe { InitializeProcThreadAttributeList(attribute_list, 1, 0, &mut size) } == 0 {
@@ -1025,7 +1025,7 @@ fn spawn_process_in_job(
                 Attributes: SE_GROUP_ENABLED as u32,
             })
             .collect();
-        let capabilities = SECURITY_CAPABILITIES {
+        let capabilities = Box::new(SECURITY_CAPABILITIES {
             AppContainerSid: package_psid,
             Capabilities: if entries.is_empty() {
                 std::ptr::null_mut()
@@ -1034,14 +1034,14 @@ fn spawn_process_in_job(
             },
             CapabilityCount: entries.len() as u32,
             Reserved: 0,
-        };
-        // SAFETY: security capabilities and entries stay alive through process creation.
+        });
+        // SAFETY: Box keeps the SECURITY_CAPABILITIES address stable until the list is destroyed.
         let updated = unsafe {
             UpdateProcThreadAttribute(
                 attribute_list,
                 0,
                 PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
-                &capabilities as *const SECURITY_CAPABILITIES as *const core::ffi::c_void,
+                &*capabilities as *const SECURITY_CAPABILITIES as *const core::ffi::c_void,
                 std::mem::size_of::<SECURITY_CAPABILITIES>(),
                 std::ptr::null_mut(),
                 std::ptr::null(),
@@ -1092,13 +1092,14 @@ fn spawn_process_in_job(
         )
     };
     let create_error = io::Error::last_os_error();
-    drop(security_holder);
+    crate::debug_log(&format!("spawn: CreateProcessAsUser returned {created}"));
     if !attribute_list.is_null() {
         // SAFETY: attribute_list was initialized above.
         unsafe {
             DeleteProcThreadAttributeList(attribute_list);
         }
     }
+    drop(security_holder);
     drop(attribute_buffer);
     if !package_psid.is_null() {
         // SAFETY: package_psid came from ConvertStringSidToSidW.

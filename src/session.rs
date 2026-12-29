@@ -2163,8 +2163,6 @@ fn spawn_desktop_hotkey_thread(
                 0x24,
             )
         };
-        let fullscreen_registered =
-            unsafe { RegisterHotKey(std::ptr::null_mut(), HOTKEY_FULLSCREEN, 0, 0x7A) };
         let registration_error = std::io::Error::last_os_error();
         let _ = ready_tx.send((
             thread_id,
@@ -2183,14 +2181,6 @@ fn spawn_desktop_hotkey_thread(
                 break;
             }
             if msg.message == WM_HOTKEY {
-                if msg.wParam as i32 == HOTKEY_FULLSCREEN {
-                    if let Some(bar) = bar
-                        && let Some(state) = get_bar_state(bar)
-                    {
-                        toggle_fullscreen(bar, state);
-                    }
-                    continue;
-                }
                 let method = if msg.wParam as i32 == HOTKEY_LOCK {
                     "hotkey_lock"
                 } else {
@@ -2228,9 +2218,6 @@ fn spawn_desktop_hotkey_thread(
             if home_registered != 0 {
                 UnregisterHotKey(std::ptr::null_mut(), HOTKEY_HOME);
             }
-            if fullscreen_registered != 0 {
-                UnregisterHotKey(std::ptr::null_mut(), HOTKEY_FULLSCREEN);
-            }
         }
     });
     let (thread_id, lock_registered, home_registered, error) =
@@ -2252,16 +2239,6 @@ const SANDBOX_BAR_HEIGHT: i32 = 30;
 const SANDBOX_BAR_BUTTON_WIDTH: i32 = 30;
 #[cfg(windows)]
 const SANDBOX_BAR_BUTTON_GAP: i32 = 2;
-#[cfg(windows)]
-const HOTKEY_FULLSCREEN: i32 = 3;
-
-#[cfg(windows)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BarWindowMode {
-    Normal,
-    Maximized,
-    Fullscreen,
-}
 
 #[cfg(windows)]
 struct SandboxBarState {
@@ -2270,10 +2247,6 @@ struct SandboxBarState {
     profile_name: String,
     font: windows_sys::Win32::Graphics::Gdi::HFONT,
     app_hwnd: windows_sys::Win32::Foundation::HWND,
-    mode: BarWindowMode,
-    normal_rect: windows_sys::Win32::Foundation::RECT,
-    pre_fullscreen_mode: BarWindowMode,
-    pre_fullscreen_rect: windows_sys::Win32::Foundation::RECT,
     dragging: bool,
     drag_cursor: windows_sys::Win32::Foundation::POINT,
     drag_window: windows_sys::Win32::Foundation::POINT,
@@ -2285,28 +2258,26 @@ fn bar_rgb(red: u8, green: u8, blue: u8) -> u32 {
 }
 
 #[cfg(windows)]
-fn bar_button_rects(width: i32) -> [windows_sys::Win32::Foundation::RECT; 4] {
+fn bar_button_rects(width: i32) -> [windows_sys::Win32::Foundation::RECT; 2] {
     use windows_sys::Win32::Foundation::RECT;
-    let total = SANDBOX_BAR_BUTTON_WIDTH * 4 + SANDBOX_BAR_BUTTON_GAP * 3;
+    let total = SANDBOX_BAR_BUTTON_WIDTH * 2 + SANDBOX_BAR_BUTTON_GAP;
     let start = (width - 8 - total).max(0);
     let top = 4;
     let bottom = SANDBOX_BAR_HEIGHT - 4;
-    let mut rects = [RECT {
-        left: 0,
-        top,
-        right: 0,
-        bottom,
-    }; 4];
-    for (index, rect) in rects.iter_mut().enumerate() {
-        let left = start + index as i32 * (SANDBOX_BAR_BUTTON_WIDTH + SANDBOX_BAR_BUTTON_GAP);
-        *rect = RECT {
-            left,
+    [
+        RECT {
+            left: start,
             top,
-            right: left + SANDBOX_BAR_BUTTON_WIDTH,
+            right: start + SANDBOX_BAR_BUTTON_WIDTH,
             bottom,
-        };
-    }
-    rects
+        },
+        RECT {
+            left: start + SANDBOX_BAR_BUTTON_WIDTH + SANDBOX_BAR_BUTTON_GAP,
+            top,
+            right: start + SANDBOX_BAR_BUTTON_WIDTH * 2 + SANDBOX_BAR_BUTTON_GAP,
+            bottom,
+        },
+    ]
 }
 
 #[cfg(windows)]
@@ -2486,7 +2457,6 @@ fn ensure_sandbox_app(state: &mut SandboxBarState) -> Option<windows_sys::Win32:
     };
     if !state.app_hwnd.is_null() && unsafe { IsWindow(state.app_hwnd) } == 0 {
         state.app_hwnd = std::ptr::null_mut();
-        state.mode = BarWindowMode::Normal;
     }
     if state.app_hwnd.is_null() {
         state.app_hwnd = find_sandbox_app_window();
@@ -2523,142 +2493,27 @@ fn ensure_sandbox_app(state: &mut SandboxBarState) -> Option<windows_sys::Win32:
         let covers_screen = (width >= screen_width - 8 && height >= screen_height - 8)
             || (rect.top < SANDBOX_BAR_HEIGHT && height >= screen_height - SANDBOX_BAR_HEIGHT - 8);
         if covers_screen {
-            let target = centered_default_rect(work);
-            apply_app_rect(app, target, false);
-            state.normal_rect = target;
+            apply_app_rect(app, centered_default_rect(work), false);
         } else {
+            let mut changed = false;
             if rect.top < SANDBOX_BAR_HEIGHT {
                 let delta = SANDBOX_BAR_HEIGHT - rect.top;
                 rect.top += delta;
                 rect.bottom += delta;
+                changed = true;
             }
             if rect.left < 0 {
                 let delta = -rect.left;
                 rect.left = 0;
                 rect.right += delta;
+                changed = true;
             }
-            state.normal_rect = rect;
-            apply_app_rect(app, rect, false);
+            if changed {
+                apply_app_rect(app, rect, false);
+            }
         }
-        state.mode = BarWindowMode::Normal;
     }
     Some(state.app_hwnd)
-}
-
-#[cfg(windows)]
-fn toggle_maximize(bar_hwnd: windows_sys::Win32::Foundation::HWND, state: &mut SandboxBarState) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, IsWindowVisible, SM_CXSCREEN, SM_CYSCREEN,
-    };
-    let Some(app) = ensure_sandbox_app(state) else {
-        return;
-    };
-    let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let screen_height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    let work = bar_work_rect(screen_width, screen_height);
-    match state.mode {
-        BarWindowMode::Normal => {
-            let rect: windows_sys::Win32::Foundation::RECT = unsafe {
-                let mut rect = std::mem::zeroed();
-                windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(app, &mut rect);
-                rect
-            };
-            if rect.right - rect.left >= 200 && rect.bottom - rect.top >= 150 {
-                state.normal_rect = rect;
-            }
-            apply_app_rect(app, work, false);
-            state.mode = BarWindowMode::Maximized;
-        }
-        BarWindowMode::Maximized => {
-            apply_app_rect(app, state.normal_rect, false);
-            state.mode = BarWindowMode::Normal;
-        }
-        BarWindowMode::Fullscreen => {
-            state.mode = BarWindowMode::Maximized;
-            apply_app_rect(app, work, false);
-            if unsafe { IsWindowVisible(bar_hwnd) } == 0 {
-                // SAFETY: bar window is owned by this thread.
-                unsafe {
-                    windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                        bar_hwnd,
-                        windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
-                    );
-                }
-            }
-        }
-    }
-    unsafe {
-        windows_sys::Win32::Graphics::Gdi::InvalidateRect(bar_hwnd, std::ptr::null(), 1);
-    }
-}
-
-#[cfg(windows)]
-fn toggle_fullscreen(bar_hwnd: windows_sys::Win32::Foundation::HWND, state: &mut SandboxBarState) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
-        SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
-    };
-    let Some(app) = ensure_sandbox_app(state) else {
-        return;
-    };
-    let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let screen_height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    let work = bar_work_rect(screen_width, screen_height);
-    match state.mode {
-        BarWindowMode::Fullscreen => {
-            let restored_mode = state.pre_fullscreen_mode;
-            let restored_rect = match restored_mode {
-                BarWindowMode::Maximized => work,
-                _ => state.pre_fullscreen_rect,
-            };
-            apply_app_rect(app, restored_rect, false);
-            state.mode = restored_mode;
-            // SAFETY: bar belongs to this thread.
-            unsafe {
-                ShowWindow(bar_hwnd, SW_SHOWNOACTIVATE);
-                SetWindowPos(
-                    bar_hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    screen_width,
-                    SANDBOX_BAR_HEIGHT,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
-        }
-        mode => {
-            state.pre_fullscreen_mode = mode;
-            state.pre_fullscreen_rect = if mode == BarWindowMode::Maximized {
-                state.normal_rect
-            } else {
-                let rect: windows_sys::Win32::Foundation::RECT = unsafe {
-                    let mut rect = std::mem::zeroed();
-                    windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(app, &mut rect);
-                    rect
-                };
-                rect
-            };
-            apply_app_rect(
-                app,
-                windows_sys::Win32::Foundation::RECT {
-                    left: 0,
-                    top: 0,
-                    right: screen_width,
-                    bottom: screen_height,
-                },
-                false,
-            );
-            state.mode = BarWindowMode::Fullscreen;
-            // SAFETY: bar belongs to this thread.
-            unsafe {
-                ShowWindow(bar_hwnd, SW_HIDE);
-            }
-        }
-    }
-    unsafe {
-        windows_sys::Win32::Graphics::Gdi::InvalidateRect(bar_hwnd, std::ptr::null(), 1);
-    }
 }
 
 #[cfg(windows)]
@@ -2670,26 +2525,7 @@ fn bar_timer(hwnd: windows_sys::Win32::Foundation::HWND) {
     let Some(state) = get_bar_state(hwnd) else {
         return;
     };
-    if state.mode == BarWindowMode::Fullscreen {
-        let alive = !state.app_hwnd.is_null()
-            && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(state.app_hwnd) }
-                != 0;
-        if !alive {
-            state.mode = state.pre_fullscreen_mode;
-            state.app_hwnd = std::ptr::null_mut();
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    hwnd,
-                    windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
-                );
-            }
-        }
-        return;
-    }
-    if let Some(app) = ensure_sandbox_app(state)
-        && state.mode == BarWindowMode::Normal
-        && !state.dragging
-    {
+    if let Some(app) = ensure_sandbox_app(state) {
         let mut rect: windows_sys::Win32::Foundation::RECT = unsafe {
             let mut rect = std::mem::zeroed();
             windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(app, &mut rect);
@@ -2700,9 +2536,6 @@ fn bar_timer(hwnd: windows_sys::Win32::Foundation::HWND) {
             rect.top += delta;
             rect.bottom += delta;
             apply_app_rect(app, rect, false);
-        }
-        if rect.right - rect.left >= 200 && rect.bottom - rect.top >= 150 {
-            state.normal_rect = rect;
         }
     }
     if unsafe { IsWindowVisible(hwnd) } != 0 {
@@ -2742,15 +2575,14 @@ unsafe fn draw_window_glyph(
     hdc: windows_sys::Win32::Graphics::Gdi::HDC,
     rect: &windows_sys::Win32::Foundation::RECT,
     id: u32,
-    mode: BarWindowMode,
 ) {
     use windows_sys::Win32::Graphics::Gdi::{
-        CreatePen, DeleteObject, GetStockObject, LineTo, MoveToEx, NULL_BRUSH, PS_SOLID, Rectangle,
+        CreatePen, DeleteObject, GetStockObject, LineTo, MoveToEx, NULL_BRUSH, PS_SOLID,
         SelectObject,
     };
     let cx = (rect.left + rect.right) / 2;
     let cy = (rect.top + rect.bottom) / 2;
-    let color = if id == 4 {
+    let color = if id == 2 {
         bar_rgb(185, 28, 28)
     } else {
         bar_rgb(55, 65, 81)
@@ -2760,40 +2592,14 @@ unsafe fn draw_window_glyph(
         let pen = CreatePen(PS_SOLID, 1, color);
         let old_pen = SelectObject(hdc, pen as _);
         let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH) as _);
-        match id {
-            1 => {
-                MoveToEx(hdc, cx - 4, cy + 3, std::ptr::null_mut());
-                LineTo(hdc, cx + 4, cy + 3);
-            }
-            2 => {
-                if mode == BarWindowMode::Maximized {
-                    Rectangle(hdc, cx - 5, cy - 3, cx + 2, cy + 4);
-                    Rectangle(hdc, cx - 2, cy - 5, cx + 5, cy + 2);
-                } else {
-                    Rectangle(hdc, cx - 4, cy - 4, cx + 4, cy + 4);
-                }
-            }
-            3 => {
-                let r = 5;
-                let arm = 3;
-                // Four corner brackets for fullscreen.
-                for (sx, sy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
-                    let x = cx + sx * r;
-                    let y = cy + sy * r;
-                    let x2 = x - sx * arm;
-                    let y2 = y - sy * arm;
-                    MoveToEx(hdc, x2, y, std::ptr::null_mut());
-                    LineTo(hdc, x, y);
-                    LineTo(hdc, x, y2);
-                }
-            }
-            4 => {
-                MoveToEx(hdc, cx - 4, cy - 4, std::ptr::null_mut());
-                LineTo(hdc, cx + 4, cy + 4);
-                MoveToEx(hdc, cx + 4, cy - 4, std::ptr::null_mut());
-                LineTo(hdc, cx - 4, cy + 4);
-            }
-            _ => {}
+        if id == 1 {
+            MoveToEx(hdc, cx - 4, cy + 3, std::ptr::null_mut());
+            LineTo(hdc, cx + 4, cy + 3);
+        } else {
+            MoveToEx(hdc, cx - 4, cy - 4, std::ptr::null_mut());
+            LineTo(hdc, cx + 4, cy + 4);
+            MoveToEx(hdc, cx + 4, cy - 4, std::ptr::null_mut());
+            LineTo(hdc, cx - 4, cy + 4);
         }
         SelectObject(hdc, old_brush);
         SelectObject(hdc, old_pen);
@@ -2820,8 +2626,8 @@ unsafe extern "system" fn sandbox_bar_wndproc(
         DefWindowProcW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetSystemMetrics,
         GetWindowLongPtrW, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
         SWP_NOSIZE as SWP_KEEP_SIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
-        WM_CAPTURECHANGED, WM_COMMAND, WM_DRAWITEM, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_TIMER,
+        WM_CAPTURECHANGED, WM_COMMAND, WM_DRAWITEM, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_TIMER,
     };
     match msg {
         WM_COMMAND => {
@@ -2829,9 +2635,7 @@ unsafe extern "system" fn sandbox_bar_wndproc(
             if let Some(state) = get_bar_state(hwnd) {
                 match id {
                     1 => send_bar_action(state, "minimize"),
-                    2 => toggle_maximize(hwnd, state),
-                    3 => toggle_fullscreen(hwnd, state),
-                    4 => send_bar_action(state, "bar_terminate"),
+                    2 => send_bar_action(state, "bar_terminate"),
                     _ => {}
                 }
             }
@@ -2842,16 +2646,12 @@ unsafe extern "system" fn sandbox_bar_wndproc(
             if !item.is_null() {
                 // SAFETY: lparam is a DRAWITEMSTRUCT for a child owner-draw button.
                 let item = unsafe { &*item };
-                if !(1..=4).contains(&item.CtlID) {
+                if !(1..=2).contains(&item.CtlID) {
                     return 0;
                 }
-                let state = get_bar_state(hwnd);
-                let mode = state
-                    .map(|state| state.mode)
-                    .unwrap_or(BarWindowMode::Normal);
                 let selected = item.itemState & ODS_SELECTED != 0;
                 let fill = if selected {
-                    if item.CtlID == 4 {
+                    if item.CtlID == 2 {
                         bar_rgb(254, 226, 226)
                     } else {
                         bar_rgb(229, 231, 235)
@@ -2862,7 +2662,7 @@ unsafe extern "system" fn sandbox_bar_wndproc(
                 // SAFETY: hDC/rcItem come from the system DRAWITEMSTRUCT.
                 unsafe {
                     paint_bar_button(item.hDC, &item.rcItem, fill);
-                    draw_window_glyph(item.hDC, &item.rcItem, item.CtlID, mode);
+                    draw_window_glyph(item.hDC, &item.rcItem, item.CtlID);
                 }
                 return 1;
             }
@@ -2907,7 +2707,7 @@ unsafe extern "system" fn sandbox_bar_wndproc(
                 let rects = bar_button_rects(client.right);
                 let label = {
                     if let Some(state) = get_bar_state(hwnd) {
-                        format!("Husk Sandbox  —  {}", state.profile_name)
+                        format!("Husk Sandbox  \u{2014}  {}", state.profile_name)
                     } else {
                         String::from("Husk Sandbox")
                     }
@@ -2933,7 +2733,6 @@ unsafe extern "system" fn sandbox_bar_wndproc(
         }
         WM_LBUTTONDOWN => {
             if let Some(state) = get_bar_state(hwnd)
-                && state.mode == BarWindowMode::Normal
                 && !state.app_hwnd.is_null()
                 && !state.dragging
             {
@@ -2958,7 +2757,6 @@ unsafe extern "system" fn sandbox_bar_wndproc(
             if let Some(state) = get_bar_state(hwnd)
                 && state.dragging
                 && !state.app_hwnd.is_null()
-                && state.mode == BarWindowMode::Normal
             {
                 let mut cursor: POINT = unsafe { std::mem::zeroed() };
                 // SAFETY: cursor is an out pointer.
@@ -2974,17 +2772,10 @@ unsafe extern "system" fn sandbox_bar_wndproc(
                     GetWindowRect(app, &mut rect);
                 }
                 let width = rect.right - rect.left;
-                let height = rect.bottom - rect.top;
                 let mut left = state.drag_window.x + (cursor.x - state.drag_cursor.x);
                 let mut top = state.drag_window.y + (cursor.y - state.drag_cursor.y);
                 left = left.clamp(-(width - 80), screen_width - 80);
                 top = top.clamp(SANDBOX_BAR_HEIGHT, screen_height - 60);
-                state.normal_rect = RECT {
-                    left,
-                    top,
-                    right: left + width,
-                    bottom: top + height,
-                };
                 // SAFETY: app is live and we are only moving it.
                 unsafe {
                     SetWindowPos(
@@ -3011,12 +2802,6 @@ unsafe extern "system" fn sandbox_bar_wndproc(
                         ReleaseCapture();
                     }
                 }
-            }
-            0
-        }
-        WM_LBUTTONDBLCLK => {
-            if let Some(state) = get_bar_state(hwnd) {
-                toggle_maximize(hwnd, state);
             }
             0
         }
@@ -3055,16 +2840,15 @@ fn create_sandbox_bar_window(
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BS_OWNERDRAW, CS_DBLCLKS, CreateWindowExW, GWLP_USERDATA, GetSystemMetrics, HWND_TOPMOST,
-        IDC_ARROW, LoadCursorW, RegisterClassW, SM_CXSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-        SWP_SHOWWINDOW, SetTimer, SetWindowLongPtrW, SetWindowPos, WNDCLASSW, WS_CHILD,
-        WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+        BS_OWNERDRAW, CreateWindowExW, GWLP_USERDATA, GetSystemMetrics, HWND_TOPMOST, IDC_ARROW,
+        LoadCursorW, RegisterClassW, SM_CXSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer,
+        SetWindowLongPtrW, SetWindowPos, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
     };
     static CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
     let registered = *CLASS_REGISTERED.get_or_init(|| {
         let class_name = crate::wide("HuskSandboxBar");
         let mut window_class: WNDCLASSW = unsafe { std::mem::zeroed() };
-        window_class.style = CS_DBLCLKS;
         window_class.lpfnWndProc = Some(sandbox_bar_wndproc);
         window_class.hInstance = unsafe { GetModuleHandleW(std::ptr::null()) };
         window_class.hCursor = unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) };
@@ -3123,10 +2907,6 @@ fn create_sandbox_bar_window(
         profile_name: profile_name.to_string(),
         font,
         app_hwnd: std::ptr::null_mut(),
-        mode: BarWindowMode::Normal,
-        normal_rect: unsafe { std::mem::zeroed() },
-        pre_fullscreen_mode: BarWindowMode::Normal,
-        pre_fullscreen_rect: unsafe { std::mem::zeroed() },
         dragging: false,
         drag_cursor: unsafe { std::mem::zeroed() },
         drag_window: unsafe { std::mem::zeroed() },
@@ -3163,7 +2943,6 @@ fn create_sandbox_bar_window(
         );
         SetTimer(hwnd, 1, 250, None);
     }
-    let _ = SW_SHOWNOACTIVATE;
     Some(hwnd)
 }
 

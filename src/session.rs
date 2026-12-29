@@ -193,8 +193,7 @@ pub fn run_session_host() -> Result<(), String> {
             .try_clone()
             .map_err(|error| format!("cannot duplicate session pipe: {error}"))?;
         let writer = Arc::new(Mutex::new(writer_stream));
-        let mut runtime = SessionRuntime::new();
-        start_hotkey_thread(Arc::clone(&writer), Arc::clone(&runtime.active_profile));
+        let mut runtime = SessionRuntime::new(Arc::clone(&writer));
         loop {
             let request: Option<Request> = crate::ipc::read_frame(&mut stream)
                 .map_err(|error| format!("session pipe read failed: {error}"))?;
@@ -758,10 +757,38 @@ struct DesktopEntry {
     handle: windows_sys::Win32::System::StationsAndDesktops::HDESK,
     package_sid: String,
     profile_id: Option<String>,
+    hotkey_thread: Option<HotkeyThread>,
+}
+
+#[cfg(windows)]
+struct HotkeyThread {
+    thread_id: u32,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl HotkeyThread {
+    fn stop(mut self) {
+        if self.thread_id != 0 {
+            // SAFETY: thread_id belongs to a live message loop; WM_QUIT ends it.
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                    self.thread_id,
+                    windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                    0,
+                    0,
+                );
+            }
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[cfg(windows)]
 struct SessionRuntime {
+    writer: Arc<Mutex<PipeStream>>,
     active_profile: Arc<Mutex<Option<String>>>,
     desktops: HashMap<String, DesktopEntry>,
     brokers: HashMap<String, BrokerHandle>,
@@ -771,8 +798,9 @@ struct SessionRuntime {
 
 #[cfg(windows)]
 impl SessionRuntime {
-    fn new() -> Self {
+    fn new(writer: Arc<Mutex<PipeStream>>) -> Self {
         Self {
+            writer,
             active_profile: Arc::new(Mutex::new(None)),
             desktops: HashMap::new(),
             brokers: HashMap::new(),
@@ -878,7 +906,10 @@ impl SessionRuntime {
                     }
                     return Response::error(request.id, ErrorCode::PolicyFailed, message);
                 }
-                if let Some(previous) = self.desktops.remove(&name) {
+                if let Some(mut previous) = self.desktops.remove(&name) {
+                    if let Some(hotkey) = previous.hotkey_thread.take() {
+                        hotkey.stop();
+                    }
                     // SAFETY: previous handle was owned by this runtime.
                     unsafe {
                         windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(
@@ -886,6 +917,12 @@ impl SessionRuntime {
                         );
                     }
                 }
+                let hotkey_thread = spawn_desktop_hotkey_thread(
+                    handle,
+                    Arc::clone(&self.writer),
+                    Arc::clone(&self.active_profile),
+                    &name,
+                );
                 self.desktops.insert(
                     name,
                     DesktopEntry {
@@ -896,6 +933,7 @@ impl SessionRuntime {
                             .get("profile_id")
                             .and_then(Value::as_str)
                             .map(str::to_string),
+                        hotkey_thread: Some(hotkey_thread),
                     },
                 );
                 Response::ok(request.id, json!({"ok": true}))
@@ -971,9 +1009,12 @@ impl SessionRuntime {
                 *active = None;
             }
         }
-        let Some(entry) = self.desktops.remove(&name) else {
+        let Some(mut entry) = self.desktops.remove(&name) else {
             return Response::ok(request.id, json!({"ok": true}));
         };
+        if let Some(hotkey) = entry.hotkey_thread.take() {
+            hotkey.stop();
+        }
         // SAFETY: handle is owned by this runtime.
         unsafe {
             windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(entry.handle);
@@ -1015,7 +1056,10 @@ impl SessionRuntime {
         for (_, mut broker) in self.brokers.drain() {
             broker.stop();
         }
-        for (_, entry) in self.desktops.drain() {
+        for (_, mut entry) in self.desktops.drain() {
+            if let Some(hotkey) = entry.hotkey_thread.take() {
+                hotkey.stop();
+            }
             // SAFETY: handle is owned by this runtime.
             unsafe {
                 windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(entry.handle);
@@ -1029,71 +1073,6 @@ impl Drop for SessionRuntime {
     fn drop(&mut self) {
         self.shutdown();
     }
-}
-
-#[cfg(windows)]
-fn start_hotkey_thread(writer: Arc<Mutex<PipeStream>>, active_profile: Arc<Mutex<Option<String>>>) {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MOD_ALT, MOD_CONTROL, RegisterHotKey, UnregisterHotKey,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
-    const HOTKEY_LOCK: i32 = 1;
-    const HOTKEY_HOME: i32 = 2;
-    thread::spawn(move || {
-        // SAFETY: thread message queue hotkey registration with null window.
-        let lock_registered = unsafe {
-            RegisterHotKey(
-                std::ptr::null_mut(),
-                HOTKEY_LOCK,
-                MOD_CONTROL | MOD_ALT,
-                0x4C,
-            )
-        };
-        let home_registered = unsafe {
-            RegisterHotKey(
-                std::ptr::null_mut(),
-                HOTKEY_HOME,
-                MOD_CONTROL | MOD_ALT,
-                0x24,
-            )
-        };
-        if lock_registered == 0 && home_registered == 0 {
-            return;
-        }
-        let mut msg: MSG = unsafe { std::mem::zeroed() };
-        loop {
-            // SAFETY: thread message loop for WM_HOTKEY delivery.
-            let result =
-                unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), WM_HOTKEY, WM_HOTKEY) };
-            if result <= 0 {
-                break;
-            }
-            let method = if msg.wParam as i32 == HOTKEY_LOCK {
-                "hotkey_lock"
-            } else {
-                "hotkey_home"
-            };
-            let Some(profile_id) = active_profile.lock().ok().and_then(|active| active.clone())
-            else {
-                continue;
-            };
-            let request = Request::new(1_000_000, method, json!({"profile_id": profile_id}));
-            if let Ok(mut writer) = writer.lock()
-                && crate::ipc::write_frame(&mut *writer, &request).is_err()
-            {
-                break;
-            }
-        }
-        // SAFETY: release registered hotkeys on thread exit.
-        unsafe {
-            if lock_registered != 0 {
-                UnregisterHotKey(std::ptr::null_mut(), HOTKEY_LOCK);
-            }
-            if home_registered != 0 {
-                UnregisterHotKey(std::ptr::null_mut(), HOTKEY_HOME);
-            }
-        }
-    });
 }
 
 // ---------- Registry broker ----------
@@ -2098,6 +2077,112 @@ pub fn start_broker(store: &Store, profile: &Profile) -> Result<BrokerHandle, Re
         accept_thread: Some(accept_thread),
         connections,
     })
+}
+
+#[cfg(windows)]
+fn spawn_desktop_hotkey_thread(
+    desktop: windows_sys::Win32::System::StationsAndDesktops::HDESK,
+    writer: Arc<Mutex<PipeStream>>,
+    active_profile: Arc<Mutex<Option<String>>>,
+    desktop_name: &str,
+) -> HotkeyThread {
+    use windows_sys::Win32::System::StationsAndDesktops::SetThreadDesktop;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_CONTROL, RegisterHotKey, UnregisterHotKey,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+    const HOTKEY_LOCK: i32 = 1;
+    const HOTKEY_HOME: i32 = 2;
+    let desktop_label = desktop_name.to_string();
+    let desktop_raw = desktop as usize;
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let handle = thread::spawn(move || {
+        // SAFETY: fresh thread with no message queue or user/gdi objects yet.
+        let attached = unsafe { SetThreadDesktop(desktop_raw as _) } != 0;
+        if !attached {
+            let _ = ready_tx.send((0u32, 0i32, 0i32, std::io::Error::last_os_error()));
+            return;
+        }
+        let thread_id = unsafe { GetCurrentThreadId() };
+        // SAFETY: thread is attached to the sandbox desktop.
+        let lock_registered = unsafe {
+            RegisterHotKey(
+                std::ptr::null_mut(),
+                HOTKEY_LOCK,
+                MOD_CONTROL | MOD_ALT,
+                0x4C,
+            )
+        };
+        let home_registered = unsafe {
+            RegisterHotKey(
+                std::ptr::null_mut(),
+                HOTKEY_HOME,
+                MOD_CONTROL | MOD_ALT,
+                0x24,
+            )
+        };
+        let registration_error = std::io::Error::last_os_error();
+        let _ = ready_tx.send((
+            thread_id,
+            lock_registered,
+            home_registered,
+            registration_error,
+        ));
+        if lock_registered == 0 && home_registered == 0 {
+            return;
+        }
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        loop {
+            // SAFETY: thread message loop in the attached desktop's queue.
+            let result = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+            if result <= 0 {
+                break;
+            }
+            if msg.message != WM_HOTKEY {
+                continue;
+            }
+            let method = if msg.wParam as i32 == HOTKEY_LOCK {
+                "hotkey_lock"
+            } else {
+                "hotkey_home"
+            };
+            let Some(profile_id) = active_profile.lock().ok().and_then(|active| active.clone())
+            else {
+                continue;
+            };
+            let request = Request::new(1_000_000, method, json!({"profile_id": profile_id}));
+            if let Ok(mut writer) = writer.lock()
+                && crate::ipc::write_frame(&mut *writer, &request).is_err()
+            {
+                break;
+            }
+        }
+        // SAFETY: release registered hotkeys on thread exit.
+        unsafe {
+            if lock_registered != 0 {
+                UnregisterHotKey(std::ptr::null_mut(), HOTKEY_LOCK);
+            }
+            if home_registered != 0 {
+                UnregisterHotKey(std::ptr::null_mut(), HOTKEY_HOME);
+            }
+        }
+    });
+    let (thread_id, lock_registered, home_registered, error) =
+        ready_rx
+            .recv()
+            .unwrap_or((0, 0, 0, std::io::Error::from_raw_os_error(-1)));
+    crate::debug_log(&format!(
+        "session: desktop hotkeys desktop={desktop_label} tid={thread_id} lock={lock_registered} home={home_registered} err={error}"
+    ));
+    HotkeyThread {
+        thread_id: if lock_registered != 0 || home_registered != 0 {
+            thread_id
+        } else {
+            0
+        },
+        handle: Some(handle),
+    }
 }
 
 #[cfg(test)]

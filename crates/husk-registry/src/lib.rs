@@ -6,12 +6,13 @@
 //! unknown handles fail closed. AppContainer itself denies host registry writes,
 //! so this shim is a compatibility layer, not the security boundary.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use detour::RawDetour;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Foundation::{
@@ -19,8 +20,11 @@ use windows_sys::Win32::Foundation::{
     ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
 };
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+use windows_sys::Win32::Security::Credentials::{
+    CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW,
+};
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING, ReadFile, WriteFile};
-use windows_sys::Win32::System::Com::CoTaskMemAlloc;
+use windows_sys::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteValueW,
     RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -37,7 +41,7 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_PIPE_BUSY: u32 = 231;
 
-static TRAMPOLINES: [AtomicPtr<c_void>; 11] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 11];
+static TRAMPOLINES: [AtomicPtr<c_void>; 15] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 15];
 static HOOKS: OnceLock<Mutex<Vec<RawDetour>>> = OnceLock::new();
 static TOKENS: LazyLock<Mutex<HashMap<usize, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
@@ -59,6 +63,12 @@ const TRAMP_ENUM_VALUE: usize = 7;
 const TRAMP_CLOSE: usize = 8;
 const TRAMP_KNOWN_FOLDER: usize = 9;
 const TRAMP_FOLDER_PATH: usize = 10;
+const TRAMP_CRED_WRITE: usize = 11;
+const TRAMP_CRED_READ: usize = 12;
+const TRAMP_CRED_DELETE: usize = 13;
+const TRAMP_CRED_FREE: usize = 14;
+static CRED_BUFFERS: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+const ERROR_NOT_FOUND: u32 = 1168;
 const S_OK: i32 = 0;
 const E_OUTOFMEMORY: i32 = 0x8007_000E_u32 as i32;
 
@@ -833,11 +843,232 @@ unsafe extern "system" fn hook_get_folder_path_w(
     unsafe { original(hwnd, csidl, htoken, dwflags, pszpath) }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredCredential {
+    username: String,
+    secret_hex: String,
+    persist: u32,
+}
+
+fn credential_store_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var("LOCALAPPDATA")
+        .or_else(|_| std::env::var("APPDATA"))
+        .ok()?;
+    if base.is_empty() {
+        return None;
+    }
+    Some(
+        std::path::PathBuf::from(base)
+            .join("Husk")
+            .join("credentials.json"),
+    )
+}
+
+fn load_credential_store() -> HashMap<String, StoredCredential> {
+    let Some(path) = credential_store_path() else {
+        return HashMap::new();
+    };
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_credential_store(store: &HashMap<String, StoredCredential>) -> bool {
+    let Some(path) = credential_store_path() else {
+        return false;
+    };
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return false;
+    }
+    let Ok(bytes) = serde_json::to_vec_pretty(store) else {
+        return false;
+    };
+    std::fs::write(path, bytes).is_ok()
+}
+
+fn set_last_error(code: u32) {
+    // SAFETY: SetLastError stores the thread's last Win32 error code.
+    unsafe {
+        windows_sys::Win32::Foundation::SetLastError(code);
+    }
+}
+
+unsafe extern "system" fn hook_cred_write(credential: *const CREDENTIALW, _flags: u32) -> i32 {
+    if credential.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: caller passes a valid credential pointer.
+    let credential = unsafe { &*credential };
+    let target = unsafe { pwstr_to_string(credential.TargetName) };
+    if target.is_empty() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let username = unsafe { pwstr_to_string(credential.UserName) };
+    let secret = if credential.CredentialBlob.is_null() || credential.CredentialBlobSize == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: blob pointer/size are supplied by the caller.
+        unsafe {
+            std::slice::from_raw_parts(
+                credential.CredentialBlob,
+                credential.CredentialBlobSize as usize,
+            )
+        }
+        .to_vec()
+    };
+    let Ok(_guard) = CRED_STORE_LOCK.lock() else {
+        set_last_error(ERROR_ACCESS_DENIED);
+        return 0;
+    };
+    let mut store = load_credential_store();
+    store.insert(
+        target,
+        StoredCredential {
+            username,
+            secret_hex: hex_encode(&secret),
+            persist: credential.Persist,
+        },
+    );
+    if !save_credential_store(&store) {
+        set_last_error(ERROR_ACCESS_DENIED);
+        return 0;
+    }
+    1
+}
+
+fn align_up(value: usize, alignment: usize) -> usize {
+    (value + alignment - 1) & !(alignment - 1)
+}
+
+fn build_credential(target: &str, entry: &StoredCredential) -> Option<*mut CREDENTIALW> {
+    let secret = hex_decode(&entry.secret_hex).unwrap_or_default();
+    let target_wide = wide(target);
+    let user_wide = wide(&entry.username);
+    let header = std::mem::size_of::<CREDENTIALW>();
+    let target_offset = align_up(header, 2);
+    let user_offset = align_up(target_offset + target_wide.len() * 2, 2);
+    let blob_offset = align_up(user_offset + user_wide.len() * 2, 1);
+    let total = blob_offset + secret.len();
+    let allocation = unsafe { CoTaskMemAlloc(total) } as *mut u8;
+    if allocation.is_null() {
+        return None;
+    }
+    // SAFETY: allocation is zeroed before fields are populated.
+    unsafe {
+        std::ptr::write_bytes(allocation, 0, total);
+        let credential = allocation as *mut CREDENTIALW;
+        std::ptr::write(credential, CREDENTIALW::default());
+        (*credential).Type = CRED_TYPE_GENERIC;
+        (*credential).Persist = entry.persist.max(1);
+        let target_ptr = allocation.add(target_offset) as *mut u16;
+        std::ptr::copy_nonoverlapping(target_wide.as_ptr(), target_ptr, target_wide.len());
+        (*credential).TargetName = target_ptr;
+        let user_ptr = allocation.add(user_offset) as *mut u16;
+        std::ptr::copy_nonoverlapping(user_wide.as_ptr(), user_ptr, user_wide.len());
+        (*credential).UserName = user_ptr;
+        if !secret.is_empty() {
+            let blob_ptr = allocation.add(blob_offset);
+            std::ptr::copy_nonoverlapping(secret.as_ptr(), blob_ptr, secret.len());
+            (*credential).CredentialBlob = blob_ptr;
+            (*credential).CredentialBlobSize = secret.len() as u32;
+        }
+        if let Ok(mut buffers) = CRED_BUFFERS.lock() {
+            buffers.insert(allocation as usize);
+        }
+        Some(credential)
+    }
+}
+
+unsafe extern "system" fn hook_cred_read(
+    target_name: PCWSTR,
+    _cred_type: u32,
+    _flags: u32,
+    credential: *mut *mut CREDENTIALW,
+) -> i32 {
+    if credential.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: out pointer is valid.
+    unsafe {
+        *credential = std::ptr::null_mut();
+    }
+    let target = unsafe { pwstr_to_string(target_name) };
+    let Ok(_guard) = CRED_STORE_LOCK.lock() else {
+        set_last_error(ERROR_ACCESS_DENIED);
+        return 0;
+    };
+    let store = load_credential_store();
+    let Some(entry) = store.get(&target) else {
+        set_last_error(ERROR_NOT_FOUND);
+        return 0;
+    };
+    let Some(built) = build_credential(&target, entry) else {
+        set_last_error(ERROR_NOT_FOUND);
+        return 0;
+    };
+    // SAFETY: built credential is valid until CredFree.
+    unsafe {
+        *credential = built;
+    }
+    1
+}
+
+unsafe extern "system" fn hook_cred_delete(
+    target_name: PCWSTR,
+    _cred_type: u32,
+    _flags: u32,
+) -> i32 {
+    let target = unsafe { pwstr_to_string(target_name) };
+    let Ok(_guard) = CRED_STORE_LOCK.lock() else {
+        set_last_error(ERROR_ACCESS_DENIED);
+        return 0;
+    };
+    let mut store = load_credential_store();
+    if store.remove(&target).is_none() {
+        set_last_error(ERROR_NOT_FOUND);
+        return 0;
+    }
+    if !save_credential_store(&store) {
+        set_last_error(ERROR_ACCESS_DENIED);
+        return 0;
+    }
+    1
+}
+
+unsafe extern "system" fn hook_cred_free(buffer: *const c_void) {
+    if buffer.is_null() {
+        return;
+    }
+    let owned = CRED_BUFFERS
+        .lock()
+        .ok()
+        .map(|mut buffers| buffers.remove(&(buffer as usize)))
+        .unwrap_or(false);
+    if owned {
+        // SAFETY: buffer was allocated with CoTaskMemAlloc in build_credential.
+        unsafe {
+            CoTaskMemFree(buffer);
+        }
+    } else {
+        let original: unsafe extern "system" fn(*const c_void) = original(TRAMP_CRED_FREE);
+        // SAFETY: pass-through for buffers returned by the system API.
+        unsafe { original(buffer) }
+    }
+}
+
+static CRED_STORE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
 fn install_hooks() -> bool {
     if HOOKS.get().is_some() {
         return true;
     }
-    let entries: [(*const (), *const (), usize); 11] = [
+    let entries: [(*const (), *const (), usize); 15] = [
         (
             RegOpenKeyExW as *const (),
             hook_reg_open_key_ex as *const (),
@@ -893,6 +1124,26 @@ fn install_hooks() -> bool {
             hook_get_folder_path_w as *const (),
             TRAMP_FOLDER_PATH,
         ),
+        (
+            CredWriteW as *const (),
+            hook_cred_write as *const (),
+            TRAMP_CRED_WRITE,
+        ),
+        (
+            CredReadW as *const (),
+            hook_cred_read as *const (),
+            TRAMP_CRED_READ,
+        ),
+        (
+            CredDeleteW as *const (),
+            hook_cred_delete as *const (),
+            TRAMP_CRED_DELETE,
+        ),
+        (
+            CredFree as *const (),
+            hook_cred_free as *const (),
+            TRAMP_CRED_FREE,
+        ),
     ];
     let mut detours = Vec::with_capacity(entries.len());
     for (target, hook, index) in entries {
@@ -929,13 +1180,33 @@ pub extern "system" fn DllMain(_module: *mut c_void, reason: u32, _reserved: *mu
     1
 }
 
-// shortcut: only common Win32 HKCU registry APIs are hooked and child injection via
-// CreateProcessInternalW is not implemented; uninjected children are denied registry writes
-// by AppContainer. Upgrade to CreateProcessInternalW injection if a registered app needs
-// child HKCU compatibility.
+// shortcut: only common HKCU registry APIs, shell known-folder lookups, and Credential Manager
+// calls are shimmed, and child injection via CreateProcessInternalW is not implemented;
+// uninjected children are denied registry writes by AppContainer. Upgrade to child injection if
+// a registered app needs child compatibility.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_buffer_roundtrips_target_user_and_secret() {
+        let entry = StoredCredential {
+            username: "alice".into(),
+            secret_hex: hex_encode(b"s3cr3t"),
+            persist: 2,
+        };
+        let pointer = build_credential("com.test/target", &entry).unwrap();
+        // SAFETY: pointer was constructed by build_credential in this test.
+        unsafe {
+            let credential = &*pointer;
+            assert_eq!(pwstr_to_string(credential.TargetName), "com.test/target");
+            assert_eq!(pwstr_to_string(credential.UserName), "alice");
+            assert_eq!(credential.CredentialBlobSize, 6);
+            let blob = std::slice::from_raw_parts(credential.CredentialBlob, 6);
+            assert_eq!(blob, b"s3cr3t");
+            hook_cred_free(pointer as *const c_void);
+        }
+    }
 
     #[test]
     fn synthetic_handles_are_never_real_and_tokens_round_trip() {

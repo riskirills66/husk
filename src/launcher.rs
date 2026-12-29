@@ -991,6 +991,8 @@ fn spawn_process_in_job(
     let mut attribute_buffer: Vec<u8> = Vec::new();
     let mut package_psid: windows_sys::Win32::Security::PSID = std::ptr::null_mut();
     let mut capability_sids: Vec<windows_sys::Win32::Security::PSID> = Vec::new();
+    // The attribute list points at these buffers; keep them alive through CreateProcessAsUser.
+    let mut security_holder: Option<(Vec<SID_AND_ATTRIBUTES>, SECURITY_CAPABILITIES)> = None;
     let mut creation_flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
     if let Some(package_sid) = package_sid {
         startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -1016,7 +1018,7 @@ fn spawn_process_in_job(
         capability_sids =
             crate::sandbox::capability_sids(&crate::network::appcontainer_capabilities())
                 .map_err(|error| LaunchError::new(error.code, error.message))?;
-        let mut capability_entries: Vec<SID_AND_ATTRIBUTES> = capability_sids
+        let mut entries: Vec<SID_AND_ATTRIBUTES> = capability_sids
             .iter()
             .map(|sid| SID_AND_ATTRIBUTES {
                 Sid: *sid,
@@ -1025,15 +1027,15 @@ fn spawn_process_in_job(
             .collect();
         let capabilities = SECURITY_CAPABILITIES {
             AppContainerSid: package_psid,
-            Capabilities: if capability_entries.is_empty() {
+            Capabilities: if entries.is_empty() {
                 std::ptr::null_mut()
             } else {
-                capability_entries.as_mut_ptr()
+                entries.as_mut_ptr()
             },
-            CapabilityCount: capability_entries.len() as u32,
+            CapabilityCount: entries.len() as u32,
             Reserved: 0,
         };
-        // SAFETY: capabilities and capability entries are valid during UpdateProcThreadAttribute.
+        // SAFETY: security capabilities and entries stay alive through process creation.
         let updated = unsafe {
             UpdateProcThreadAttribute(
                 attribute_list,
@@ -1059,6 +1061,7 @@ fn spawn_process_in_job(
                 "cannot configure AppContainer process attributes: {error}"
             )));
         }
+        security_holder = Some((entries, capabilities));
         startup.lpAttributeList = attribute_list;
         creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
     } else {
@@ -1089,6 +1092,7 @@ fn spawn_process_in_job(
         )
     };
     let create_error = io::Error::last_os_error();
+    drop(security_holder);
     if !attribute_list.is_null() {
         // SAFETY: attribute_list was initialized above.
         unsafe {

@@ -1104,7 +1104,7 @@ fn spawn_process_in_job(
     if created == 0 && create_error.raw_os_error() == Some(2) {
         let mut probe_startup = startup;
         probe_startup.StartupInfo.lpDesktop = std::ptr::null_mut();
-        let mut probe_command_line = original_command_line;
+        let mut probe_command_line = original_command_line.clone();
         let mut probe_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: diagnostic launch with the same token/attributes is immediately terminated
         // before it can run; only the desktop differs to isolate ERROR_FILE_NOT_FOUND.
@@ -1125,13 +1125,78 @@ fn spawn_process_in_job(
         };
         let probe_error = io::Error::last_os_error();
         crate::debug_log(&format!(
-            "spawn: null-desktop probe returned {probe} err={probe_error}"
+            "spawn: null-desktop probe returned {probe} err={probe_error} package_sid={}",
+            package_sid.unwrap_or("<none>")
         ));
         if probe != 0 {
             unsafe {
                 windows_sys::Win32::System::Threading::TerminateProcess(probe_info.hProcess, 1);
                 windows_sys::Win32::Foundation::CloseHandle(probe_info.hThread);
                 windows_sys::Win32::Foundation::CloseHandle(probe_info.hProcess);
+            }
+        }
+        // Probe a system executable that AppContainer tokens can normally execute.
+        let probe_exe = crate::wide(r"C:\Windows\System32\cmd.exe");
+        let mut probe_cmd = crate::wide(r#""C:\Windows\System32\cmd.exe""#);
+        let probe_wd = crate::wide(r"C:\Windows");
+        let mut probe_cmd_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let probe_cmd = unsafe {
+            CreateProcessAsUserW(
+                token,
+                probe_exe.as_ptr(),
+                probe_cmd.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                creation_flags,
+                environment,
+                probe_wd.as_ptr(),
+                &probe_startup.StartupInfo,
+                &mut probe_cmd_info,
+            )
+        };
+        let probe_cmd_error = io::Error::last_os_error();
+        crate::debug_log(&format!(
+            "spawn: cmd probe returned {probe_cmd} err={probe_cmd_error}"
+        ));
+        if probe_cmd != 0 {
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(probe_cmd_info.hProcess, 1);
+                windows_sys::Win32::Foundation::CloseHandle(probe_cmd_info.hThread);
+                windows_sys::Win32::Foundation::CloseHandle(probe_cmd_info.hProcess);
+            }
+        }
+        // Probe without the AppContainer attribute list to isolate token/path from attributes.
+        let mut plain_startup = startup;
+        plain_startup.StartupInfo.cb =
+            std::mem::size_of::<windows_sys::Win32::System::Threading::STARTUPINFOW>() as u32;
+        plain_startup.lpAttributeList = std::ptr::null_mut();
+        let mut plain_command_line = original_command_line;
+        let mut plain_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let plain = unsafe {
+            CreateProcessAsUserW(
+                token,
+                executable_wide.as_ptr(),
+                plain_command_line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                environment,
+                working_directory_wide.as_ptr(),
+                &plain_startup.StartupInfo,
+                &mut plain_info,
+            )
+        };
+        let plain_error = io::Error::last_os_error();
+        crate::debug_log(&format!(
+            "spawn: no-attribute probe returned {plain} err={plain_error}"
+        ));
+        if plain != 0 {
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(plain_info.hProcess, 1);
+                windows_sys::Win32::Foundation::CloseHandle(plain_info.hThread);
+                windows_sys::Win32::Foundation::CloseHandle(plain_info.hProcess);
             }
         }
     }

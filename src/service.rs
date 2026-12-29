@@ -911,6 +911,8 @@ impl ServiceCore {
             "vfs_write" => self.handle_vfs_write(connection_id, request, now_ms),
             "vfs_import" => self.handle_vfs_import(connection_id, request, now_ms),
             "vfs_delete" => self.handle_vfs_delete(connection_id, request, now_ms),
+            "backup_sandbox" => self.handle_backup_sandbox(connection_id, request, now_ms),
+            "restore_sandbox" => self.handle_restore_sandbox(connection_id, request, now_ms),
             "reset_sandbox" => {
                 self.handle_cleanup(connection_id, request, now_ms, CleanupMode::Reset)
             }
@@ -3680,6 +3682,7 @@ mod scm {
         start_session_reconcile(Arc::clone(&core));
         start_applock_runtime(Arc::clone(&core));
         crate::monitor::start_process_monitor(Arc::clone(&core));
+        crate::api::start_api_server(Arc::clone(&core));
         report_status(
             SERVICE_RUNNING,
             SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,

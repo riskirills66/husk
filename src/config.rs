@@ -195,7 +195,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn replace_file(temp: &Path, destination: &Path) -> io::Result<()> {
+pub(crate) fn replace_file(temp: &Path, destination: &Path) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
@@ -225,7 +225,7 @@ fn replace_file(temp: &Path, destination: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn replace_file(temp: &Path, destination: &Path) -> io::Result<()> {
+pub(crate) fn replace_file(temp: &Path, destination: &Path) -> io::Result<()> {
     fs::rename(temp, destination)
 }
 

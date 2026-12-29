@@ -2569,6 +2569,18 @@ pub struct SandboxMetadata {
     pub executable_grants: Vec<String>,
 }
 
+/// Creates the protected metadata root and returns it; used to stage pending restores before
+/// an AppContainer package exists.
+pub fn ensure_metadata_root(store: &Store, profile_guid: &str) -> Result<PathBuf, SandboxError> {
+    let root = store.sandbox_dir(profile_guid);
+    let existed = root.is_dir();
+    fs::create_dir_all(&root).map_err(|error| SandboxError::internal(error.to_string()))?;
+    if !existed {
+        apply_sddl_plan(&metadata_acl_plan(&root))?;
+    }
+    Ok(root)
+}
+
 pub fn write_sandbox_metadata(
     store: &Store,
     profile_guid: &str,

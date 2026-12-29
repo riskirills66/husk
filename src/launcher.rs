@@ -825,7 +825,12 @@ pub fn launch_isolated(
         }
     };
     let runtime_root = storage.paths.package_root.join(".husk-runtime");
-    for root in [&runtime_root, &storage.paths.app_dir] {
+    let secure_roots: Vec<&std::path::Path> = if restored {
+        vec![storage.paths.package_root.as_path()]
+    } else {
+        vec![runtime_root.as_path(), storage.paths.app_dir.as_path()]
+    };
+    for root in secure_roots {
         if let Err(error) =
             crate::sandbox::secure_storage_tree_acl(root, &package_sid, &identity.sid)
         {

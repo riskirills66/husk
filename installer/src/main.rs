@@ -3,6 +3,7 @@
 use std::env;
 use std::ffi::c_void;
 use std::fs;
+use std::io;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -34,6 +35,9 @@ use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
     PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
+use windows_sys::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW,
@@ -52,6 +56,19 @@ const MB_YESNO: u32 = 0x4;
 const MB_ICONQUESTION: u32 = 0x20;
 const SW_SHOWNORMAL: i32 = 1;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+const INSTALL_FILES: [&str; 4] = [
+    "husk.exe",
+    "huskd.exe",
+    "husk-session.exe",
+    "husk_registry.dll",
+];
+const UPDATE_STAGING_DIR: &str = ".husk-update";
+
+enum InstallOutcome {
+    Installed,
+    UpdateStaged,
+}
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
@@ -102,6 +119,22 @@ fn main() {
         }
         return;
     }
+    if args.first().map(String::as_str) == Some("--apply-update") {
+        let Some(dir) = args.get(1) else {
+            return;
+        };
+        let Some(owner_sid) = args.get(2) else {
+            return;
+        };
+        if let Err(error) = apply_staged_update(Path::new(dir), owner_sid) {
+            let _ = fs::write(
+                env::temp_dir().join("HuskUpdate-error.log"),
+                format!("{error}\n"),
+            );
+        }
+        schedule_self_delete();
+        return;
+    }
     if message_box(
         "Install Husk Sandbox Launcher for all users?\n\nThis installs the Husk background service, the sandbox launcher, and a Start Menu shortcut named \"Husk Sandbox Launcher\".",
         MB_YESNO | MB_ICONQUESTION,
@@ -109,17 +142,20 @@ fn main() {
     {
         return;
     }
-    if let Err(error) = install_inner() {
-        message_box(
+    match install_inner() {
+        Err(error) => message_box(
             &format!("Installation failed.\n\n{error}"),
             MB_OK | MB_ICONERROR,
-        );
-    } else {
-        message_box(
+        ),
+        Ok(InstallOutcome::Installed) => message_box(
             "Husk Sandbox Launcher was installed successfully.\n\nOpen it from the Start Menu: Husk Sandbox Launcher.",
             MB_OK | MB_ICONINFORMATION,
-        );
-    }
+        ),
+        Ok(InstallOutcome::UpdateStaged) => message_box(
+            "Husk update staged successfully.\n\nRunning sandboxes were left untouched. The service will switch to the new version automatically once no sandboxes are running; the launcher may close briefly when that happens.",
+            MB_OK | MB_ICONINFORMATION,
+        ),
+    };
 }
 
 fn is_elevated() -> bool {
@@ -224,11 +260,21 @@ fn start_menu_shortcut() -> PathBuf {
         .join(SHORTCUT_NAME)
 }
 
-fn install_inner() -> Result<(), String> {
+fn install_inner() -> Result<InstallOutcome, String> {
     let owner_sid = interactive_owner_sid()
         .ok_or_else(|| "Could not determine the signed-in Windows user.".to_string())?;
     let exe = env::current_exe().map_err(|error| format!("cannot locate installer: {error}"))?;
     let dir = install_dir();
+    let service_running = service_state(SERVICE_NAME)
+        .map(|state| state != SERVICE_STOPPED)
+        .unwrap_or(false);
+    if service_running {
+        stage_update(&dir, &exe)?;
+        create_start_menu_shortcut(&dir)?;
+        write_uninstall_registry(&dir)?;
+        spawn_update_helper(&dir, &owner_sid)?;
+        return Ok(InstallOutcome::UpdateStaged);
+    }
     stop_existing(&dir);
     fs::create_dir_all(&dir)
         .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
@@ -250,7 +296,155 @@ fn install_inner() -> Result<(), String> {
     }
     create_start_menu_shortcut(&dir)?;
     write_uninstall_registry(&dir)?;
+    Ok(InstallOutcome::Installed)
+}
+
+fn stage_update(dir: &Path, installer_exe: &Path) -> Result<(), String> {
+    let staging = dir.join(UPDATE_STAGING_DIR);
+    if staging.exists() {
+        fs::remove_dir_all(&staging)
+            .map_err(|error| format!("cannot clear old update staging: {error}"))?;
+    }
+    fs::create_dir_all(&staging)
+        .map_err(|error| format!("cannot create update staging: {error}"))?;
+    for (name, bytes) in embedded_files() {
+        fs::write(staging.join(name), bytes)
+            .map_err(|error| format!("cannot stage {name}: {error}"))?;
+    }
+    fs::copy(installer_exe, staging.join(SETUP_EXE))
+        .map_err(|error| format!("cannot stage {SETUP_EXE}: {error}"))?;
     Ok(())
+}
+
+fn update_helper_running() -> bool {
+    let current = std::process::id();
+    snapshot_processes().iter().any(|(pid, name)| {
+        *pid != current && {
+            let lower = name.to_ascii_lowercase();
+            lower.starts_with("huskupdate-") && lower.ends_with(".exe")
+        }
+    })
+}
+
+fn spawn_update_helper(dir: &Path, owner_sid: &str) -> Result<(), String> {
+    if update_helper_running() {
+        return Ok(());
+    }
+    let staged = dir.join(UPDATE_STAGING_DIR).join(SETUP_EXE);
+    if !staged.is_file() {
+        return Err("staged update helper is missing".into());
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let helper = env::temp_dir().join(format!("HuskUpdate-{}-{nanos}.exe", std::process::id()));
+    fs::copy(&staged, &helper)
+        .map_err(|error| format!("cannot create update helper: {error}"))?;
+    Command::new(&helper)
+        .arg("--apply-update")
+        .arg(dir)
+        .arg(owner_sid)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|error| format!("cannot start update helper: {error}"))?;
+    Ok(())
+}
+
+fn instances_have_active(content: &str) -> bool {
+    let compact: String = content
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    compact.contains("\"state\":\"running\"") || compact.contains("\"state\":\"locked\"")
+}
+
+fn update_is_idle() -> bool {
+    match service_state(SERVICE_NAME) {
+        Some(SERVICE_RUNNING) => {}
+        Some(SERVICE_STOPPED) | None => return true,
+        Some(_) => return false,
+    }
+    let program_data = env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    let path = program_data.join("Husk").join("state").join("instances.json");
+    match fs::read_to_string(&path) {
+        Ok(content) => !instances_have_active(&content),
+        Err(_) => true,
+    }
+}
+
+fn replace_installed_file(source: &Path, destination: &Path) -> Result<(), String> {
+    let temp = PathBuf::from(format!("{}.new", destination.display()));
+    if temp.exists() {
+        let _ = fs::remove_file(&temp);
+    }
+    fs::copy(source, &temp)
+        .map_err(|error| format!("cannot copy {}: {error}", source.display()))?;
+    let from = wide(&temp.to_string_lossy());
+    let to = wide(&destination.to_string_lossy());
+    // SAFETY: both paths are live NUL-terminated UTF-16 buffers.
+    let moved = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        let error = io::Error::last_os_error();
+        let _ = fs::remove_file(&temp);
+        return Err(format!(
+            "cannot replace {}: {error}",
+            destination.display()
+        ));
+    }
+    Ok(())
+}
+
+fn apply_staged_update(dir: &Path, owner_sid: &str) -> Result<(), String> {
+    let staging = dir.join(UPDATE_STAGING_DIR);
+    if !staging.is_dir() {
+        return Err("update staging directory is missing".into());
+    }
+    while !update_is_idle() {
+        thread::sleep(Duration::from_secs(5));
+    }
+    let huskd = dir.join("huskd.exe");
+    if huskd.is_file() {
+        let _ = run_hidden(&huskd, &["stop"]);
+    }
+    if !wait_service_stopped(Duration::from_secs(15)) {
+        return Err("the Husk service did not stop for its update".into());
+    }
+    terminate_processes_by_name(&["husk-session.exe", "husk.exe"]);
+    for name in INSTALL_FILES {
+        replace_installed_file(&staging.join(name), &dir.join(name))?;
+    }
+    replace_installed_file(&staging.join(SETUP_EXE), &dir.join(SETUP_EXE))?;
+    let huskd = dir.join("huskd.exe");
+    run_hidden(&huskd, &["install", "--owner", owner_sid])
+        .map_err(|error| format!("service registration failed: {error}"))?;
+    run_hidden(&huskd, &["start"]).map_err(|error| format!("service start failed: {error}"))?;
+    if !wait_service_running(Duration::from_secs(15)) {
+        return Err("the updated Husk service did not reach the running state".into());
+    }
+    create_start_menu_shortcut(dir)?;
+    write_uninstall_registry(dir)?;
+    let _ = fs::remove_dir_all(&staging);
+    Ok(())
+}
+
+fn schedule_self_delete() {
+    let Ok(exe) = env::current_exe() else {
+        return;
+    };
+    let command = format!("ping -n 3 127.0.0.1 >NUL & del /Q \"{}\"", exe.display());
+    let _ = Command::new("cmd.exe")
+        .args(["/C", &command])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
 }
 
 fn uninstall_inner() -> Result<(), String> {
@@ -776,5 +970,18 @@ mod tests {
         let bytes = fs::read(&shortcut).unwrap();
         assert!(bytes.len() > 16);
         let _ = fs::remove_file(&shortcut);
+    }
+
+    #[test]
+    fn update_idle_detection_checks_instance_states() {
+        assert!(instances_have_active(
+            r#"[{"record":{"state":"running"}}]"#
+        ));
+        assert!(instances_have_active(
+            r#"[{ "record": { "state": "locked" } }]"#
+        ));
+        assert!(!instances_have_active(
+            r#"[{"record":{"state":"stopped"}}]"#
+        ));
     }
 }

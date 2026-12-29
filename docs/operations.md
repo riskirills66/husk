@@ -105,10 +105,14 @@ Explorer's token, registers the service with that owner SID, and adds the Start 
    beside each other; the service only accepts the canonical installed `husk.exe` beside
    `huskd.exe`.
 3. Double-click `target\release\HuskSetup.exe`, approve the UAC prompt, and confirm the install
-   prompt. The installer stops any existing Husk service, replaces `%ProgramFiles%\Husk`, runs
-   service registration with the active interactive user as owner, starts the service, creates
-   the **Husk Sandbox Launcher** Start Menu shortcut, and registers the Windows Settings
-   uninstall entry. Re-running it updates an existing install.
+   prompt. A first install stops any leftover service, replaces `%ProgramFiles%\Husk`, runs service
+   registration with the active interactive user as owner, starts the service, creates the **Husk
+   Sandbox Launcher** Start Menu shortcut, and registers the Windows Settings uninstall entry.
+   Re-running it while `huskd` is active stages the new files in `%ProgramFiles%\Husk\.husk-update`
+   and starts a detached elevated helper; the helper leaves running sandboxes untouched and swaps
+   the service binaries/restarts `huskd` automatically once no sandbox instance is `running` or
+   `locked`. The launcher may close briefly at that idle handoff; the helper writes failures to
+   `%TEMP%\HuskUpdate-error.log`.
 4. Launch **Husk Sandbox Launcher** from the Start Menu. On the first connection without
    `auth.json`, the UI asks to set the sandbox administrator password (at least 12 characters, at
    most 256 bytes). Management actions (profile edits, cleanup, identity changes) require
@@ -157,6 +161,25 @@ Rollback sequence for a bad release:
 Irreversible steps: deleting `%ProgramData%\Husk`, deleting a sandbox's files/hive, deleting a
 dedicated Windows user/profile, and losing `secrets.bin` (dedicated-user passwords cannot be
 decrypted on another machine). Rollback with the files above is reversible; a full purge is not.
+
+## Sandbox backups and HTTP API
+
+- **Backup/restore (UI, API, or `backup_sandbox` / `restore_sandbox` RPC):** use the toolbar
+  **Backup…** / **Restore…** actions. A backup is one `.huskbackup` single-file VFS image containing
+  the profile definition, sandbox metadata, VFS tree (except the regenerated `.husk-runtime`
+  staging), the existing-user virtual registry hive when present, and a DPAPI LocalMachine-protected
+  dedicated-user secret blob. Back up only a stopped sandbox. Restore validates the archive, resets
+  existing storage for that profile, stages the image under the protected metadata root, and applies
+  the VFS/registry data inside the next launch. Dedicated-user identity restoration requires the
+  local `HuskSbx…` account with the recorded SID to still exist; a backup cannot recreate a deleted
+  account SID or cross machine-bound DPAPI scope.
+- **Local HTTP API:** while `huskd` is running, OpenAPI is served at
+  `http://127.0.0.1:8765/openapi.json` and Swagger UI at `http://127.0.0.1:8765/docs` (Swagger
+  assets load from unpkg when online). `/health` and the docs routes are unauthenticated; `/api/*`
+  requires the sandbox administrator password as `Authorization: Bearer <password>` and shares the
+  management rate limiter. `/api/rpc` accepts `{"method":..., "params":...}` for management methods.
+  The listener binds loopback only and intentionally does not expose remote desktop video,
+  keyboard/mouse input, or clipboard control.
 
 ## Backups
 

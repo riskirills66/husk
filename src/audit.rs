@@ -30,6 +30,8 @@ pub enum AuditEventKind {
     AuthSuccess,
     ProfileChange,
     IdentityChange,
+    Backup,
+    Restore,
     Cleanup,
     Lock,
     Unlock,

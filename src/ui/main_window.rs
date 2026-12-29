@@ -4,7 +4,8 @@ use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
     EM_GETSEL, EM_SETSEL, LVCOLUMNW, LVIF_TEXT, LVIR_BOUNDS, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
@@ -53,6 +54,7 @@ const TIMER_ID: usize = 1;
 const IDC_LIST: i32 = 100;
 const IDC_STATUS: i32 = 101;
 const IDC_DISCLAIMER: i32 = 102;
+const IDC_DETAILS: i32 = 103;
 const IDC_ADD: i32 = 110;
 const IDC_EDIT: i32 = 111;
 const IDC_REMOVE: i32 = 112;
@@ -66,8 +68,10 @@ const IDC_TERMINATE: i32 = 121;
 const IDC_SWITCH: i32 = 122;
 const IDC_LOCK: i32 = 123;
 const IDC_RETRY: i32 = 124;
+const IDC_BACKUP: i32 = 125;
+const IDC_RESTORE: i32 = 126;
 
-const ACTIONS_COLUMN: i32 = 5;
+const ACTIONS_COLUMN: i32 = 7;
 
 const DLG_OK: i32 = 1;
 const DLG_CANCEL: i32 = 2;
@@ -159,8 +163,8 @@ pub fn run() -> Result<(), String> {
                 WS_OVERLAPPEDWINDOW,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                940,
-                420,
+                1060,
+                620,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 win::module_handle(),
@@ -232,11 +236,13 @@ fn create_main_controls(hwnd: HWND) {
     configure_application_list(list);
     for (index, (title, width)) in [
         ("Name", 140),
-        ("Executable", 280),
-        ("Mode", 90),
-        ("Identity", 120),
-        ("State", 140),
-        ("Actions", 90),
+        ("Publisher", 110),
+        ("Executable", 250),
+        ("Isolation", 85),
+        ("Identity", 115),
+        ("Network", 75),
+        ("State", 120),
+        ("Actions", 80),
     ]
     .iter()
     .enumerate()
@@ -258,6 +264,18 @@ fn create_main_controls(hwnd: HWND) {
     win::child(
         hwnd,
         "STATIC",
+        "Select an application to view details.",
+        WS_CHILD | WS_VISIBLE | WS_BORDER,
+        0,
+        IDC_DETAILS,
+        0,
+        0,
+        10,
+        10,
+    );
+    win::child(
+        hwnd,
+        "STATIC",
         BEST_EFFORT_DISCLAIMER,
         WS_CHILD | WS_VISIBLE,
         0,
@@ -267,7 +285,19 @@ fn create_main_controls(hwnd: HWND) {
         10,
         10,
     );
-    let applications = menu_popup(&[(MF_STRING, IDC_ADD, "&Add application...")]);
+    button(hwnd, "Add", IDC_ADD, 0, 0, 10, 10, false);
+    button(hwnd, "Launch", IDC_LAUNCH, 0, 0, 10, 10, false);
+    button(hwnd, "Terminate", IDC_TERMINATE, 0, 0, 10, 10, false);
+    button(hwnd, "Virtual filesystem…", IDC_VFS, 0, 0, 10, 10, false);
+    button(hwnd, "Backup…", IDC_BACKUP, 0, 0, 10, 10, false);
+    button(hwnd, "Restore…", IDC_RESTORE, 0, 0, 10, 10, false);
+    button(hwnd, "Remove", IDC_REMOVE, 0, 0, 10, 10, false);
+    let applications = menu_popup(&[
+        (MF_STRING, IDC_ADD, "&Add application..."),
+        (MF_SEPARATOR, 0, ""),
+        (MF_STRING, IDC_BACKUP, "&Backup sandbox..."),
+        (MF_STRING, IDC_RESTORE, "Restore &backup..."),
+    ]);
     let sandbox = menu_popup(&[(
         MF_STRING,
         IDC_CHANGE_PASSWORD,
@@ -336,6 +366,8 @@ fn layout_main(hwnd: HWND) {
     let margin = s(12);
     let gap = s(8);
     let status_h = s(24);
+    let toolbar_h = s(28);
+    let details_h = s(84);
     let disclaimer_h = s(34);
 
     let disclaimer = win::hwnd_from_id(hwnd, IDC_DISCLAIMER);
@@ -359,11 +391,39 @@ fn layout_main(hwnd: HWND) {
         retry_width,
         status_h - s(2),
     );
+    let toolbar_y = margin + status_h + gap;
+    let toolbar_widths = [
+        (IDC_ADD, s(72)),
+        (IDC_LAUNCH, s(72)),
+        (IDC_TERMINATE, s(90)),
+        (IDC_VFS, s(138)),
+        (IDC_BACKUP, s(82)),
+        (IDC_RESTORE, s(82)),
+        (IDC_REMOVE, s(82)),
+    ];
+    let mut toolbar_x = margin;
+    for (id, width) in toolbar_widths {
+        win::place(
+            win::hwnd_from_id(hwnd, id),
+            toolbar_x,
+            toolbar_y,
+            width,
+            toolbar_h,
+        );
+        toolbar_x += width + gap;
+    }
     let list = win::hwnd_from_id(hwnd, IDC_LIST);
-    let list_y = margin + status_h + gap;
-    let list_bottom = ch - margin - disclaimer_h - gap;
+    let list_y = toolbar_y + toolbar_h + gap;
+    let list_bottom = ch - margin - disclaimer_h - gap - details_h - gap;
     let list_height = (list_bottom - list_y).max(s(80));
     win::place(list, margin, list_y, cw - 2 * margin, list_height);
+    win::place(
+        win::hwnd_from_id(hwnd, IDC_DETAILS),
+        margin,
+        list_y + list_height + gap,
+        cw - 2 * margin,
+        details_h,
+    );
 }
 
 fn configure_application_list(list: HWND) {
@@ -618,9 +678,11 @@ fn apply_list(hwnd: HWND, app: &mut AppState) {
             index as i32,
             &[
                 profile.name.clone(),
+                profile.app_id.clone(),
                 profile.executable.clone(),
                 profile_mode_badge(profile).to_string(),
                 identity,
+                profile.network_policy.label().to_string(),
                 state,
                 String::from("Actions \u{25BE}"),
             ],
@@ -668,6 +730,51 @@ fn apply_list(hwnd: HWND, app: &mut AppState) {
         win::set_text(status, "");
         win::enable(list, true);
     }
+
+    update_selection_details(hwnd, app);
+}
+
+fn update_selection_details(hwnd: HWND, app: &AppState) {
+    let selected = selected_profile(hwnd, app);
+    let text = if selected.is_some() {
+        let list = win::hwnd_from_id(hwnd, IDC_LIST);
+        let index = selected_list_index(list);
+        let profile = index
+            .ge(&0)
+            .then(|| app.profiles.get(index as usize))
+            .flatten();
+        if let Some(profile) = profile {
+            let state = instance_state_for(app, &profile.id);
+            let identity = profile_identity_badge(profile).unwrap_or("Not isolated");
+            format!(
+                "{}  ({})\nExecutable: {}\nIsolation: {}   Identity: {}   Network: {}   AppLock: {}\nPermitted paths: {}   Runtime DLLs: {}   Sandbox ID: {}\nState: {}",
+                profile.name,
+                profile.id,
+                profile.executable,
+                profile_mode_badge(profile),
+                identity,
+                profile.network_policy.label(),
+                if profile.applock.enabled {
+                    format!("{} min idle", profile.applock.idle_timeout_ms / 60_000)
+                } else {
+                    "Disabled".to_string()
+                },
+                profile.permitted_paths.len(),
+                if profile.runtime_dlls.is_empty() {
+                    "Auto".to_string()
+                } else {
+                    format!("{} selected", profile.runtime_dlls.len())
+                },
+                profile.sandbox_guid.as_deref().unwrap_or("not allocated"),
+                state,
+            )
+        } else {
+            "Select an application to view details.".to_string()
+        }
+    } else {
+        "Select an application to view details.".to_string()
+    };
+    win::set_text(win::hwnd_from_id(hwnd, IDC_DETAILS), &text);
 
     let connected = app.client.is_some() && app.error.is_none() && !app.loading;
     for id in [IDC_ADD, IDC_CHANGE_PASSWORD] {
@@ -811,6 +918,18 @@ fn application_context_menu_entries(
             label: "Change &identity mode...",
             id: IDC_CHANGE_IDENTITY,
             enabled: connected && isolated,
+            separator_before: false,
+        },
+        ContextMenuEntry {
+            label: "&Backup sandbox...",
+            id: IDC_BACKUP,
+            enabled: connected && isolated && !active,
+            separator_before: true,
+        },
+        ContextMenuEntry {
+            label: "Restore &backup...",
+            id: IDC_RESTORE,
+            enabled: connected,
             separator_before: false,
         },
         ContextMenuEntry {
@@ -967,7 +1086,15 @@ unsafe extern "system" fn main_wndproc(
             if lparam != 0 {
                 let header = unsafe { &*(lparam as *const NMHDR) };
                 let list = win::hwnd_from_id(hwnd, IDC_LIST);
-                if header.hwndFrom == list && header.code == NM_DBLCLK {
+                if header.hwndFrom == list && header.code == LVN_ITEMCHANGED {
+                    let change = unsafe { &*(lparam as *const NMLISTVIEW) };
+                    let selection_changed = change.uChanged & LVIF_STATE != 0
+                        && (change.uOldState ^ change.uNewState) & LVIS_SELECTED != 0;
+                    if change.iItem >= 0 && selection_changed {
+                        let app = unsafe { &*pointer };
+                        update_selection_details(hwnd, app);
+                    }
+                } else if header.hwndFrom == list && header.code == NM_DBLCLK {
                     let item = unsafe { &*(lparam as *const NMITEMACTIVATE) };
                     let app = unsafe { &mut *pointer };
                     if !app.busy
@@ -1125,6 +1252,90 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
             if let Some(client) = app.client.as_mut() {
                 let client_ptr: *mut UiClient = client;
                 run_vfs_dialog(hwnd, client_ptr, &profile);
+            }
+        }
+        IDC_BACKUP => {
+            let Some(profile) = selected_profile(hwnd, app) else {
+                message_box(hwnd, "Select an application first.", "Husk", MB_OK);
+                return;
+            };
+            if !profile.is_isolated() {
+                message_box(
+                    hwnd,
+                    "Only isolated sandboxes can be backed up.",
+                    "Husk",
+                    MB_OK,
+                );
+                return;
+            }
+            if !ensure_admin_grant(hwnd, app) {
+                return;
+            }
+            let filename = format!(
+                "{}-{}.huskbackup",
+                sanitize_filename(&profile.name),
+                profile.id
+            );
+            let Some(path) = pick_save_file(
+                hwnd,
+                "Backup sandbox",
+                "Husk backup (*.huskbackup)\0*.huskbackup\0All files (*.*)\0*.*\0\0",
+                &filename,
+            ) else {
+                return;
+            };
+            match send_request(
+                app,
+                "backup_sandbox",
+                json!({"profile_id": profile.id, "destination_path": path}),
+            ) {
+                Ok(value) => {
+                    let backup = &value["backup"];
+                    message_box(
+                        hwnd,
+                        &format!(
+                            "Backup created.\n\n{}\n\n{} file(s), {} folder(s), {} byte(s).",
+                            backup["path"].as_str().unwrap_or(&path),
+                            backup["files"].as_u64().unwrap_or(0),
+                            backup["directories"].as_u64().unwrap_or(0),
+                            backup["bytes"].as_u64().unwrap_or(0)
+                        ),
+                        "Husk",
+                        MB_OK,
+                    );
+                }
+                Err(message) => {
+                    message_box(hwnd, &message, "Husk", MB_OK | MB_ICONERROR);
+                }
+            }
+        }
+        IDC_RESTORE => {
+            if !ensure_admin_grant(hwnd, app) {
+                return;
+            }
+            let Some(path) = pick_file(
+                hwnd,
+                "Restore sandbox backup",
+                "Husk backup (*.huskbackup)\0*.huskbackup\0All files (*.*)\0*.*\0\0",
+            ) else {
+                return;
+            };
+            match send_request(app, "restore_sandbox", json!({"backup_path": path})) {
+                Ok(value) => {
+                    let name = value["profile"]["name"].as_str().unwrap_or("sandbox");
+                    reload(hwnd, app);
+                    message_box(
+                        hwnd,
+                        &format!(
+                            "Restored {name} from backup.\n\nLaunch the application to materialize its restored virtual filesystem."
+                        ),
+                        "Husk",
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
+                Err(message) => {
+                    message_box(hwnd, &message, "Husk", MB_OK | MB_ICONERROR);
+                }
             }
         }
         IDC_RESET => {
@@ -3346,12 +3557,15 @@ mod tests {
         assert!(!enabled(&idle, IDC_SWITCH));
         assert!(!enabled(&idle, IDC_LOCK));
         assert!(enabled(&idle, IDC_VFS));
+        assert!(enabled(&idle, IDC_BACKUP));
+        assert!(enabled(&idle, IDC_RESTORE));
         assert!(enabled(&idle, IDC_CHANGE_IDENTITY));
 
         let running = application_context_menu_entries(true, true, Some(InstanceState::Running));
         assert!(enabled(&running, IDC_TERMINATE));
         assert!(enabled(&running, IDC_SWITCH));
         assert!(enabled(&running, IDC_LOCK));
+        assert!(!enabled(&running, IDC_BACKUP));
 
         let locked = application_context_menu_entries(true, true, Some(InstanceState::Locked));
         assert!(enabled(&locked, IDC_TERMINATE));
@@ -3364,10 +3578,18 @@ mod tests {
         assert!(!enabled(&launcher_only, IDC_SWITCH));
         assert!(!enabled(&launcher_only, IDC_LOCK));
         assert!(!enabled(&launcher_only, IDC_VFS));
+        assert!(!enabled(&launcher_only, IDC_BACKUP));
         assert!(!enabled(&launcher_only, IDC_CHANGE_IDENTITY));
 
         let offline = application_context_menu_entries(false, true, Some(InstanceState::Running));
         assert!(offline.iter().all(|entry| !entry.enabled));
+    }
+
+    #[test]
+    fn backup_default_filename_is_sanitized() {
+        assert_eq!(sanitize_filename("My App: v1"), "My App_ v1");
+        assert_eq!(sanitize_filename("   "), "sandbox");
+        assert_eq!(sanitize_filename("a/b\\c"), "a_b_c");
     }
 
     #[test]

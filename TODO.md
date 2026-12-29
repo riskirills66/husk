@@ -1,6 +1,7 @@
-- [ ] make it updates without downtime
-- [ ] make it has similar UI to revo uninstaller
-- [ ] if possible, make the vfs are files like virtual machines disk(each for dedicated sandbox and one for shared)
-- [ ] if possible, make this into server with OpenAPI SwaggerUI user interface. And make each container display is remoteable through video/keyboard/mouse inputs with clipboards
-- [ ] embed https://github.com/derceg/explorerplusplus to have vfs browse better, if possible
-- [ ] make the container backup and restore able so it has same identity, vfs, etc.
+- [x] make it updates without downtime — installer stages `.husk-update`, leaves running sandboxes untouched, and a detached helper atomically swaps binaries/restarts the service after no sandbox is running or locked
+- [x] make it has similar UI to revo uninstaller — action toolbar, Publisher/Isolation/Identity/Network/State/Actions table columns, selection details panel, menu/context commands
+- [-] if possible, make the vfs are files like virtual machines disk(each for dedicated sandbox and one for shared) — skipped live disk-image VFS: AppContainer storage depends on live NTFS package directories with package SID ACLs/Low integrity and the project has a no-VM boundary; single-file `.huskbackup` VFS images cover export/backup/restore
+- [x] if possible, make this into server with OpenAPI SwaggerUI user interface — loopback `127.0.0.1:8765` HTTP API with `/openapi.json`, `/docs` Swagger UI, `/api/rpc`, and bearer administrator-password auth
+- [-] make each container display remoteable through video/keyboard/mouse inputs with clipboards — skipped: not implemented; existing desktop isolation intentionally separates sandbox desktops and the local API does not expose screen capture/input/clipboard without a separate security design
+- [-] embed https://github.com/derceg/explorerplusplus to have vfs browse better, if possible — skipped: external C++/GPL application is not vendored and adding it violates the repository's dependency-free project boundary; built-in VFS browser remains
+- [x] make the container backup and restore able so it has same identity, vfs, etc. — single-file `.huskbackup` archives preserve profile, VFS tree, existing-user virtual registry hive, and DPAPI-protected dedicated identity secret; restore cleans/re-stages VFS for the next launch

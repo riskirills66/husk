@@ -120,6 +120,12 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn wipe_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        *byte = 0;
+    }
+}
+
 fn hex_decode(text: &str) -> Result<Vec<u8>, IdentityError> {
     if !text.len().is_multiple_of(2) {
         return Err(IdentityError::internal(

@@ -173,14 +173,17 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   `OVERLAPPED` on read/write/connect while reader and writer threads share one pipe; keep
   `overlapped_pipe_allows_concurrent_read_and_write` green.
 
-- **Decision — The main window uses a native Alt-accessible menu bar, not a button grid**
-  (`src/ui/main_window.rs`). **Applications** holds add/edit/remove/launch/terminate/switch/lock;
-  **Sandbox** holds virtual filesystem, identity mode, reset/delete data, and administrator
-  password. Menu items carry the existing command IDs and enable/disable with the same connected,
-  profile, and instance rules. **Why — the dense two-row button grid consumed the lower third of
-  the window and was unreadable; native menus are keyboard-accessible, scale with DPI, and leave
-  the list as the primary surface. **Trap — Keep menu commands backed by the same gated service
-  calls and keep the retry path; do not reintroduce a parallel button bar.
+- **Decision — The main window uses a native Alt-accessible menu bar with a Revo-style action
+  toolbar and selection details panel** (`src/ui/main_window.rs`). The application list has
+  Publisher, Executable, Isolation, Identity, Network, State, and Actions columns; a compact toolbar
+  exposes Add, Launch, Terminate, Virtual filesystem, Backup, Restore, and Remove; the bottom details
+  pane summarizes the selected app's executable, identity, network policy, AppLock, paths, runtime
+  DLLs, sandbox ID, and state. **Applications** and **Sandbox** menus plus the context menu remain
+  and use the same command IDs and enable/disable rules. **Why — the previous grid consumed too
+  much space, while the list alone hid operational context and actions; the toolbar/details layout
+  matches Revo Uninstaller's list-plus-actions workflow and stays keyboard-accessible. **Trap —
+  Keep every toolbar/menu/context command backed by the same gated service call and keep the retry
+  path; do not reintroduce a parallel grid of unrelated controls.
 
 - **Decision — Virtual filesystem browsing and editing run through `huskd` behind the admin grant;
   files open in an embedded Win32 multiline editor, not an external Notepad** (`src/sandbox.rs`,
@@ -206,6 +209,44 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   account when UAC used different credentials (use the interactive Explorer token), and do not
   remove the embedded DLL from the installed directory.
 
+- **Decision — Sandbox backup and restore use a single `.huskbackup` VFS image plus profile data**
+  (`src/backup.rs`, `src/service.rs`, `src/launcher.rs`, `src/ui/main_window.rs`). The image contains a
+  versioned JSON manifest (profile, sandbox metadata, file entries, optional virtual registry hive,
+  and a DPAPI LocalMachine-protected dedicated-user secret blob) followed by the VFS directory and
+  file bytes. Backup requires a management grant and a stopped sandbox; restore validates the whole
+  archive, cleans existing sandbox storage, stages the image under the protected metadata root, and
+  applies it inside `launch_isolated` immediately after `prepare_sandbox` creates the AppContainer
+  package folder and before ACL hardening. **Why — managers need a portable single-file image for
+  disaster recovery and identity-preserving restoration without exposing host paths or weakening
+  AppContainer live-directory enforcement; dedicated-user secrets remain DPAPI-bound to the same
+  machine. **Trap — Do not write directly to the destination on save, do not accept traversal or
+  reparse paths during extraction, do not treat a backup as restoring a deleted Windows account SID
+  (the account and SID must still exist), and do not replace the live VFS directory with a mounted
+  disk image.
+- **Decision — Live VFS remains an NTFS directory tree, not a mounted virtual-machine disk**
+  (`src/sandbox.rs`, `src/backup.rs`). **Why — AppContainer package storage, Low-integrity labels,
+  package SID ACLs, and `prepare_sandbox` all operate on real NTFS paths; attaching VHD/VHDX images
+  would require privileged virtual-disk plumbing and break the project's no-VM boundary. The
+  single-file `.huskbackup` archive is the supported disk-like image for export/backup/restore.
+  **Trap — Do not treat `.huskbackup` as a live mount or move the package root onto a virtual disk.
+- **Decision — The management HTTP API is loopback-only with per-request administrator password
+  authentication** (`src/api.rs`, `src/service.rs`). `huskd` binds `127.0.0.1:8765`, serves
+  `/openapi.json`, `/docs` (Swagger UI assets from unpkg), `/health`, `/api/applications*`, and
+  `/api/rpc` for the same framed-JSON management methods. Non-public routes require the sandbox
+  administrator password as a Bearer token, use the shared management rate limiter, audit failed
+  attempts, and construct a short-lived synthetic connection grant. **Why — local automation and
+  OpenAPI/Swagger discovery without exposing the management surface on the network; authenticated
+  RPC reuse keeps authorization identical to the UI pipe. **Trap — Do not bind the listener to a
+  non-loopback address, skip rate limiting/auditing, log passwords, or expose remote desktop screen
+  capture/input/clipboard through the API without a separate security design.
+- **Decision — Updates are staged while the service runs and applied once sandboxes are idle**
+  (`installer/src/main.rs`). The installer copies new binaries into `.husk-update` beside the
+  installed files and spawns a detached elevated helper; the helper waits until `huskd` reports no
+  `running` or `locked` instances, stops the service only then, atomically replaces the binaries,
+  re-registers, and restarts it. **Why — stopping the service immediately kills job-owned sandboxes;
+  staging preserves running sandboxes and avoids forcing the user to stop work. **Trap — Do not
+  stop the service before staging or swap locked binaries while it runs; keep the helper waiting for
+  idle state and clean up staging only after the restart succeeds.
 - **Decision — No virtual machine, hypervisor, container image, or second Windows installation**
   (`Cargo.toml`, `src/sandbox.rs`, `src/network.rs`). The security boundary is Windows itself:
   AppContainer token derived from the selected identity, NTFS ACLs, job objects, WFP filters,

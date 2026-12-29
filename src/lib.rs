@@ -1,3 +1,4 @@
+pub mod api;
 pub mod applock;
 pub mod audit;
 pub mod auth;

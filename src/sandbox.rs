@@ -14,7 +14,7 @@ pub const APPCONTAINER_PREFIX: &str = "HuskSandbox.";
 pub const SYSTEM_SID: &str = "S-1-5-18";
 pub const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-pub const LOW_INTEGRITY_SDDL: &str = "S:(ML;;NW;;;LW)";
+pub const LOW_INTEGRITY_SDDL: &str = "S:(ML;OICI;NW;;;LW)";
 pub const SANDBOX_METADATA_FILE: &str = "sandbox.json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -752,6 +752,104 @@ fn apply_sddl_plan(plan: &AclPlan) -> Result<(), SandboxError> {
     }
     drop(owner_privilege);
     result
+}
+
+/// Applies only the inherit-low mandatory label to one path without touching its DACL.
+fn apply_low_integrity_label(path: &Path) -> Result<(), SandboxError> {
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        SetNamedSecurityInfoW,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, GetSecurityDescriptorSacl, LABEL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: LOW_INTEGRITY_SDDL is NUL-terminated UTF-16 and descriptor is an out pointer.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            crate::wide(LOW_INTEGRITY_SDDL).as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(SandboxError::internal(format!(
+            "cannot build low integrity label: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let mut sacl_present = 0;
+    let mut sacl: *mut ACL = std::ptr::null_mut();
+    let mut sacl_defaulted = 0;
+    let mut result = Ok(());
+    // SAFETY: descriptor and out pointers are valid; descriptor is freed below.
+    unsafe {
+        if GetSecurityDescriptorSacl(
+            descriptor,
+            &mut sacl_present,
+            &mut sacl,
+            &mut sacl_defaulted,
+        ) == 0
+        {
+            result = Err(SandboxError::internal(
+                "cannot read low integrity label descriptor",
+            ));
+        } else if sacl_present != 0 {
+            let path_wide = crate::wide(&path.to_string_lossy());
+            let status = SetNamedSecurityInfoW(
+                path_wide.as_ptr(),
+                SE_FILE_OBJECT,
+                LABEL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                sacl,
+            );
+            if status != ERROR_SUCCESS {
+                result = Err(SandboxError::internal(format!(
+                    "cannot apply low integrity label to {}: status {status}",
+                    path.display()
+                )));
+            }
+        }
+        LocalFree(descriptor);
+    }
+    result
+}
+
+/// Repairs existing sandbox descendants after the label gained inheritance flags; previously
+/// created child directories/files had no label and low-integrity AppContainer writes failed.
+fn repair_low_integrity_descendants(root: &Path) -> Result<(), SandboxError> {
+    use std::os::windows::fs::MetadataExt;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(SandboxError::internal(format!(
+                    "cannot inspect sandbox storage {}: {error}",
+                    directory.display()
+                )));
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                continue;
+            }
+            apply_low_integrity_label(&path)?;
+            if metadata.is_dir() {
+                pending.push(path);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn modify_permitted_dacl(
@@ -1674,6 +1772,7 @@ pub fn prepare_sandbox(
         apply_sddl_plan(&plan)?;
     }
     apply_sddl_plan(&metadata_acl_plan(&paths.metadata_root))?;
+    repair_low_integrity_descendants(&paths.package_root)?;
     let metadata = SandboxMetadata {
         schema_version: 1,
         appcontainer_name: appcontainer.name.clone(),
@@ -2107,6 +2206,7 @@ mod tests {
             assert!(sddl.contains(package_sid));
             assert!(sddl.contains("(A;OICI;FA;;;S-1-5-18)"));
             assert!(sddl.ends_with(LOW_INTEGRITY_SDDL));
+            assert!(sddl.contains("ML;OICI;NW;;;LW"));
             assert!(!sddl.contains("GW"));
         }
 

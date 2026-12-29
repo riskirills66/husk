@@ -817,6 +817,7 @@ impl SessionRuntime {
             "switch_desktop" => self.switch_desktop(request),
             "switch_default" => match switch_to_default_desktop() {
                 Ok(()) => {
+                    self.stop_all_hotkeys();
                     self.active_desktop = None;
                     if let Ok(mut active) = self.active_profile.lock() {
                         *active = None;
@@ -917,12 +918,6 @@ impl SessionRuntime {
                         );
                     }
                 }
-                let hotkey_thread = spawn_desktop_hotkey_thread(
-                    handle,
-                    Arc::clone(&self.writer),
-                    Arc::clone(&self.active_profile),
-                    &name,
-                );
                 self.desktops.insert(
                     name,
                     DesktopEntry {
@@ -933,7 +928,7 @@ impl SessionRuntime {
                             .get("profile_id")
                             .and_then(Value::as_str)
                             .map(str::to_string),
-                        hotkey_thread: Some(hotkey_thread),
+                        hotkey_thread: None,
                     },
                 );
                 Response::ok(request.id, json!({"ok": true}))
@@ -986,11 +981,39 @@ impl SessionRuntime {
                 ),
             );
         }
+        self.start_hotkeys_for(&name);
         self.active_desktop = Some(name);
         if let Ok(mut active) = self.active_profile.lock() {
             *active = profile_id;
         }
         Response::ok(request.id, json!({"ok": true}))
+    }
+
+    fn start_hotkeys_for(&mut self, name: &str) {
+        let Some(entry) = self.desktops.get(name) else {
+            return;
+        };
+        if entry.hotkey_thread.is_some() {
+            return;
+        }
+        let handle = entry.handle;
+        let thread = spawn_desktop_hotkey_thread(
+            handle,
+            Arc::clone(&self.writer),
+            Arc::clone(&self.active_profile),
+            name,
+        );
+        if let Some(entry) = self.desktops.get_mut(name) {
+            entry.hotkey_thread = Some(thread);
+        }
+    }
+
+    fn stop_all_hotkeys(&mut self) {
+        for entry in self.desktops.values_mut() {
+            if let Some(hotkey) = entry.hotkey_thread.take() {
+                hotkey.stop();
+            }
+        }
     }
 
     fn destroy_desktop(&mut self, request: &Request) -> Response {

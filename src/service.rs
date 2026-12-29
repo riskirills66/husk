@@ -3108,25 +3108,26 @@ fn session_reader_loop(
             break;
         };
         if frame.get("method").is_some() && frame.get("ok").is_none() {
-            if let Ok(request) = serde_json::from_value::<Request>(frame)
-                && let Ok(mut guard) = core.lock()
-            {
-                match request.method.as_str() {
-                    "hotkey_lock" => {
-                        guard.hotkey_lock(
-                            session_id,
-                            request.params.get("profile_id").and_then(Value::as_str),
-                            false,
-                        );
-                    }
-                    "hotkey_home" => {
-                        guard.hotkey_lock(
-                            session_id,
-                            request.params.get("profile_id").and_then(Value::as_str),
-                            true,
-                        );
-                    }
-                    _ => {}
+            if let Ok(request) = serde_json::from_value::<Request>(frame) {
+                let home = match request.method.as_str() {
+                    "hotkey_lock" => Some(false),
+                    "hotkey_home" => Some(true),
+                    _ => None,
+                };
+                if let Some(home) = home {
+                    let profile_id = request
+                        .params
+                        .get("profile_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let core = Arc::clone(&core);
+                    // The handler sends switch_default back over this same pipe; run it off the
+                    // reader thread so the reader can receive the session host's response.
+                    std::thread::spawn(move || {
+                        if let Ok(mut guard) = core.lock() {
+                            guard.hotkey_lock(session_id, profile_id.as_deref(), home);
+                        }
+                    });
                 }
             }
         } else if let Some(id) = frame.get("id").and_then(Value::as_u64)

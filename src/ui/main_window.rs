@@ -30,9 +30,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
-use crate::applock::{self, LockScreenSelection, LockedSandbox};
 use crate::model::{IdentityMode, Instance, InstanceState, LaunchMode, NetworkPolicy, Profile};
-use crate::ui::lock_screen;
 use crate::ui::win;
 use crate::ui::{
     ADD_APPLICATION, APPLOCK, BEST_EFFORT_DISCLAIMER, CHANGE_IDENTITY_MODE, CURRENT_PASSWORD,
@@ -110,7 +108,6 @@ struct AppState {
     loading: bool,
     error: Option<String>,
     busy: bool,
-    lock_active: bool,
 }
 
 impl AppState {
@@ -125,7 +122,6 @@ impl AppState {
             loading: true,
             error: None,
             busy: false,
-            lock_active: false,
         }
     }
 }
@@ -502,7 +498,7 @@ fn reload(hwnd: HWND, app: &mut AppState) {
 }
 
 fn poll_service(hwnd: HWND, app: &mut AppState) {
-    if app.busy || app.lock_active || app.loading {
+    if app.busy || app.loading {
         return;
     }
     let Some(client) = app.client.as_mut() else {
@@ -534,37 +530,6 @@ fn poll_service(hwnd: HWND, app: &mut AppState) {
         apply_list(hwnd, app);
     }
     drain_ui_events(hwnd, app);
-    let locked: Vec<LockedSandbox> = app
-        .instances
-        .iter()
-        .filter(|instance| {
-            instance.record.state == InstanceState::Locked
-                && instance.record.launch_mode.is_isolated()
-        })
-        .map(|instance| LockedSandbox {
-            profile_id: instance.record.profile_id.clone(),
-            profile_name: app
-                .profiles
-                .iter()
-                .find(|profile| profile.id == instance.record.profile_id)
-                .map(|profile| profile.name.clone())
-                .unwrap_or_else(|| instance.record.profile_id.clone()),
-        })
-        .collect();
-    if let LockScreenSelection::Show {
-        profile_id,
-        profile_name,
-        ..
-    } = applock::select_lock_screen(&locked, None)
-    {
-        app.lock_active = true;
-        if let Some(client) = app.client.as_mut() {
-            let client_ptr: *mut UiClient = client;
-            let _ = lock_screen::run_lock_screen(hwnd, client_ptr, &profile_id, &profile_name);
-        }
-        app.lock_active = false;
-        reload(hwnd, app);
-    }
 }
 
 fn drain_ui_events(hwnd: HWND, app: &mut AppState) {
@@ -819,7 +784,7 @@ unsafe extern "system" fn main_wndproc(
 }
 
 fn handle_command(hwnd: HWND, app: &mut AppState, id: i32) {
-    if app.busy || app.lock_active {
+    if app.busy {
         return;
     }
     app.busy = true;
@@ -1027,6 +992,28 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
                 message_box(hwnd, "Select an application first.", "Husk", MB_OK);
                 return;
             };
+            let locked = app.instances.iter().any(|instance| {
+                instance.record.profile_id == profile.id
+                    && instance.record.state == InstanceState::Locked
+            });
+            if locked {
+                let Some(client) = app.client.as_mut() else {
+                    return;
+                };
+                let client_ptr: *mut UiClient = client;
+                if run_password_dialog(
+                    hwnd,
+                    client_ptr,
+                    PasswordMode::Unlock {
+                        profile_id: profile.id.clone(),
+                    },
+                )
+                .is_some()
+                {
+                    reload(hwnd, app);
+                }
+                return;
+            }
             match send_request(app, "switch", json!({"profile_id": profile.id})) {
                 Ok(_) => reload(hwnd, app),
                 Err(message) => {
@@ -1308,11 +1295,12 @@ fn pick_file(parent: HWND, title: &str, filter: &str) -> Option<String> {
 
 // ---------- Password dialog ----------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PasswordMode {
     Setup,
     Authenticate,
     Change,
+    Unlock { profile_id: String },
 }
 
 struct PasswordDialogState {
@@ -1326,7 +1314,7 @@ const PASSWORD_CLASS: &str = "HuskPasswordDialog";
 fn run_password_dialog(parent: HWND, client: *mut UiClient, mode: PasswordMode) -> Option<Value> {
     register_dialog_class(PASSWORD_CLASS, password_wndproc).ok()?;
     let s = |value: i32| win::dpi_scale(parent, value);
-    let (title, prompts): (&str, Vec<(&str, i32)>) = match mode {
+    let (title, prompts): (&str, Vec<(&str, i32)>) = match &mode {
         PasswordMode::Setup => (
             SET_ADMIN_PASSWORD,
             vec![
@@ -1341,6 +1329,10 @@ fn run_password_dialog(parent: HWND, client: *mut UiClient, mode: PasswordMode) 
         PasswordMode::Change => (
             "Change sandbox administrator password",
             vec![(CURRENT_PASSWORD, PW_FIELD1), (NEW_PASSWORD, PW_FIELD2)],
+        ),
+        PasswordMode::Unlock { .. } => (
+            "Unlock sandbox",
+            vec![("Sandbox administrator password", PW_FIELD1)],
         ),
     };
     let hwnd = create_dialog(parent, PASSWORD_CLASS, title, s(440), s(280), 0).ok()?;
@@ -1420,13 +1412,13 @@ unsafe extern "system" fn password_wndproc(
 
 fn password_submit(hwnd: HWND, state: &mut PasswordDialogState) {
     let first = win::get_text_and_wipe(win::hwnd_from_id(hwnd, PW_FIELD1));
-    let mut second = match state.mode {
-        PasswordMode::Authenticate => String::new(),
+    let mut second = match &state.mode {
+        PasswordMode::Authenticate | PasswordMode::Unlock { .. } => String::new(),
         PasswordMode::Setup | PasswordMode::Change => {
             win::get_text_and_wipe(win::hwnd_from_id(hwnd, PW_FIELD2))
         }
     };
-    let result = match state.mode {
+    let result = match &state.mode {
         PasswordMode::Setup => {
             if first != second {
                 Err("Passwords do not match.".to_string())
@@ -1444,6 +1436,13 @@ fn password_submit(hwnd: HWND, state: &mut PasswordDialogState) {
                 state.client,
                 "change_password",
                 json!({"current": first, "new": second}),
+            )
+        },
+        PasswordMode::Unlock { profile_id } => unsafe {
+            client_request(
+                state.client,
+                "unlock",
+                json!({"profile_id": profile_id, "password": first}),
             )
         },
     };

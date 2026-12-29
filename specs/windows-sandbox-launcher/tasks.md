@@ -132,3 +132,17 @@
 - `bash scripts/check_gate.sh` → `all checks passed` (85 lib tests, 8 ignored acceptance tests, 30 loop tests).
 - Documented Lane A decisions, install/cleanup/rollback procedures, the best-effort disclaimer, and
   the elevated acceptance command. Elevated acceptance passed on 2026-12-29 (`8 passed; 0 failed`).
+
+### Post-install smoke fixes — 2026-12-29
+
+- `d1c16de`: named pipes now use overlapped I/O with per-call `OVERLAPPED` waits. The previous
+  synchronous pipe handles serialized I/O, so a reader blocked in `ReadFile` prevented the writer
+  thread from sending the UI `hello` response and froze the launcher at "Loading applications…".
+  Added `overlapped_pipe_allows_concurrent_read_and_write`.
+- `d1c16de`: replaced the two bottom button rows with an Alt-accessible **Applications** / **Sandbox**
+  native menu bar; menu items reuse the same gated commands and enable/disable rules.
+- `bash scripts/check_gate.sh` → `all checks passed` (86 unit tests, 9 ignored acceptance tests,
+  30 loop tests). Installer clippy and shortcut test passed; debug UI menu enumeration confirmed
+  both menus and a responsive window.
+- Skipped: elevated acceptance rerun and Windows UI smoke after installing the rebuilt
+  `target/release/HuskSetup.exe`; the installer still needs the user's UAC approval.

@@ -6,8 +6,10 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
-    LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
-    LVM_INSERTITEMW, LVM_SETITEMTEXTW, LVNI_SELECTED, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
+    LVCOLUMNW, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS,
+    LVM_ENSUREVISIBLE, LVM_GETNEXTITEM, LVM_GETTOPINDEX, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
+    LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVNI_SELECTED, LVS_REPORT, LVS_SHOWSELALWAYS,
+    LVS_SINGLESEL,
 };
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -506,17 +508,31 @@ fn poll_service(hwnd: HWND, app: &mut AppState) {
     let Some(client) = app.client.as_mut() else {
         return;
     };
+    let mut changed = false;
     match client.request("list", json!({})) {
         Ok(value) => {
-            app.profiles = serde_json::from_value(value["profiles"].clone()).unwrap_or_default();
-            app.instances = serde_json::from_value(value["instances"].clone()).unwrap_or_default();
-            app.error = None;
+            let profiles: Vec<Profile> =
+                serde_json::from_value(value["profiles"].clone()).unwrap_or_default();
+            let instances: Vec<Instance> =
+                serde_json::from_value(value["instances"].clone()).unwrap_or_default();
+            if profiles != app.profiles || instances != app.instances || app.error.is_some() {
+                app.profiles = profiles;
+                app.instances = instances;
+                app.error = None;
+                changed = true;
+            }
         }
         Err(error) => {
-            app.error = Some(error_message(&error));
+            let message = error_message(&error);
+            if app.error.as_deref() != Some(message.as_str()) {
+                app.error = Some(message);
+                changed = true;
+            }
         }
     }
-    apply_list(hwnd, app);
+    if changed {
+        apply_list(hwnd, app);
+    }
     drain_ui_events(hwnd, app);
     let locked: Vec<LockedSandbox> = app
         .instances
@@ -600,6 +616,19 @@ fn instance_state_for(app: &AppState, profile_id: &str) -> &'static str {
 
 fn apply_list(hwnd: HWND, app: &mut AppState) {
     let list = win::hwnd_from_id(hwnd, IDC_LIST);
+    let selected_id = {
+        // SAFETY: list is a live ListView control; -1 means no selection.
+        let index =
+            unsafe { SendMessageW(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize) };
+        if index >= 0 {
+            app.profiles
+                .get(index as usize)
+                .map(|profile| profile.id.clone())
+        } else {
+            None
+        }
+    };
+    let top_index = unsafe { SendMessageW(list, LVM_GETTOPINDEX, 0, 0) };
     // SAFETY: list is a live ListView control.
     unsafe {
         SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
@@ -618,6 +647,30 @@ fn apply_list(hwnd: HWND, app: &mut AppState) {
                 state,
             ],
         );
+    }
+    if let Some(id) = selected_id
+        && let Some(index) = app.profiles.iter().position(|profile| profile.id == id)
+    {
+        let mut item = LVITEMW {
+            stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+            state: LVIS_SELECTED | LVIS_FOCUSED,
+            ..Default::default()
+        };
+        // SAFETY: list and item are live for these synchronous ListView messages.
+        unsafe {
+            SendMessageW(
+                list,
+                LVM_SETITEMSTATE,
+                index,
+                &mut item as *mut LVITEMW as isize,
+            );
+            SendMessageW(list, LVM_ENSUREVISIBLE, index, 0);
+        }
+    } else if top_index > 0 {
+        // SAFETY: list is live; restoring the scroll position avoids list jitter.
+        unsafe {
+            SendMessageW(list, LVM_ENSUREVISIBLE, top_index as usize, 0);
+        }
     }
 
     let status = win::hwnd_from_id(hwnd, IDC_STATUS);

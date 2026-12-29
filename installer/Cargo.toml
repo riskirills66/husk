@@ -2,10 +2,14 @@
 name = "husk-installer"
 version = "0.1.0"
 edition = "2024"
+build = "build.rs"
 
 [[bin]]
 name = "HuskSetup"
 path = "src/main.rs"
+
+[build-dependencies]
+embed-resource = "2.5.2"
 
 [dependencies]
 windows-sys = { version = "0.60.2", features = [

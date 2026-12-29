@@ -95,6 +95,11 @@ Explorer's token, registers the service with that owner SID, and adds the Start 
    bash scripts/build-installer.sh
    # output: target\release\HuskSetup.exe
    ```
+   Or build and stage the single-file installer with one command:
+   ```powershell
+   bun run build
+   # output: dist\HuskSetup.exe
+   ```
    The script builds the workspace binaries first and then embeds `husk.exe`, `huskd.exe`,
    `husk-session.exe`, and `husk_registry.dll` into `HuskSetup.exe`. Keep the installed four files
    beside each other; the service only accepts the canonical installed `husk.exe` beside

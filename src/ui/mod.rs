@@ -552,12 +552,12 @@ pub(crate) mod win {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: module_handle(),
-            hIcon: std::ptr::null_mut(),
+            hIcon: icon,
             hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) },
             hbrBackground: unsafe { GetSysColorBrush(COLOR_BTNFACE) },
             lpszMenuName: std::ptr::null(),
             lpszClassName: wide_name.as_ptr(),
-            hIconSm: std::ptr::null_mut(),
+            hIconSm: icon,
         };
         // SAFETY: class is fully initialized with live string pointers during the call.
         let atom = unsafe { RegisterClassExW(&class) };

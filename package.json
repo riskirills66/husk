@@ -6,6 +6,7 @@
 		"memread": "bun scripts/memory/mem.ts read",
 		"memedit": "bun scripts/memory/mem.ts edit",
 		"memdelete": "bun scripts/memory/mem.ts delete",
+		"build": "bun scripts/dist.ts",
 		"claim": "bun scripts/live/live.ts claim",
 		"live": "bun scripts/live/live.ts live",
 		"release": "bun scripts/live/live.ts release"

@@ -2248,6 +2248,8 @@ struct SandboxBarState {
     font: windows_sys::Win32::Graphics::Gdi::HFONT,
     app_hwnd: windows_sys::Win32::Foundation::HWND,
     dragging: bool,
+    shown: bool,
+    empty_ticks: u32,
     drag_cursor: windows_sys::Win32::Foundation::POINT,
     drag_window: windows_sys::Win32::Foundation::POINT,
 }
@@ -2452,10 +2454,14 @@ fn find_sandbox_app_window() -> windows_sys::Win32::Foundation::HWND {
 fn ensure_sandbox_app(state: &mut SandboxBarState) -> Option<windows_sys::Win32::Foundation::HWND> {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_STYLE, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsWindow, SM_CXSCREEN,
-        SM_CYSCREEN, SetWindowLongPtrW, WS_MINIMIZEBOX, WS_THICKFRAME,
+        GWL_STYLE, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow,
+        IsWindowVisible, IsZoomed, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SetWindowLongPtrW,
+        ShowWindow, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
     };
-    if !state.app_hwnd.is_null() && unsafe { IsWindow(state.app_hwnd) } == 0 {
+    if !state.app_hwnd.is_null()
+        && (unsafe { IsWindow(state.app_hwnd) } == 0
+            || unsafe { IsWindowVisible(state.app_hwnd) } == 0)
+    {
         state.app_hwnd = std::ptr::null_mut();
     }
     if state.app_hwnd.is_null() {
@@ -2464,54 +2470,33 @@ fn ensure_sandbox_app(state: &mut SandboxBarState) -> Option<windows_sys::Win32:
             return None;
         }
         let app = state.app_hwnd;
+        if unsafe { IsIconic(app) } != 0 || unsafe { IsZoomed(app) } != 0 {
+            // SAFETY: app is a live top-level window on this desktop.
+            unsafe {
+                ShowWindow(app, SW_RESTORE);
+            }
+        }
         let style = unsafe { GetWindowLongPtrW(app, GWL_STYLE) };
-        let wanted = (style as u32 | WS_THICKFRAME) & !WS_MINIMIZEBOX;
+        let wanted = (style as u32 | WS_THICKFRAME) & !(WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
+        let rect: RECT = unsafe {
+            let mut rect = std::mem::zeroed();
+            GetWindowRect(app, &mut rect);
+            rect
+        };
         if wanted != style as u32 {
             // SAFETY: app is a live top-level window on this desktop.
             unsafe {
                 SetWindowLongPtrW(app, GWL_STYLE, wanted as isize);
             }
-            apply_app_rect(
-                app,
-                unsafe {
-                    let mut rect = std::mem::zeroed();
-                    GetWindowRect(app, &mut rect);
-                    rect
-                },
-                true,
-            );
+            apply_app_rect(app, rect, true);
         }
         let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let screen_height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-        let work = bar_work_rect(screen_width, screen_height);
-        let mut rect: RECT = unsafe {
-            let mut rect = std::mem::zeroed();
-            GetWindowRect(app, &mut rect);
-            rect
-        };
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
-        let covers_screen = (width >= screen_width - 8 && height >= screen_height - 8)
-            || (rect.top < SANDBOX_BAR_HEIGHT && height >= screen_height - SANDBOX_BAR_HEIGHT - 8);
-        if covers_screen {
+        if window_covers_screen(&rect, screen_width, screen_height) {
+            let work = bar_work_rect(screen_width, screen_height);
             apply_app_rect(app, centered_default_rect(work), false);
         } else {
-            let mut changed = false;
-            if rect.top < SANDBOX_BAR_HEIGHT {
-                let delta = SANDBOX_BAR_HEIGHT - rect.top;
-                rect.top += delta;
-                rect.bottom += delta;
-                changed = true;
-            }
-            if rect.left < 0 {
-                let delta = -rect.left;
-                rect.left = 0;
-                rect.right += delta;
-                changed = true;
-            }
-            if changed {
-                apply_app_rect(app, rect, false);
-            }
+            enforce_sandbox_inset(app);
         }
     }
     Some(state.app_hwnd)
@@ -2521,35 +2506,38 @@ fn ensure_sandbox_app(state: &mut SandboxBarState) -> Option<windows_sys::Win32:
 fn bar_timer(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, HWND_TOPMOST, IsWindowVisible, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SetWindowPos,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
     };
     let Some(state) = get_bar_state(hwnd) else {
         return;
     };
+    let mut app_found = false;
     if let Some(app) = ensure_sandbox_app(state) {
-        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(app) } != 0 {
-            // The app's own minimize must not hide it on the sandbox desktop.
+        enforce_sandbox_inset(app);
+        state.empty_ticks = 0;
+        app_found = true;
+    } else {
+        state.empty_ticks = state.empty_ticks.saturating_add(1);
+    }
+    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    if !state.shown {
+        // Keep the topmost bar out of the way until the app window has been inset below it.
+        if app_found || state.empty_ticks >= 20 {
+            // SAFETY: hwnd is a live popup owned by this thread.
             unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    app,
-                    windows_sys::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    width,
+                    SANDBOX_BAR_HEIGHT,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
             }
+            state.shown = true;
         }
-        let mut rect: windows_sys::Win32::Foundation::RECT = unsafe {
-            let mut rect = std::mem::zeroed();
-            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(app, &mut rect);
-            rect
-        };
-        if rect.top < SANDBOX_BAR_HEIGHT {
-            let delta = SANDBOX_BAR_HEIGHT - rect.top;
-            rect.top += delta;
-            rect.bottom += delta;
-            apply_app_rect(app, rect, false);
-        }
-    }
-    if unsafe { IsWindowVisible(hwnd) } != 0 {
-        let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    } else if unsafe { IsWindowVisible(hwnd) } != 0 {
         // SAFETY: hwnd is a live topmost popup owned by this thread.
         unsafe {
             SetWindowPos(
@@ -2918,6 +2906,8 @@ fn create_sandbox_bar_window(
         font,
         app_hwnd: std::ptr::null_mut(),
         dragging: false,
+        shown: false,
+        empty_ticks: 0,
         drag_cursor: unsafe { std::mem::zeroed() },
         drag_window: unsafe { std::mem::zeroed() },
     });
@@ -2949,9 +2939,9 @@ fn create_sandbox_bar_window(
             0,
             screen_width,
             SANDBOX_BAR_HEIGHT,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOACTIVATE,
         );
-        SetTimer(hwnd, 1, 250, None);
+        SetTimer(hwnd, 1, 100, None);
     }
     Some(hwnd)
 }

@@ -2,10 +2,14 @@
 name = "husk-registry"
 version = "0.1.0"
 edition = "2024"
+build = "build.rs"
 
 [lib]
 name = "husk_registry"
 crate-type = ["cdylib"]
+
+[build-dependencies]
+embed-resource = "2.5.2"
 
 [dependencies]
 detour = "0.11"

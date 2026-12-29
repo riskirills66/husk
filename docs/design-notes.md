@@ -132,6 +132,17 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   the list as the primary surface. **Trap — Keep menu commands backed by the same gated service
   calls and keep the retry path; do not reintroduce a parallel button bar.
 
+- **Decision — Virtual filesystem browsing and editing run through `huskd` behind the admin grant;
+  files open in an embedded Win32 multiline editor, not an external Notepad** (`src/sandbox.rs`,
+  `src/service.rs`, `src/ui/main_window.rs`). Both identity modes resolve through the existing
+  `sandbox.json` `package_root`; `vfs_read`/`vfs_write` are path-confined, edit only UTF-8 text up
+  to 128 KiB (worst-case JSON escaping fits the 1 MiB IPC frame), and save through a sibling temp
+  plus rename so a failed save leaves the original file intact. **Why — managers need to inspect
+  env/conf files in Shared identity and Dedicated user sandboxes without weakening the password
+  gate or launching a host editor outside Husk's trust boundary. **Trap — Do not bypass
+  `grants.check`, expose host paths or file contents in audit logs, write the destination in place,
+  or raise `VFS_EDIT_MAX_BYTES` past what the 1 MiB JSON frame can carry in the worst case.
+
 - **Decision — One double-click desktop installer bundles the runtime as a single GUI
   `HuskSetup.exe`** (`installer/src/main.rs`, `scripts/build-installer.sh`). The installer embeds
   the four runtime files, self-elevates through UAC, resolves the active interactive user from

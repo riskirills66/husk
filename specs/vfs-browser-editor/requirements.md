@@ -99,6 +99,6 @@ create or modify storage.
 
 | Question | Recommended answer | Decision |
 |---|---|---|
-| What is the largest editable file? | 1 MiB of UTF-8 text | decided: 1 MiB UTF-8 only |
+| What is the largest editable file? | 128 KiB of UTF-8 text | decided: 128 KiB UTF-8 only; worst-case JSON escaping stays below the 1 MiB IPC frame cap |
 | Can the editor create a new blank file? | No; place it with Import first | decided: no new-file action |
 | Must LF-only files stay LF-only after saving? | No; the native multiline edit control may normalize line endings to CRLF | decided: no byte-exact line-ending guarantee |

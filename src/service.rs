@@ -4619,7 +4619,8 @@ mod tests {
         // A failed save leaves the original file untouched and audits nothing for it.
         let locked = existing_root.join("locked.txt");
         fs::write(&locked, "keep original").unwrap();
-        let mut permissions = fs::metadata(&locked).unwrap().permissions();
+        let original_permissions = fs::metadata(&locked).unwrap().permissions();
+        let mut permissions = original_permissions.clone();
         permissions.set_readonly(true);
         fs::set_permissions(&locked, permissions).unwrap();
         let response = core.handle_request(
@@ -4633,9 +4634,7 @@ mod tests {
         );
         assert_eq!(response.error.unwrap().code, ErrorCode::Internal);
         assert_eq!(fs::read_to_string(&locked).unwrap(), "keep original");
-        let mut permissions = fs::metadata(&locked).unwrap().permissions();
-        permissions.set_readonly(false);
-        fs::set_permissions(&locked, permissions).unwrap();
+        fs::set_permissions(&locked, original_permissions).unwrap();
 
         // Successful saves are audited with profile ID and relative path, never content.
         let log = fs::read_to_string(core.store.audit_path()).unwrap();

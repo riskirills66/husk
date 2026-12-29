@@ -154,6 +154,8 @@ session.
 | `set_permitted_paths` | admin grant | `{profile_id, paths}` | `{profile}` |
 | `set_network` | admin grant | `{profile_id, policy, endpoints}` | `{profile}` |
 | `vfs_list` | admin grant | `{profile_id, path}` | `{entries}` |
+| `vfs_read` | admin grant | `{profile_id, path}` | `{content}` |
+| `vfs_write` | admin grant | `{profile_id, path, content}` | `{ok}` |
 | `vfs_import` | admin grant | `{profile_id, path, source_path}` | `{ok}` |
 | `vfs_delete` | admin grant | `{profile_id, path}` | `{ok}` |
 | `reset_sandbox` | admin grant | `{profile_id}` | `{ok}` |
@@ -197,8 +199,9 @@ and high-contrast system colors. No image assets, no webview, no custom theme. S
 - **Launcher-only selection:** shows the persistent warning that it is not isolated.
 - **Shared identity selection:** shows "Shared identity — isolation is weaker than a dedicated
   sandbox user."
-- **Virtual filesystem:** tree of the selected sandbox's storage root; import, delete, refresh;
-  operations path-confined and password-gated.
+- **Virtual filesystem:** tree of the selected sandbox's storage root with its identity label;
+  browse directories, open UTF-8 text files in an embedded editor, save edits, import, delete, and
+  refresh; operations path-confined and password-gated.
 - **Reset/Delete dialogs:** confirm destructive action, checkbox "Delete Windows user and profile"
   only for Dedicated; result/error.
 - **Lock screen:** a full-screen launcher window on the default desktop, rendered by `husk`, with
@@ -413,10 +416,11 @@ isolated" and is never a fallback for a failed isolated launch.
   adds a read/execute ACE for the package SID with inheritance, records the path and ACE marker in
   the profile, and revokes only grants it added when removed/reset. Grants never include write,
   delete, or take-ownership rights.
-- **Virtual filesystem UI** operates through `huskd` only on the sandbox's storage roots: list,
-  import a host file into sandbox storage, delete. Paths are canonicalized and confined; `..`,
-  reparse points, UNC paths, and paths outside the root are rejected (`vfs_denied`). Imports copy
-  bytes; no host handle is exposed to the sandbox.
+- **Virtual filesystem UI** operates through `huskd` only on the sandbox's storage root: list,
+  read/write UTF-8 text files up to 128 KiB through the embedded editor, import a host file into
+  sandbox storage, delete. Paths are canonicalized and confined; `..`, reparse points, UNC paths,
+  and paths outside the root are rejected (`vfs_denied`). Imports copy bytes; no host handle is
+  exposed to the sandbox.
 - **Reset** terminates the sandbox tree, stops the registry broker, deletes the package folder,
   registry hive, ACL grants, and OS AppContainer profile (`DeleteAppContainerProfile`), then
   recreates the AppContainer profile on next launch. Dedicated user account and Windows profile

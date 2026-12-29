@@ -311,7 +311,8 @@ pub fn vfs_delete(root: &Path, requested: &str) -> Result<(), SandboxError> {
     Ok(())
 }
 
-pub const VFS_EDIT_MAX_BYTES: usize = 1024 * 1024;
+/// Keeps worst-case JSON-escaped content (six bytes per byte) below the 1 MiB IPC frame cap.
+pub const VFS_EDIT_MAX_BYTES: usize = 128 * 1024;
 
 fn vfs_text_file_path(root: &Path, requested: &str) -> Result<PathBuf, SandboxError> {
     let parts = validate_vfs_relative_path(requested)?;
@@ -2294,7 +2295,8 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         vfs_write_text(&root, "config.json", "original").unwrap();
         let destination = root.join("config.json");
-        let mut permissions = fs::metadata(&destination).unwrap().permissions();
+        let original_permissions = fs::metadata(&destination).unwrap().permissions();
+        let mut permissions = original_permissions.clone();
         permissions.set_readonly(true);
         fs::set_permissions(&destination, permissions).unwrap();
 
@@ -2309,9 +2311,23 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
 
-        let mut permissions = fs::metadata(&destination).unwrap().permissions();
-        permissions.set_readonly(false);
-        fs::set_permissions(&destination, permissions).unwrap();
+        fs::set_permissions(&destination, original_permissions).unwrap();
+    }
+
+    #[test]
+    fn vfs_text_limit_fits_ipc_frame() {
+        use crate::ipc::{MAX_FRAME_BYTES, Request, Response, encode_frame};
+        use serde_json::json;
+
+        let worst_case = "\u{1}".repeat(VFS_EDIT_MAX_BYTES);
+        let request = Request::new(
+            1,
+            "vfs_write",
+            json!({"profile_id": "p", "path": "config.env", "content": worst_case.clone()}),
+        );
+        let response = Response::ok(1, json!({"content": worst_case}));
+        assert!(encode_frame(&request).unwrap().len() <= MAX_FRAME_BYTES + 4);
+        assert!(encode_frame(&response).unwrap().len() <= MAX_FRAME_BYTES + 4);
     }
 
     #[test]

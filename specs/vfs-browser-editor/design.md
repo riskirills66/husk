@@ -49,7 +49,8 @@
   rejected by `confine_sandbox_path`.
 - Save is atomic from the manager's point of view: write a temporary sibling file, then replace
   the destination with a rename; on any failure remove the temp and leave the original intact.
-- Editable files are UTF-8 text up to `VFS_EDIT_MAX_BYTES = 1_048_576` bytes; NUL bytes and invalid
+- Editable files are UTF-8 text up to `VFS_EDIT_MAX_BYTES = 131_072` bytes (128 KiB); worst-case
+  JSON escaping (6 bytes per byte) still fits below the 1 MiB IPC frame cap. NUL bytes and invalid
   UTF-8 are rejected before any write.
 
 ## API
@@ -141,14 +142,14 @@ styling layer. Reuse the existing dialog/control helpers and DPI scaling.
 | VFS root for both identity modes | existing `sandbox.json` `package_root` | browsing `%USERPROFILE%` or the owner's real profile | it is the sandbox's actual storage root; Shared identity must not expose host AppData |
 | editor transport | embedded modal dialog in `husk` | `notepad.exe` or a shell editor | keeps the manager inside the launcher's password-gated boundary and avoids external process trust |
 | save strategy | temp sibling + rename | truncate destination in place | a failed/interrupted save must not destroy the existing env/conf file |
-| text scope | UTF-8, max 1 MiB, NUL rejected | arbitrary binary editing | protects memory/UI and matches env/conf editing; keeps failure explicit |
+| text scope | UTF-8, max 128 KiB, NUL rejected | arbitrary binary editing | protects memory/UI and fits the 1 MiB IPC frame even after worst-case JSON escaping |
 | editor implementation | native multiline edit control | new webview/RichEdit dependency | repository stays dependency-free and matches existing dialogs |
 | audit detail | profile ID + relative path + result | content or host path | audit must not leak file contents or host paths |
 
 ## Risks and rollback
 
-- Risk: reading a huge file into the UI; mitigated by the 1 MiB server-side cap and rejection
-  before allocation of the response.
+- Risk: reading a huge file into the UI or overflowing the IPC frame; mitigated by the 128 KiB
+  server-side cap, rejection before response allocation, and a frame-size test.
 - Risk: a save truncating config; mitigated by atomic temp+rename and tests for failed saves.
 - Risk: path escape/reparse point; mitigated by reusing `confine_sandbox_path` for both read and
   write plus traversal/reparse tests.

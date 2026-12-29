@@ -2349,13 +2349,11 @@ unsafe extern "system" fn editor_wndproc(
                             Err(message) => show_dialog_error(hwnd, DLG_ERROR, &message),
                         }
                     }
-                    DLG_CANCEL => {
-                        if editor_confirm_discard(hwnd, state) {
-                            state.dirty = false;
-                            // SAFETY: closing the dialog ends its modal loop.
-                            unsafe {
-                                DestroyWindow(hwnd);
-                            }
+                    DLG_CANCEL if editor_confirm_discard(hwnd, state) => {
+                        state.dirty = false;
+                        // SAFETY: closing the dialog ends its modal loop.
+                        unsafe {
+                            DestroyWindow(hwnd);
                         }
                     }
                     _ => {}

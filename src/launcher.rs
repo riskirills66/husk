@@ -1177,6 +1177,69 @@ fn spawn_process_in_job(
             std::ptr::null(),
             probe_wd.as_ptr(),
         );
+        // Probe the target session's default desktop through the same AppContainer path.
+        let mut default_desktop_wide = crate::wide(r"WinSta0\Default");
+        let mut default_startup = startup;
+        default_startup.StartupInfo.lpDesktop = default_desktop_wide.as_mut_ptr();
+        let mut default_cmd = crate::wide(r#""C:\Windows\System32\cmd.exe""#);
+        let mut default_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let default_cmd_ok = unsafe {
+            CreateProcessAsUserW(
+                token,
+                probe_exe.as_ptr(),
+                default_cmd.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                creation_flags,
+                std::ptr::null(),
+                std::ptr::null(),
+                &default_startup.StartupInfo,
+                &mut default_info,
+            )
+        };
+        crate::debug_log(&format!(
+            "spawn: cmd default-desktop probe returned {default_cmd_ok} err={}",
+            io::Error::last_os_error()
+        ));
+        if default_cmd_ok != 0 {
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(default_info.hProcess, 1);
+                windows_sys::Win32::Foundation::CloseHandle(default_info.hThread);
+                windows_sys::Win32::Foundation::CloseHandle(default_info.hProcess);
+            }
+        }
+        let mut default_exe_cmd = original_command_line.clone();
+        let mut default_exe_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let default_exe_ok = unsafe {
+            CreateProcessAsUserW(
+                token,
+                executable_wide.as_ptr(),
+                default_exe_cmd.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                creation_flags,
+                environment,
+                working_directory_wide.as_ptr(),
+                &default_startup.StartupInfo,
+                &mut default_exe_info,
+            )
+        };
+        crate::debug_log(&format!(
+            "spawn: exe default-desktop probe returned {default_exe_ok} err={}",
+            io::Error::last_os_error()
+        ));
+        if default_exe_ok != 0 {
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(
+                    default_exe_info.hProcess,
+                    1,
+                );
+                windows_sys::Win32::Foundation::CloseHandle(default_exe_info.hThread);
+                windows_sys::Win32::Foundation::CloseHandle(default_exe_info.hProcess);
+            }
+        }
         // Probe without the AppContainer attribute list to isolate token/path from attributes.
         let mut plain_startup = startup;
         plain_startup.StartupInfo.cb =

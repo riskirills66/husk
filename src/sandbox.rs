@@ -381,9 +381,7 @@ pub fn vfs_write_text(root: &Path, requested: &str, content: &str) -> Result<(),
     }
     let path = vfs_text_file_path(root, requested)?;
     if path.exists() && !path.is_file() {
-        return Err(SandboxError::vfs_denied(
-            "only regular files can be saved",
-        ));
+        return Err(SandboxError::vfs_denied("only regular files can be saved"));
     }
     let parent = path
         .parent()
@@ -2277,7 +2275,11 @@ mod tests {
             vfs_read_text(&root, "docs/bad.bin").unwrap_err().code,
             ErrorCode::VfsDenied
         );
-        fs::write(root.join("docs").join("big.txt"), vec![b'a'; VFS_EDIT_MAX_BYTES + 1]).unwrap();
+        fs::write(
+            root.join("docs").join("big.txt"),
+            vec![b'a'; VFS_EDIT_MAX_BYTES + 1],
+        )
+        .unwrap();
         assert_eq!(
             vfs_read_text(&root, "docs/big.txt").unwrap_err().code,
             ErrorCode::VfsDenied
@@ -2285,7 +2287,10 @@ mod tests {
         // A file at the limit is still readable.
         let max = "b".repeat(VFS_EDIT_MAX_BYTES);
         vfs_write_text(&root, "docs/max.txt", &max).unwrap();
-        assert_eq!(vfs_read_text(&root, "docs/max.txt").unwrap().len(), VFS_EDIT_MAX_BYTES);
+        assert_eq!(
+            vfs_read_text(&root, "docs/max.txt").unwrap().len(),
+            VFS_EDIT_MAX_BYTES
+        );
     }
 
     #[test]

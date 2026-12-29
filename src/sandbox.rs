@@ -1217,8 +1217,9 @@ fn create_named_appcontainer_profile(
         )
     };
     let already_exists = (0x8007_00B7u32) as i32;
+    let access_denied = (0x8007_0005u32) as i32;
     if result < 0 {
-        if result == already_exists {
+        if result == already_exists || result == access_denied {
             // SAFETY: name_wide is NUL-terminated and sid is an out pointer.
             let derive =
                 unsafe { DeriveAppContainerSidFromAppContainerName(name_wide.as_ptr(), &mut sid) };
@@ -1245,6 +1246,13 @@ fn create_named_appcontainer_profile(
     let folder_result =
         unsafe { GetAppContainerFolderPath(sid_wide.as_ptr(), &mut folder_pointer) };
     if folder_result < 0 || folder_pointer.is_null() {
+        if result == access_denied {
+            // The AppContainer folder can exist and be registered while its protected ACL denies
+            // the user token. Keep the retryable E_ACCESSDENIED error so the name fallback runs.
+            return Err(SandboxError::policy(format!(
+                "cannot create AppContainer profile {name}: {result:#x}"
+            )));
+        }
         return Err(SandboxError::policy(format!(
             "cannot resolve AppContainer folder for {name}: {folder_result:#x}"
         )));

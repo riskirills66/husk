@@ -1,7 +1,8 @@
 #![cfg(windows)]
 
 use serde_json::{Value, json};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
@@ -14,7 +15,7 @@ use windows_sys::Win32::UI::Controls::{
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MENU};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX,
     BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
@@ -61,6 +62,8 @@ const IDC_SWITCH: i32 = 122;
 const IDC_LOCK: i32 = 123;
 const IDC_RETRY: i32 = 124;
 
+const ACTIONS_COLUMN: i32 = 5;
+
 const DLG_OK: i32 = 1;
 const DLG_CANCEL: i32 = 2;
 const DLG_ERROR: i32 = 3;
@@ -85,6 +88,8 @@ const PF_TIMEOUT: i32 = 37;
 const PF_WARNING: i32 = 38;
 const PF_ERROR: i32 = 39;
 const PF_ENDPOINTS: i32 = 40;
+const PF_RUNTIME_DLLS: i32 = 41;
+const PF_DETECT_DLLS: i32 = 42;
 
 const VFS_PATH: i32 = 40;
 const VFS_SOURCE: i32 = 41;
@@ -219,12 +224,14 @@ fn create_main_controls(hwnd: HWND) {
         10,
         10,
     );
+    configure_application_list(list);
     for (index, (title, width)) in [
         ("Name", 140),
         ("Executable", 280),
         ("Mode", 90),
         ("Identity", 120),
         ("State", 140),
+        ("Actions", 90),
     ]
     .iter()
     .enumerate()
@@ -255,29 +262,12 @@ fn create_main_controls(hwnd: HWND) {
         10,
         10,
     );
-    let applications = menu_popup(&[
-        (MF_STRING, IDC_ADD, "&Add application..."),
-        (MF_STRING, IDC_EDIT, "&Edit..."),
-        (MF_STRING, IDC_REMOVE, "&Remove..."),
-        (MF_SEPARATOR, 0, ""),
-        (MF_STRING, IDC_LAUNCH, "&Launch"),
-        (MF_STRING, IDC_TERMINATE, "&Terminate"),
-        (MF_STRING, IDC_SWITCH, "Swi&tch"),
-        (MF_STRING, IDC_LOCK, "&Minimize"),
-    ]);
-    let sandbox = menu_popup(&[
-        (MF_STRING, IDC_VFS, "&Virtual filesystem..."),
-        (MF_STRING, IDC_CHANGE_IDENTITY, "Change &identity mode..."),
-        (MF_SEPARATOR, 0, ""),
-        (MF_STRING, IDC_RESET, "&Reset sandbox data..."),
-        (MF_STRING, IDC_DELETE, "&Delete sandbox data..."),
-        (MF_SEPARATOR, 0, ""),
-        (
-            MF_STRING,
-            IDC_CHANGE_PASSWORD,
-            "Sandbox &administrator password...",
-        ),
-    ]);
+    let applications = menu_popup(&[(MF_STRING, IDC_ADD, "&Add application...")]);
+    let sandbox = menu_popup(&[(
+        MF_STRING,
+        IDC_CHANGE_PASSWORD,
+        "Sandbox &administrator password...",
+    )]);
     let menu = unsafe { CreateMenu() };
     if !menu.is_null() {
         let applications_wide = crate::wide("&Applications");
@@ -369,6 +359,18 @@ fn layout_main(hwnd: HWND) {
     let list_bottom = ch - margin - disclaimer_h - gap;
     let list_height = (list_bottom - list_y).max(s(80));
     win::place(list, margin, list_y, cw - 2 * margin, list_height);
+}
+
+fn configure_application_list(list: HWND) {
+    // SAFETY: list is a live ListView control; wParam 0 sets the supplied extended styles.
+    unsafe {
+        SendMessageW(
+            list,
+            LVM_SETEXTENDEDLISTVIEWSTYLE,
+            0,
+            (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize,
+        );
+    }
 }
 
 fn list_add_column(list: HWND, index: i32, title: &str, width: i32) {
@@ -615,6 +617,7 @@ fn apply_list(hwnd: HWND, app: &mut AppState) {
                 profile_mode_badge(profile).to_string(),
                 identity,
                 state,
+                String::from("Actions \u{25BE}"),
             ],
         );
     }
@@ -662,21 +665,8 @@ fn apply_list(hwnd: HWND, app: &mut AppState) {
     }
 
     let connected = app.client.is_some() && app.error.is_none() && !app.loading;
-    for id in [
-        IDC_ADD,
-        IDC_EDIT,
-        IDC_REMOVE,
-        IDC_VFS,
-        IDC_CHANGE_IDENTITY,
-        IDC_CHANGE_PASSWORD,
-        IDC_RESET,
-        IDC_DELETE,
-    ] {
+    for id in [IDC_ADD, IDC_CHANGE_PASSWORD] {
         enable_menu_item(hwnd, id, connected);
-    }
-    enable_menu_item(hwnd, IDC_LAUNCH, connected && !app.profiles.is_empty());
-    for id in [IDC_TERMINATE, IDC_SWITCH, IDC_LOCK] {
-        enable_menu_item(hwnd, id, connected && !app.instances.is_empty());
     }
 }
 
@@ -709,10 +699,42 @@ fn show_window(hwnd: HWND, visible: bool) {
     }
 }
 
+fn selected_list_index(list: HWND) -> i32 {
+    // SAFETY: list is a live ListView control; -1 requests the first selected item.
+    unsafe { SendMessageW(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize) as i32 }
+}
+
+fn select_list_item(list: HWND, index: i32) {
+    let mut clear = LVITEMW {
+        stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+        state: 0,
+        ..Default::default()
+    };
+    let mut select = LVITEMW {
+        stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+        state: LVIS_SELECTED | LVIS_FOCUSED,
+        ..Default::default()
+    };
+    // SAFETY: list is a live ListView and item structures live for the synchronous messages.
+    unsafe {
+        SendMessageW(
+            list,
+            LVM_SETITEMSTATE,
+            usize::MAX,
+            &mut clear as *mut LVITEMW as isize,
+        );
+        SendMessageW(
+            list,
+            LVM_SETITEMSTATE,
+            index as usize,
+            &mut select as *mut LVITEMW as isize,
+        );
+    }
+}
+
 fn selected_profile(hwnd: HWND, app: &AppState) -> Option<Profile> {
     let list = win::hwnd_from_id(hwnd, IDC_LIST);
-    // SAFETY: list is a live ListView control; -1 requests the first selected item.
-    let index = unsafe { SendMessageW(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize) };
+    let index = selected_list_index(list);
     if index < 0 {
         return None;
     }
@@ -772,6 +794,7 @@ unsafe extern "system" fn main_wndproc(
                     let app = unsafe { &mut *pointer };
                     if !app.busy
                         && !app.loading
+                        && item.iSubItem != ACTIONS_COLUMN
                         && item.iItem >= 0
                         && let Some(profile) = app.profiles.get(item.iItem as usize).cloned()
                     {
@@ -779,6 +802,20 @@ unsafe extern "system" fn main_wndproc(
                         activate_profile(hwnd, app, &profile);
                         app.busy = false;
                     }
+                }
+            }
+            0
+        }
+        WM_CONTEXTMENU => {
+            // Keyboard context menu (Shift+F10 / Apps key): mouse right-clicks arrive through
+            // NM_RCLICK above, so only the (-1,-1) keyboard form is handled here.
+            if lparam == -1 {
+                let list = win::hwnd_from_id(hwnd, IDC_LIST);
+                let app = unsafe { &mut *pointer };
+                if selected_profile(hwnd, app).is_some() {
+                    let index = selected_list_index(list);
+                    let (x, y) = context_menu_anchor(list, index);
+                    show_application_context_menu(hwnd, app, x, y);
                 }
             }
             0
@@ -1199,8 +1236,10 @@ fn edit(
     }
     if multiline {
         style |= (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32 | WS_VSCROLL;
+    } else {
+        style |= ES_AUTOHSCROLL as u32;
     }
-    win::child(
+    let hwnd = win::child(
         parent,
         "EDIT",
         "",
@@ -1211,7 +1250,11 @@ fn edit(
         y,
         width,
         height,
-    )
+    );
+    if !hwnd.is_null() {
+        install_edit_subclass(hwnd);
+    }
+    hwnd
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1394,7 +1437,7 @@ unsafe extern "system" fn password_wndproc(
                     DLG_CANCEL => {
                         // SAFETY: closing the dialog ends its modal loop.
                         unsafe {
-                            DestroyWindow(hwnd);
+                            win::close_modal(hwnd);
                         }
                     }
                     _ => {}
@@ -1405,7 +1448,7 @@ unsafe extern "system" fn password_wndproc(
         WM_CLOSE => {
             // SAFETY: closing the dialog ends its modal loop.
             unsafe {
-                DestroyWindow(hwnd);
+                win::close_modal(hwnd);
             }
             0
         }
@@ -1451,7 +1494,7 @@ fn password_submit(hwnd: HWND, state: &mut PasswordDialogState) {
             state.result = Some(value);
             // SAFETY: closing the dialog ends its modal loop.
             unsafe {
-                DestroyWindow(hwnd);
+                win::close_modal(hwnd);
             }
         }
         Err(message) => {
@@ -1475,16 +1518,22 @@ struct ProfileDialogState {
 
 const PROFILE_CLASS: &str = "HuskProfileDialog";
 
-fn run_profile_dialog(parent: HWND, app: &mut AppState, form: ProfileForm) -> Option<Value> {
+fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -> Option<Value> {
     let client = app.client.as_mut()? as *mut UiClient;
     register_dialog_class(PROFILE_CLASS, profile_wndproc).ok()?;
+    if form.runtime_dlls_text.trim().is_empty() && !form.executable.trim().is_empty() {
+        let detected = crate::sandbox::detect_protected_runtime_dlls(&form.executable);
+        if !detected.is_empty() {
+            form.runtime_dlls_text = detected.join("\n");
+        }
+    }
     let s = |value: i32| win::dpi_scale(parent, value);
     let title = if form.is_edit() {
         "Edit application"
     } else {
         ADD_APPLICATION
     };
-    let hwnd = create_dialog(parent, PROFILE_CLASS, title, s(780), s(476), 0).ok()?;
+    let hwnd = create_dialog(parent, PROFILE_CLASS, title, s(780), s(536), 0).ok()?;
     label(hwnd, "Application name", s(16), s(10), s(340), s(18));
     edit(hwnd, PF_NAME, s(16), s(28), s(356), s(22), false, false);
     label(hwnd, "Application identifier", s(408), s(10), s(340), s(18));
@@ -1599,7 +1648,7 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, form: ProfileForm) -> Op
 
     label(
         hwnd,
-        "Permitted directories (one per line, read-only)",
+        "Permitted files/directories (one per line, read-only)",
         s(16),
         s(230),
         s(500),
@@ -1635,15 +1684,44 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, form: ProfileForm) -> Op
         true,
     );
 
-    label_id(hwnd, "", PF_WARNING, s(16), s(358), s(732), s(32));
-    label_id(hwnd, "", PF_ERROR, s(16), s(394), s(732), s(30));
-    button(hwnd, "Save", DLG_OK, s(546), s(436), s(100), s(26), true);
+    label(
+        hwnd,
+        "Protected runtime DLLs (one per line, copied into sandbox)",
+        s(16),
+        s(354),
+        s(620),
+        s(18),
+    );
+    button(
+        hwnd,
+        "Detect DLLs",
+        PF_DETECT_DLLS,
+        s(656),
+        s(352),
+        s(92),
+        s(22),
+        false,
+    );
+    edit(
+        hwnd,
+        PF_RUNTIME_DLLS,
+        s(16),
+        s(374),
+        s(732),
+        s(40),
+        false,
+        true,
+    );
+
+    label_id(hwnd, "", PF_WARNING, s(16), s(420), s(732), s(32));
+    label_id(hwnd, "", PF_ERROR, s(16), s(456), s(732), s(30));
+    button(hwnd, "Save", DLG_OK, s(546), s(496), s(100), s(26), true);
     button(
         hwnd,
         "Cancel",
         DLG_CANCEL,
         s(656),
-        s(436),
+        s(496),
         s(92),
         s(26),
         false,
@@ -1678,6 +1756,10 @@ fn apply_profile_form_to_controls(hwnd: HWND, form: &ProfileForm) {
     win::set_text(
         win::hwnd_from_id(hwnd, PF_ENDPOINTS),
         &form.network_endpoints_text,
+    );
+    win::set_text(
+        win::hwnd_from_id(hwnd, PF_RUNTIME_DLLS),
+        &form.runtime_dlls_text,
     );
     win::set_text(
         win::hwnd_from_id(hwnd, PF_TIMEOUT),
@@ -1718,6 +1800,7 @@ fn profile_sync_controls(hwnd: HWND, form: &mut ProfileForm) {
     form.helper_rules_text = win::get_text(win::hwnd_from_id(hwnd, PF_HELPERS));
     form.permitted_paths_text = win::get_text(win::hwnd_from_id(hwnd, PF_PERMITTED));
     form.network_endpoints_text = win::get_text(win::hwnd_from_id(hwnd, PF_ENDPOINTS));
+    form.runtime_dlls_text = win::get_text(win::hwnd_from_id(hwnd, PF_RUNTIME_DLLS));
     form.launch_mode = if is_checked(win::hwnd_from_id(hwnd, PF_MODE_ISOLATED)) {
         Some(LaunchMode::Isolated)
     } else if is_checked(win::hwnd_from_id(hwnd, PF_MODE_LAUNCHER)) {
@@ -1777,7 +1860,7 @@ unsafe extern "system" fn profile_wndproc(
                 DLG_CANCEL => {
                     // SAFETY: closing the dialog ends its modal loop.
                     unsafe {
-                        DestroyWindow(hwnd);
+                        win::close_modal(hwnd);
                     }
                 }
                 PF_BROWSE => {
@@ -1787,8 +1870,29 @@ unsafe extern "system" fn profile_wndproc(
                         "Programs (*.exe)\0*.exe\0All files (*.*)\0*.*\0\0",
                     ) {
                         win::set_text(win::hwnd_from_id(hwnd, PF_EXECUTABLE), &path);
+                        if win::get_text(win::hwnd_from_id(hwnd, PF_RUNTIME_DLLS))
+                            .trim()
+                            .is_empty()
+                        {
+                            let detected = crate::sandbox::detect_protected_runtime_dlls(&path);
+                            if !detected.is_empty() {
+                                win::set_text(
+                                    win::hwnd_from_id(hwnd, PF_RUNTIME_DLLS),
+                                    &detected.join("\n"),
+                                );
+                            }
+                        }
                         profile_sync_controls(hwnd, &mut state.form);
                     }
+                }
+                PF_DETECT_DLLS => {
+                    let executable = win::get_text(win::hwnd_from_id(hwnd, PF_EXECUTABLE));
+                    let detected = crate::sandbox::detect_protected_runtime_dlls(&executable);
+                    win::set_text(
+                        win::hwnd_from_id(hwnd, PF_RUNTIME_DLLS),
+                        &detected.join("\n"),
+                    );
+                    profile_sync_controls(hwnd, &mut state.form);
                 }
                 PF_MODE_ISOLATED => {
                     set_checked(win::hwnd_from_id(hwnd, PF_MODE_ISOLATED), true);
@@ -1820,7 +1924,7 @@ unsafe extern "system" fn profile_wndproc(
         WM_CLOSE => {
             // SAFETY: closing the dialog ends its modal loop.
             unsafe {
-                DestroyWindow(hwnd);
+                win::close_modal(hwnd);
             }
             0
         }
@@ -1852,7 +1956,7 @@ fn profile_submit(hwnd: HWND, state: &mut ProfileDialogState) {
             state.result = Some(value);
             // SAFETY: closing the dialog ends its modal loop.
             unsafe {
-                DestroyWindow(hwnd);
+                win::close_modal(hwnd);
             }
         }
         Err(message) => show_dialog_error(hwnd, PF_ERROR, &message),
@@ -2150,7 +2254,7 @@ unsafe extern "system" fn vfs_wndproc(
                     DLG_CANCEL => {
                         // SAFETY: closing the dialog ends its modal loop.
                         unsafe {
-                            DestroyWindow(hwnd);
+                            win::close_modal(hwnd);
                         }
                     }
                     VFS_REFRESH => vfs_refresh(hwnd, state),
@@ -2217,7 +2321,7 @@ unsafe extern "system" fn vfs_wndproc(
         WM_CLOSE => {
             // SAFETY: closing the dialog ends its modal loop.
             unsafe {
-                DestroyWindow(hwnd);
+                win::close_modal(hwnd);
             }
             0
         }
@@ -2228,12 +2332,55 @@ unsafe extern "system" fn vfs_wndproc(
 
 // ---------- Virtual filesystem editor dialog ----------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineEnding {
+    CrLf,
+    Lf,
+    Cr,
+}
+
+fn detect_line_ending(content: &str) -> LineEnding {
+    if content.contains("\r\n") {
+        LineEnding::CrLf
+    } else if content.contains('\n') {
+        LineEnding::Lf
+    } else if content.contains('\r') {
+        LineEnding::Cr
+    } else {
+        LineEnding::CrLf
+    }
+}
+
+fn apply_line_ending(content: &str, ending: LineEnding) -> String {
+    let newline = match ending {
+        LineEnding::CrLf => "\r\n",
+        LineEnding::Lf => "\n",
+        LineEnding::Cr => "\r",
+    };
+    let mut output = String::with_capacity(content.len());
+    let mut characters = content.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\r' => {
+                if characters.peek() == Some(&'\n') {
+                    characters.next();
+                }
+                output.push_str(newline);
+            }
+            '\n' => output.push_str(newline),
+            _ => output.push(character),
+        }
+    }
+    output
+}
+
 struct EditorState {
     client: *mut UiClient,
     profile_id: String,
     path: String,
     dirty: bool,
     ready: bool,
+    line_ending: LineEnding,
 }
 
 const EDITOR_CLASS: &str = "HuskVfsEditorDialog";
@@ -2280,6 +2427,7 @@ fn run_editor_dialog(
         path: path.to_string(),
         dirty: false,
         ready: false,
+        line_ending: detect_line_ending(content),
     }));
     win::set_user_data(hwnd, state as isize);
     win::set_text(editor, content);
@@ -2326,7 +2474,10 @@ unsafe extern "system" fn editor_wndproc(
                 let state = unsafe { &mut *pointer };
                 match id {
                     DLG_OK => {
-                        let content = win::get_text(win::hwnd_from_id(hwnd, EDITOR_TEXT));
+                        let content = apply_line_ending(
+                            &win::get_text(win::hwnd_from_id(hwnd, EDITOR_TEXT)),
+                            state.line_ending,
+                        );
                         let result = unsafe {
                             client_request(
                                 state.client,
@@ -2343,7 +2494,7 @@ unsafe extern "system" fn editor_wndproc(
                                 state.dirty = false;
                                 // SAFETY: closing the dialog ends its modal loop.
                                 unsafe {
-                                    DestroyWindow(hwnd);
+                                    win::close_modal(hwnd);
                                 }
                             }
                             Err(message) => show_dialog_error(hwnd, DLG_ERROR, &message),
@@ -2353,7 +2504,7 @@ unsafe extern "system" fn editor_wndproc(
                         state.dirty = false;
                         // SAFETY: closing the dialog ends its modal loop.
                         unsafe {
-                            DestroyWindow(hwnd);
+                            win::close_modal(hwnd);
                         }
                     }
                     _ => {}
@@ -2367,7 +2518,7 @@ unsafe extern "system" fn editor_wndproc(
                 state.dirty = false;
                 // SAFETY: closing the dialog ends its modal loop.
                 unsafe {
-                    DestroyWindow(hwnd);
+                    win::close_modal(hwnd);
                 }
             }
             0
@@ -2477,7 +2628,7 @@ unsafe extern "system" fn destructive_wndproc(
                     DLG_CANCEL => {
                         // SAFETY: closing the dialog ends its modal loop.
                         unsafe {
-                            DestroyWindow(hwnd);
+                            win::close_modal(hwnd);
                         }
                     }
                     DLG_OK => {
@@ -2500,7 +2651,7 @@ unsafe extern "system" fn destructive_wndproc(
                                 state.result = Some(value);
                                 // SAFETY: closing the dialog ends its modal loop.
                                 unsafe {
-                                    DestroyWindow(hwnd);
+                                    win::close_modal(hwnd);
                                 }
                             }
                             Err(message) => show_dialog_error(hwnd, DLG_ERROR, &message),
@@ -2514,7 +2665,7 @@ unsafe extern "system" fn destructive_wndproc(
         WM_CLOSE => {
             // SAFETY: closing the dialog ends its modal loop.
             unsafe {
-                DestroyWindow(hwnd);
+                win::close_modal(hwnd);
             }
             0
         }
@@ -2624,7 +2775,7 @@ unsafe extern "system" fn identity_wndproc(
                     DLG_CANCEL => {
                         // SAFETY: closing the dialog ends its modal loop.
                         unsafe {
-                            DestroyWindow(hwnd);
+                            win::close_modal(hwnd);
                         }
                     }
                     IDENTITY_DEDICATED => {
@@ -2656,7 +2807,7 @@ unsafe extern "system" fn identity_wndproc(
                                 state.result = Some(value);
                                 // SAFETY: closing the dialog ends its modal loop.
                                 unsafe {
-                                    DestroyWindow(hwnd);
+                                    win::close_modal(hwnd);
                                 }
                             }
                             Err(message) => show_dialog_error(hwnd, DLG_ERROR, &message),
@@ -2670,7 +2821,7 @@ unsafe extern "system" fn identity_wndproc(
         WM_CLOSE => {
             // SAFETY: closing the dialog ends its modal loop.
             unsafe {
-                DestroyWindow(hwnd);
+                win::close_modal(hwnd);
             }
             0
         }

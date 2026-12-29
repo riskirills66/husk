@@ -37,7 +37,7 @@ pub const ALLOW: &str = "Allow";
 pub const BLOCK: &str = "Block";
 pub const RESTRICT: &str = "Restrict";
 pub const VIRTUAL_FILESYSTEM: &str = "Virtual filesystem";
-pub const PERMITTED_DIRECTORIES: &str = "Permitted directories";
+pub const PERMITTED_DIRECTORIES: &str = "Permitted files and directories";
 pub const RESET_SANDBOX_DATA: &str = "Reset sandbox data";
 pub const DELETE_SANDBOX_DATA: &str = "Delete sandbox data";
 pub const DELETE_WINDOWS_USER: &str = "Delete Windows user and profile";
@@ -111,6 +111,7 @@ pub struct ProfileForm {
     pub network_policy: NetworkPolicy,
     pub network_endpoints_text: String,
     pub permitted_paths_text: String,
+    pub runtime_dlls_text: String,
     pub applock_enabled: bool,
     pub idle_timeout_minutes: u32,
     pub cleanup_required: bool,
@@ -139,6 +140,7 @@ impl ProfileForm {
             network_policy: NetworkPolicy::Allow,
             network_endpoints_text: String::new(),
             permitted_paths_text: String::new(),
+            runtime_dlls_text: String::new(),
             applock_enabled: true,
             idle_timeout_minutes: 5,
             cleanup_required: false,
@@ -184,6 +186,7 @@ impl ProfileForm {
                 .collect::<Vec<_>>()
                 .join("\n"),
             permitted_paths_text: profile.permitted_paths.join("\n"),
+            runtime_dlls_text: profile.runtime_dlls.join("\n"),
             applock_enabled: profile.applock.enabled,
             idle_timeout_minutes: (profile.applock.idle_timeout_ms / 60_000) as u32,
             cleanup_required: profile.cleanup_required,
@@ -227,6 +230,15 @@ impl ProfileForm {
 
     pub fn permitted_paths(&self) -> Vec<String> {
         self.permitted_paths_text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub fn runtime_dlls(&self) -> Vec<String> {
+        self.runtime_dlls_text
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
@@ -337,6 +349,7 @@ impl ProfileForm {
             launch_mode,
             identity_mode,
             permitted_paths: self.permitted_paths(),
+            runtime_dlls: self.runtime_dlls(),
             network_policy: self.network_policy,
             network_endpoints,
             applock: AppLockConfig {
@@ -475,7 +488,7 @@ pub(crate) mod win {
         COLOR_BTNFACE, DEFAULT_GUI_FONT, GetStockObject, GetSysColorBrush,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetClientRect,
         GetDlgItem, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
@@ -490,10 +503,38 @@ pub(crate) mod win {
     }
 
     pub fn set_text(hwnd: HWND, text: &str) {
-        // SAFETY: hwnd is a valid child control and text is NUL-terminated by wide().
-        unsafe {
-            SetWindowTextW(hwnd, crate::wide(text).as_ptr());
+        if !text.contains(['\r', '\n']) {
+            // SAFETY: hwnd is a valid child control and text is NUL-terminated by wide().
+            unsafe {
+                SetWindowTextW(hwnd, crate::wide(text).as_ptr());
+            }
+            return;
         }
+        let normalized = to_crlf(text);
+        // SAFETY: hwnd is a valid child control and normalized is NUL-terminated by wide().
+        unsafe {
+            SetWindowTextW(hwnd, crate::wide(&normalized).as_ptr());
+        }
+    }
+
+    /// Win32 multiline EDIT controls only recognize CRLF as a line break; normalize lone CR or
+    /// LF input so text from LF files and form strings displays on separate lines.
+    pub fn to_crlf(text: &str) -> String {
+        let mut output = String::with_capacity(text.len());
+        let mut characters = text.chars().peekable();
+        while let Some(character) = characters.next() {
+            match character {
+                '\r' => {
+                    if characters.peek() == Some(&'\n') {
+                        characters.next();
+                    }
+                    output.push_str("\r\n");
+                }
+                '\n' => output.push_str("\r\n"),
+                _ => output.push(character),
+            }
+        }
+        output
     }
 
     pub fn get_text(hwnd: HWND) -> String {
@@ -708,6 +749,45 @@ pub(crate) mod win {
             }
         }
         enable(parent, true);
+        // SAFETY: parent is the owner window of this modal dialog in our process.
+        unsafe {
+            if IsWindow(parent) != 0 {
+                if IsIconic(parent) != 0 {
+                    ShowWindow(parent, SW_RESTORE);
+                }
+                SetActiveWindow(parent);
+                SetForegroundWindow(parent);
+            }
+        }
+    }
+
+    /// Closes a modal dialog and returns activation to its owner window. The owner is enabled
+    /// and activated before the dialog is destroyed so Windows does not hand foreground to
+    /// another application while the owner is still disabled.
+    ///
+    /// # Safety
+    /// `hwnd` must be a live window owned by the calling thread that is safe to destroy.
+    pub unsafe fn close_modal(hwnd: HWND) {
+        // SAFETY: hwnd is the live dialog being closed by its own message handler.
+        let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+        if !owner.is_null() {
+            enable(owner, true);
+            // SAFETY: owner is a live window in this process.
+            unsafe {
+                SetActiveWindow(owner);
+                SetForegroundWindow(owner);
+            }
+        }
+        // SAFETY: hwnd is the live dialog requested to close.
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+        if !owner.is_null() {
+            // SAFETY: owner is a live window in this process.
+            unsafe {
+                SetForegroundWindow(owner);
+            }
+        }
     }
 
     pub fn now_ms() -> u64 {
@@ -744,6 +824,129 @@ mod tests {
     use crate::model::InstanceState;
 
     #[test]
+    fn set_text_shows_lf_newlines_in_multiline_edit() {
+        use windows_sys::Win32::UI::Controls::EM_GETLINECOUNT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, ES_AUTOVSCROLL, ES_MULTILINE, SendMessageW, WS_CHILD,
+            WS_POPUP,
+        };
+        let static_class = crate::wide("STATIC");
+        // SAFETY: system STATIC class; hidden top-level parent for the child EDIT control.
+        let parent = unsafe {
+            CreateWindowExW(
+                0,
+                static_class.as_ptr(),
+                crate::wide("p").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win::module_handle(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!parent.is_null());
+        let edit_class = crate::wide("EDIT");
+        // SAFETY: parent is live; hidden multiline EDIT child.
+        let edit = unsafe {
+            CreateWindowExW(
+                0,
+                edit_class.as_ptr(),
+                crate::wide("").as_ptr(),
+                WS_CHILD | (ES_MULTILINE | ES_AUTOVSCROLL) as u32,
+                0,
+                0,
+                100,
+                100,
+                parent,
+                std::ptr::null_mut(),
+                win::module_handle(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!edit.is_null());
+        win::set_text(edit, "one\ntwo\r\nthree\rfour");
+        // SAFETY: edit is a live multiline EDIT control; EM_GETLINECOUNT counts visible lines.
+        assert_eq!(unsafe { SendMessageW(edit, EM_GETLINECOUNT, 0, 0) }, 4);
+        assert_eq!(win::get_text(edit), "one\r\ntwo\r\nthree\r\nfour");
+        // SAFETY: windows were created above.
+        unsafe {
+            DestroyWindow(edit);
+            DestroyWindow(parent);
+        }
+    }
+
+    #[test]
+    fn close_modal_reenables_owner_before_destroying_dialog() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GW_OWNER, GetWindow, IsWindow, WS_EX_DLGMODALFRAME,
+            WS_POPUP,
+        };
+        win::register_class(
+            "HuskCloseModalTestWindow",
+            Some(windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW),
+        )
+        .unwrap();
+        let class_name = crate::wide("HuskCloseModalTestWindow");
+        // SAFETY: class is registered; null parent/menu are valid for a hidden window.
+        let owner = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                crate::wide("owner").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win::module_handle(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!owner.is_null());
+        // SAFETY: owner is live; passing it as parent makes it the popup's owner.
+        let dialog = unsafe {
+            CreateWindowExW(
+                WS_EX_DLGMODALFRAME,
+                class_name.as_ptr(),
+                crate::wide("dialog").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                owner,
+                std::ptr::null_mut(),
+                win::module_handle(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!dialog.is_null());
+        assert_eq!(unsafe { GetWindow(dialog, GW_OWNER) }, owner);
+        // SAFETY: owner is live; modal_loop disables it while the dialog is open.
+        unsafe {
+            EnableWindow(owner, 0);
+        }
+        assert_eq!(unsafe { IsWindowEnabled(owner) }, 0);
+        // SAFETY: dialog was created above and is no longer needed.
+        unsafe {
+            win::close_modal(dialog);
+        }
+        assert_eq!(unsafe { IsWindow(dialog) }, 0);
+        assert_ne!(unsafe { IsWindowEnabled(owner) }, 0);
+        // SAFETY: owner was created above and is no longer needed.
+        unsafe {
+            DestroyWindow(owner);
+        }
+    }
+
+    #[test]
     fn mode_and_identity_labels() {
         assert_eq!(mode_badge(LaunchMode::Isolated), "Isolated");
         assert_eq!(mode_badge(LaunchMode::LauncherOnly), "Not isolated");
@@ -766,6 +969,7 @@ mod tests {
             launch_mode: LaunchMode::LauncherOnly,
             identity_mode: None,
             permitted_paths: vec![],
+            runtime_dlls: vec![],
             network_policy: NetworkPolicy::Allow,
             network_endpoints: vec![],
             applock: AppLockConfig::default(),
@@ -932,6 +1136,8 @@ mod tests {
         let mut form = valid_isolated_form();
         form.helper_rules_text = "helper.exe = C:\\Tools\\helper.exe\nsecond.exe\n".into();
         form.permitted_paths_text = "C:\\Shared\\Docs\n\nC:\\Shared\\Media".into();
+        form.runtime_dlls_text =
+            "C:\\Windows\\Microsoft.NET\\Framework64\\v2.0.50727\\mscorwks.dll\n\nC:\\Tools\\extra.dll".into();
         form.network_policy = NetworkPolicy::Restrict;
         form.applock_enabled = true;
         form.idle_timeout_minutes = 15;
@@ -944,6 +1150,7 @@ mod tests {
         );
         assert_eq!(profile.helper_rules[1].path, None);
         assert_eq!(profile.permitted_paths.len(), 2);
+        assert_eq!(profile.runtime_dlls.len(), 2);
         assert_eq!(profile.network_policy, NetworkPolicy::Restrict);
         assert_eq!(profile.applock.idle_timeout_ms, 900_000);
 
@@ -953,6 +1160,7 @@ mod tests {
         assert_eq!(again.process_names, profile.process_names);
         assert_eq!(again.helper_rules, profile.helper_rules);
         assert_eq!(again.permitted_paths, profile.permitted_paths);
+        assert_eq!(again.runtime_dlls, profile.runtime_dlls);
         assert_eq!(again.applock, profile.applock);
         assert_eq!(again.network_policy, profile.network_policy);
     }

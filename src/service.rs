@@ -1189,8 +1189,12 @@ impl ServiceCore {
             }
         }
         for path in &stale {
-            crate::sandbox::revoke_permitted_read_grant(path, &metadata.package_sid)
-                .map_err(|error| ServiceError::new(error.code, error.message))?;
+            crate::sandbox::revoke_permitted_read_grant(
+                path,
+                &metadata.package_sid,
+                metadata.identity_sid.as_deref(),
+            )
+            .map_err(|error| ServiceError::new(error.code, error.message))?;
         }
         let stale_executables: Vec<String> = metadata
             .executable_grants
@@ -1199,8 +1203,12 @@ impl ServiceCore {
             .cloned()
             .collect();
         for executable in &stale_executables {
-            crate::sandbox::revoke_executable_read_grant(executable, &metadata.package_sid)
-                .map_err(|error| ServiceError::new(error.code, error.message))?;
+            crate::sandbox::revoke_executable_read_grant(
+                executable,
+                &metadata.package_sid,
+                metadata.identity_sid.as_deref(),
+            )
+            .map_err(|error| ServiceError::new(error.code, error.message))?;
         }
         if !stale_executables.is_empty() {
             metadata
@@ -2052,7 +2060,7 @@ impl ServiceCore {
         }
         let event = AuditEvent::new(AuditEventKind::ProfileChange, self.owner_sid.clone(), "ok")
             .profile(profile_id)
-            .detail("permitted directories updated");
+            .detail("permitted files and directories updated");
         if let Err(error) = self.persist_config(event) {
             self.config.profiles[index].permitted_paths = previous_paths;
             return Self::error_response(request.id, error);
@@ -2889,12 +2897,20 @@ impl ServiceCore {
                         }
                     }
                     for path in paths {
-                        sandbox::revoke_permitted_read_grant(&path, &metadata.package_sid)
-                            .map_err(|error| error.message)?;
+                        sandbox::revoke_permitted_read_grant(
+                            &path,
+                            &metadata.package_sid,
+                            metadata.identity_sid.as_deref(),
+                        )
+                        .map_err(|error| error.message)?;
                     }
                     for executable in &metadata.executable_grants {
-                        sandbox::revoke_executable_read_grant(executable, &metadata.package_sid)
-                            .map_err(|error| error.message)?;
+                        sandbox::revoke_executable_read_grant(
+                            executable,
+                            &metadata.package_sid,
+                            metadata.identity_sid.as_deref(),
+                        )
+                        .map_err(|error| error.message)?;
                     }
                 }
                 Ok(())
@@ -3123,17 +3139,11 @@ pub fn cleanup_orphaned_sandboxes(store: &Store, config: &Config) -> Result<usiz
     Ok(removed)
 }
 
-/// Generates a random GUID with `CoCreateGuid` (no `uuid` crate).
+/// Generates a random version-4 GUID (no `uuid` crate, no COM dependency).
 pub fn new_guid() -> Result<String, ServiceError> {
-    use windows_sys::Win32::System::Com::CoCreateGuid;
-    let mut guid = windows_sys::core::GUID::from_u128(0);
-    // SAFETY: guid is a valid out pointer for CoCreateGuid.
-    let result = unsafe { CoCreateGuid(&mut guid) };
-    if result < 0 {
-        return Err(ServiceError::internal(format!(
-            "CoCreateGuid failed with status {result:#x}"
-        )));
-    }
+    let guid = crate::random_guid().map_err(|status| {
+        ServiceError::internal(format!("BCryptGenRandom failed with status {status:#x}"))
+    })?;
     let d = guid.data4;
     Ok(format!(
         "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
@@ -4154,6 +4164,7 @@ mod tests {
             launch_mode: crate::model::LaunchMode::Isolated,
             identity_mode: Some(mode),
             permitted_paths: vec![],
+            runtime_dlls: vec![],
             network_policy: crate::model::NetworkPolicy::Allow,
             network_endpoints: vec![],
             applock: crate::model::AppLockConfig::default(),
@@ -4179,6 +4190,7 @@ mod tests {
             ),
             package_sid: "S-1-15-2-1".into(),
             package_root: root.to_string_lossy().into_owned(),
+            identity_sid: None,
             granted_paths: vec![],
             executable_grants: vec![],
         };
@@ -4466,6 +4478,7 @@ mod tests {
             launch_mode: crate::model::LaunchMode::Isolated,
             identity_mode: Some(crate::model::IdentityMode::ExistingUser),
             permitted_paths: vec![],
+            runtime_dlls: vec![],
             network_policy: crate::model::NetworkPolicy::Allow,
             network_endpoints: vec![],
             applock: crate::model::AppLockConfig::default(),

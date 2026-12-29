@@ -6,6 +6,7 @@
 //! unknown handles fail closed. AppContainer itself denies host registry writes,
 //! so this shim is a compatibility layer, not the security boundary.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -14,17 +15,28 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 use detour::RawDetour;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER,
-    ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+    ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE,
+    ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, SetLastError,
 };
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows_sys::Win32::Security::Credentials::{
     CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW,
 };
-use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING, ReadFile, WriteFile};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, GetFileAttributesExW, GetFileAttributesW, OPEN_EXISTING, ReadFile, WriteFile,
+};
 use windows_sys::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree};
+use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GetProcAddress, LoadLibraryExW,
+    LoadLibraryW,
+};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
+};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteValueW,
     RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -41,7 +53,7 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_PIPE_BUSY: u32 = 231;
 
-static TRAMPOLINES: [AtomicPtr<c_void>; 15] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 15];
+static TRAMPOLINES: [AtomicPtr<c_void>; 23] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 23];
 static HOOKS: OnceLock<Mutex<Vec<RawDetour>>> = OnceLock::new();
 static TOKENS: LazyLock<Mutex<HashMap<usize, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
@@ -67,6 +79,17 @@ const TRAMP_CRED_WRITE: usize = 11;
 const TRAMP_CRED_READ: usize = 12;
 const TRAMP_CRED_DELETE: usize = 13;
 const TRAMP_CRED_FREE: usize = 14;
+const TRAMP_LOAD_EX: usize = 15;
+const TRAMP_LOAD: usize = 16;
+const TRAMP_CREATE_FILE: usize = 17;
+const TRAMP_FILE_ATTRIBUTES: usize = 18;
+const TRAMP_FILE_ATTRIBUTES_EX: usize = 19;
+const TRAMP_TOKEN_INFO: usize = 20;
+const TRAMP_CREATE_PROCESS: usize = 21;
+const TRAMP_CREATE_PROCESS_AS_USER: usize = 22;
+thread_local! {
+    static CHILD_PROCESS_HOOK_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
 static CRED_BUFFERS: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 const ERROR_NOT_FOUND: u32 = 1168;
 const S_OK: i32 = 0;
@@ -459,6 +482,13 @@ unsafe extern "system" fn hook_reg_query_value_ex(
     data: *mut u8,
     data_size: *mut u32,
 ) -> u32 {
+    if hkey == HKEY_PERFORMANCE_DATA
+        && !value_name.is_null()
+        // SAFETY: value_name is NUL-terminated.
+        && unsafe { pwstr_to_string(value_name) }.eq_ignore_ascii_case("Global")
+    {
+        return write_registry_binary(&synthetic_global_perf_data(), kind, data, data_size);
+    }
     let token = match managed_token(hkey) {
         Ok(Some(token)) => token,
         Ok(None) => {
@@ -1068,7 +1098,7 @@ fn install_hooks() -> bool {
     if HOOKS.get().is_some() {
         return true;
     }
-    let entries: [(*const (), *const (), usize); 15] = [
+    let entries: [(*const (), *const (), usize); 23] = [
         (
             RegOpenKeyExW as *const (),
             hook_reg_open_key_ex as *const (),
@@ -1144,6 +1174,46 @@ fn install_hooks() -> bool {
             hook_cred_free as *const (),
             TRAMP_CRED_FREE,
         ),
+        (
+            LoadLibraryExW as *const (),
+            hook_load_library_ex as *const (),
+            TRAMP_LOAD_EX,
+        ),
+        (
+            LoadLibraryW as *const (),
+            hook_load_library as *const (),
+            TRAMP_LOAD,
+        ),
+        (
+            CreateFileW as *const (),
+            hook_create_file_w as *const (),
+            TRAMP_CREATE_FILE,
+        ),
+        (
+            GetFileAttributesW as *const (),
+            hook_get_file_attributes_w as *const (),
+            TRAMP_FILE_ATTRIBUTES,
+        ),
+        (
+            GetFileAttributesExW as *const (),
+            hook_get_file_attributes_ex_w as *const (),
+            TRAMP_FILE_ATTRIBUTES_EX,
+        ),
+        (
+            GetTokenInformation as *const (),
+            hook_get_token_information as *const (),
+            TRAMP_TOKEN_INFO,
+        ),
+        (
+            CreateProcessW as *const (),
+            hook_create_process_w as *const (),
+            TRAMP_CREATE_PROCESS,
+        ),
+        (
+            CreateProcessAsUserW as *const (),
+            hook_create_process_as_user_w as *const (),
+            TRAMP_CREATE_PROCESS_AS_USER,
+        ),
     ];
     let mut detours = Vec::with_capacity(entries.len());
     for (target, hook, index) in entries {
@@ -1180,13 +1250,92 @@ pub extern "system" fn DllMain(_module: *mut c_void, reason: u32, _reserved: *mu
     1
 }
 
-// shortcut: only common HKCU registry APIs, shell known-folder lookups, and Credential Manager
-// calls are shimmed, and child injection via CreateProcessInternalW is not implemented;
-// uninjected children are denied registry writes by AppContainer. Upgrade to child injection if
-// a registered app needs child compatibility.
+// shortcut: only common Win32 registry, known-folder, Credential Manager, file metadata/open, and
+// LoadLibrary calls are shimmed; children are injected for CreateProcessW/CreateProcessAsUserW,
+// and cross-bitness or direct ntdll/NtCreateProcess children fail closed. Upgrade to ntdll hooks
+// if a registered app needs another launch or API path.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appcontainer_token_query_is_reported_false() {
+        let mut value = 1u32;
+        let mut returned = 0u32;
+        // SAFETY: buffer is a valid writable DWORD for the call.
+        let ok = unsafe {
+            hook_get_token_information(
+                std::ptr::null_mut(),
+                TokenIsAppContainer,
+                &mut value as *mut u32 as *mut c_void,
+                std::mem::size_of::<u32>() as u32,
+                &mut returned,
+            )
+        };
+        assert_ne!(ok, 0);
+        assert_eq!(value, 0);
+        assert_eq!(returned, std::mem::size_of::<u32>() as u32);
+        // SAFETY: null buffer with zero length must only report the required size.
+        let ok = unsafe {
+            hook_get_token_information(
+                std::ptr::null_mut(),
+                TokenIsAppContainer,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+            )
+        };
+        assert_eq!(ok, 0);
+        assert_eq!(returned, std::mem::size_of::<u32>() as u32);
+    }
+
+    #[test]
+    fn service_performance_keys_match() {
+        assert!(is_service_performance_key(
+            r"SYSTEM\CurrentControlSet\Services\SQL Server\Performance"
+        ));
+        assert!(!is_service_performance_key(
+            r"SYSTEM\CurrentControlSet\Services\SQL Server"
+        ));
+    }
+
+    #[test]
+    fn synthetic_global_perf_data_is_a_zero_object_block() {
+        let data = synthetic_global_perf_data();
+        assert_eq!(&data[0..8], b"P\0E\0R\0F\0");
+        assert_eq!(u32::from_le_bytes(data[8..12].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(data[20..24].try_into().unwrap()), 120);
+        assert_eq!(u32::from_le_bytes(data[24..28].try_into().unwrap()), 120);
+        assert_eq!(u32::from_le_bytes(data[28..32].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn runtime_redirect_map_resolves_exact_and_unique_basenames() {
+        let redirects = parse_runtime_redirects(
+            "C:\\Windows\\Framework64\\mscorwks.dll|C:\\sandbox\\mscorwks.dll\nC:\\Windows\\System32\\dpnet.dll|C:\\sandbox\\dpnet.dll\n",
+        );
+        assert_eq!(
+            redirects.resolve("C:/WINDOWS/framework64/MSCORWKS.DLL"),
+            Some(r"C:\sandbox\mscorwks.dll".to_string())
+        );
+        assert_eq!(
+            redirects.resolve("dpnet"),
+            Some(r"C:\sandbox\dpnet.dll".to_string())
+        );
+        assert_eq!(redirects.resolve("C:\\other\\kernel32.dll"), None);
+    }
+
+    #[test]
+    fn runtime_redirect_map_ignores_ambiguous_basenames() {
+        let redirects = parse_runtime_redirects(
+            "C:\\a\\mscorwks.dll|C:\\sandbox\\a.dll\nC:\\b\\mscorwks.dll|C:\\sandbox\\b.dll\n",
+        );
+        assert_eq!(
+            redirects.resolve("C:\\a\\mscorwks.dll"),
+            Some(r"C:\sandbox\a.dll".to_string())
+        );
+        assert_eq!(redirects.resolve("C:\\c\\mscorwks.dll"), None);
+    }
 
     #[test]
     fn credential_buffer_roundtrips_target_user_and_secret() {

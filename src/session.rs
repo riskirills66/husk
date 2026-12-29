@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -467,6 +467,8 @@ pub fn validate_package_sid_text(package_sid: &str) -> bool {
 
 /// Minimal desktop DACL: the package can create/enumerate windows and receive input,
 /// but cannot switch the desktop or take ownership; SYSTEM keeps switch rights for the host.
+/// The Low mandatory label must be set at creation because the sandbox runs at Low integrity:
+/// an unlabelled desktop counts as Medium, so user32 initialization fails (0xC0000142).
 pub fn sandbox_desktop_sddl(package_sid: &str, logon_sid: &str) -> Result<String, String> {
     if !validate_package_sid_text(package_sid) {
         return Err("invalid package SID for desktop ACL".into());
@@ -475,13 +477,18 @@ pub fn sandbox_desktop_sddl(package_sid: &str, logon_sid: &str) -> Result<String
         return Err("invalid logon SID for desktop ACL".into());
     }
     Ok(format!(
-        "D:PAI(A;;0x001F01FF;;;S-1-5-18)(A;;0x000F00FF;;;{package_sid})(A;;0x000F00FF;;;{logon_sid})"
+        "D:PAI(A;;0x001F01FF;;;S-1-5-18)(A;;0x000F00FF;;;{package_sid})(A;;0x000F00FF;;;{logon_sid})S:(ML;;NW;;;LW)"
     ))
 }
 
 const SANDBOX_DESKTOP_ACCESS: u32 = 0x0012_01FF;
 const WINSTA_PACKAGE_RIGHTS: u32 = 0x0002_0327; // default package access to a window station
 
+/// Returns the allow-rights mask WinSta0 grants `sid_text`, or `None` when the SID has no ACE.
+/// The AppContainer access check requires both the package SID and the token's normal logon
+/// SID to be granted on WinSta0; a package-only ACE leaves user32 initialization failing with
+/// 0xC0000142 for a dedicated sandbox user. Existing ACEs (such as the interactive user's own
+/// logon SID in shared-identity mode) are reused and must never be modified or revoked.
 #[cfg(windows)]
 fn modify_window_station_ace(package_sid: &str, grant: bool) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
@@ -494,8 +501,8 @@ fn modify_window_station_ace(package_sid: &str, grant: bool) -> Result<(), Strin
         ACL, DACL_SECURITY_INFORMATION, EqualSid, PSECURITY_DESCRIPTOR, PSID,
     };
     use windows_sys::Win32::System::StationsAndDesktops::{CloseWindowStation, OpenWindowStationW};
-    if !validate_package_sid_text(package_sid) {
-        return Err("invalid package SID for WinSta0 ACE".into());
+    if !validate_package_sid_text(sid_text) {
+        return Err("invalid SID for WinSta0 ACE".into());
     }
     let station_name = crate::wide("WinSta0");
     // READ_CONTROL | WRITE_DAC are required to read and modify the station DACL.
@@ -526,7 +533,7 @@ fn modify_window_station_ace(package_sid: &str, grant: bool) -> Result<(), Strin
         if status != ERROR_SUCCESS {
             return Err(format!("cannot read WinSta0 DACL: status {status}"));
         }
-        let sid_wide = crate::wide(package_sid);
+        let sid_wide = crate::wide(sid_text);
         let mut sid: PSID = std::ptr::null_mut();
         // SAFETY: sid_wide is NUL-terminated UTF-16 and sid is an out pointer.
         if unsafe { ConvertStringSidToSidW(sid_wide.as_ptr(), &mut sid) } == 0 {
@@ -756,6 +763,7 @@ fn last_input_tick() -> Result<u32, String> {
 struct DesktopEntry {
     handle: windows_sys::Win32::System::StationsAndDesktops::HDESK,
     package_sid: String,
+    logon_sid: String,
     profile_id: Option<String>,
     profile_name: String,
     hotkey_thread: Option<HotkeyThread>,
@@ -795,6 +803,8 @@ struct SessionRuntime {
     brokers: HashMap<String, BrokerHandle>,
     active_desktop: Option<String>,
     shutdown: bool,
+    /// SIDs whose WinSta0 ACE was added by this session host; pre-existing ACEs are never removed.
+    station_aces_owned: HashSet<String>,
 }
 
 #[cfg(windows)]
@@ -807,6 +817,89 @@ impl SessionRuntime {
             brokers: HashMap::new(),
             active_desktop: None,
             shutdown: false,
+            station_aces_owned: HashSet::new(),
+        }
+    }
+
+    fn ensure_window_station_access(
+        &mut self,
+        package_sid: &str,
+        logon_sid: &str,
+    ) -> Result<(), String> {
+        let mut newly_added: Vec<String> = Vec::new();
+        for sid in [package_sid, logon_sid] {
+            if self
+                .station_aces_owned
+                .iter()
+                .any(|owned| owned.eq_ignore_ascii_case(sid))
+            {
+                continue;
+            }
+            let result = match window_station_ace_rights(sid) {
+                Ok(Some(rights)) => {
+                    if rights & WINSTA_PACKAGE_RIGHTS == WINSTA_PACKAGE_RIGHTS {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "WinSta0 ACE for {sid} does not grant the required window station access"
+                        ))
+                    }
+                }
+                Ok(None) => modify_window_station_ace(sid, true).map(|()| {
+                    self.station_aces_owned.insert(sid.to_string());
+                    newly_added.push(sid.to_string());
+                }),
+                Err(message) => Err(message),
+            };
+            if let Err(message) = result {
+                for added in newly_added {
+                    if let Err(revoke_error) = modify_window_station_ace(&added, false) {
+                        crate::debug_log(&format!(
+                            "cannot roll back WinSta0 ACE for {added}: {revoke_error}"
+                        ));
+                    }
+                    self.station_aces_owned
+                        .retain(|owned| !owned.eq_ignore_ascii_case(&added));
+                }
+                return Err(message);
+            }
+        }
+        Ok(())
+    }
+
+    fn release_window_station_access(
+        &mut self,
+        package_sid: &str,
+        logon_sid: &str,
+    ) -> Result<(), String> {
+        let mut first_error = None;
+        for sid in [package_sid, logon_sid] {
+            let still_used = self.desktops.values().any(|other| {
+                other.package_sid.eq_ignore_ascii_case(sid)
+                    || other.logon_sid.eq_ignore_ascii_case(sid)
+            });
+            let owned = self
+                .station_aces_owned
+                .iter()
+                .any(|owned| owned.eq_ignore_ascii_case(sid));
+            if still_used || !owned {
+                continue;
+            }
+            match modify_window_station_ace(sid, false) {
+                Ok(()) => {
+                    self.station_aces_owned
+                        .retain(|owned| !owned.eq_ignore_ascii_case(sid));
+                }
+                Err(message) => {
+                    if first_error.is_none() {
+                        first_error = Some(message);
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some(message) => Err(message),
+            None => Ok(()),
         }
     }
 
@@ -901,7 +994,7 @@ impl SessionRuntime {
         };
         match create_desktop_with_acl(&name, package_sid, logon_sid) {
             Ok(handle) => {
-                if let Err(message) = modify_window_station_ace(package_sid, true) {
+                if let Err(message) = self.ensure_window_station_access(package_sid, logon_sid) {
                     // SAFETY: handle was created above.
                     unsafe {
                         windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(handle);
@@ -924,6 +1017,7 @@ impl SessionRuntime {
                     DesktopEntry {
                         handle,
                         package_sid: package_sid.to_string(),
+                        logon_sid: logon_sid.to_string(),
                         profile_id: request
                             .params
                             .get("profile_id")
@@ -1051,11 +1145,9 @@ impl SessionRuntime {
         unsafe {
             windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(entry.handle);
         }
-        let still_used = self
-            .desktops
-            .values()
-            .any(|other| other.package_sid.eq_ignore_ascii_case(&entry.package_sid));
-        if !still_used && let Err(message) = modify_window_station_ace(&entry.package_sid, false) {
+        if let Err(message) =
+            self.release_window_station_access(&entry.package_sid, &entry.logon_sid)
+        {
             return Response::error(request.id, ErrorCode::PolicyFailed, message);
         }
         Response::ok(request.id, json!({"ok": true}))
@@ -1095,6 +1187,13 @@ impl SessionRuntime {
             // SAFETY: handle is owned by this runtime.
             unsafe {
                 windows_sys::Win32::System::StationsAndDesktops::CloseDesktop(entry.handle);
+            }
+        }
+        for sid in std::mem::take(&mut self.station_aces_owned) {
+            if let Err(message) = modify_window_station_ace(&sid, false) {
+                crate::debug_log(&format!(
+                    "session shutdown cannot remove WinSta0 ACE for {sid}: {message}"
+                ));
             }
         }
     }
@@ -2062,12 +2161,24 @@ pub fn start_broker(store: &Store, profile: &Profile) -> Result<BrokerHandle, Re
         })?
         .ok_or_else(|| RegistryError::denied("sandbox metadata is missing"))?;
     let pipe_name = sandbox::registry_broker_pipe_name(&profile_guid);
-    let sddl = sandbox::registry_broker_pipe_sddl(&metadata.package_sid).map_err(|error| {
-        RegistryError {
+    let identity_sid = metadata
+        .identity_sid
+        .clone()
+        .filter(|sid| !sid.trim().is_empty())
+        .or_else(|| {
+            store
+                .load_config()
+                .ok()
+                .map(|config| config.owner_sid)
+                .filter(|sid| !sid.trim().is_empty())
+        })
+        .ok_or_else(|| RegistryError::denied("sandbox identity SID is missing"))?;
+    let sddl = sandbox::registry_broker_pipe_sddl(&metadata.package_sid, &identity_sid).map_err(
+        |error| RegistryError {
             code: error.code,
             message: error.message,
-        }
-    })?;
+        },
+    )?;
     // Bind the first pipe instance synchronously so the broker is confirmed listening.
     let first_pipe = crate::service::create_pipe_with_sddl(&pipe_name, &sddl).map_err(|error| {
         RegistryError::internal(format!("cannot create registry broker pipe: {error}"))
@@ -2239,6 +2350,12 @@ const SANDBOX_BAR_HEIGHT: i32 = 30;
 const SANDBOX_BAR_BUTTON_WIDTH: i32 = 30;
 #[cfg(windows)]
 const SANDBOX_BAR_BUTTON_GAP: i32 = 2;
+#[cfg(windows)]
+const SANDBOX_DOCK_WIDTH: i32 = 260;
+#[cfg(windows)]
+const SANDBOX_DOCK_SHOW_ZONE: i32 = 4;
+#[cfg(windows)]
+const SANDBOX_DOCK_KEEP_MARGIN: i32 = 12;
 
 #[cfg(windows)]
 struct SandboxBarState {
@@ -2249,7 +2366,6 @@ struct SandboxBarState {
     app_hwnd: windows_sys::Win32::Foundation::HWND,
     dragging: bool,
     shown: bool,
-    empty_ticks: u32,
     drag_cursor: windows_sys::Win32::Foundation::POINT,
     drag_window: windows_sys::Win32::Foundation::POINT,
 }
@@ -2286,7 +2402,7 @@ fn bar_button_rects(width: i32) -> [windows_sys::Win32::Foundation::RECT; 2] {
 fn bar_work_rect(screen_width: i32, screen_height: i32) -> windows_sys::Win32::Foundation::RECT {
     windows_sys::Win32::Foundation::RECT {
         left: 0,
-        top: SANDBOX_BAR_HEIGHT,
+        top: 0,
         right: screen_width,
         bottom: screen_height,
     }
@@ -2458,8 +2574,7 @@ fn window_covers_screen(
 ) -> bool {
     let width = rect.right - rect.left;
     let height = rect.bottom - rect.top;
-    (width >= screen_width - 8 && height >= screen_height - 8)
-        || (rect.top < SANDBOX_BAR_HEIGHT && height >= screen_height - SANDBOX_BAR_HEIGHT - 8)
+    width >= screen_width - 8 && height >= screen_height - 8
 }
 
 #[cfg(windows)]
@@ -2469,7 +2584,7 @@ fn enforce_sandbox_inset(app: windows_sys::Win32::Foundation::HWND) {
         GetSystemMetrics, GetWindowRect, IsIconic, IsZoomed, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE,
         ShowWindow,
     };
-    // Minimize/maximize initiated by the app must not leave it covering the title bar.
+    // Restore a minimized app so it is usable again, but never undo a user maximize.
     if unsafe { IsIconic(app) } != 0 {
         // SAFETY: app is a live top-level window on this desktop.
         unsafe {
@@ -2477,10 +2592,7 @@ fn enforce_sandbox_inset(app: windows_sys::Win32::Foundation::HWND) {
         }
     }
     if unsafe { IsZoomed(app) } != 0 {
-        // SAFETY: app is a live top-level window on this desktop.
-        unsafe {
-            ShowWindow(app, SW_RESTORE);
-        }
+        return;
     }
     let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let screen_height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
@@ -2494,10 +2606,9 @@ fn enforce_sandbox_inset(app: windows_sys::Win32::Foundation::HWND) {
         return;
     }
     let mut changed = false;
-    if rect.top < SANDBOX_BAR_HEIGHT {
-        let max_height = (screen_height - SANDBOX_BAR_HEIGHT).max(120);
-        let height = (rect.bottom - rect.top).min(max_height);
-        rect.top = SANDBOX_BAR_HEIGHT;
+    if rect.top < 0 {
+        let height = (rect.bottom - rect.top).min(screen_height.max(120));
+        rect.top = 0;
         rect.bottom = rect.top + height;
         changed = true;
     }
@@ -2521,12 +2632,18 @@ fn enforce_sandbox_inset(app: windows_sys::Win32::Foundation::HWND) {
 }
 
 #[cfg(windows)]
+fn sandbox_app_window_style(style: u32) -> u32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WS_MINIMIZEBOX, WS_THICKFRAME};
+    (style | WS_THICKFRAME) & !WS_MINIMIZEBOX
+}
+
+#[cfg(windows)]
 fn ensure_sandbox_app(state: &mut SandboxBarState) -> Option<windows_sys::Win32::Foundation::HWND> {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_STYLE, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow,
         IsWindowVisible, IsZoomed, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SetWindowLongPtrW,
-        ShowWindow, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
+        ShowWindow,
     };
     if !state.app_hwnd.is_null()
         && (unsafe { IsWindow(state.app_hwnd) } == 0
@@ -2540,20 +2657,21 @@ fn ensure_sandbox_app(state: &mut SandboxBarState) -> Option<windows_sys::Win32:
             return None;
         }
         let app = state.app_hwnd;
-        if unsafe { IsIconic(app) } != 0 || unsafe { IsZoomed(app) } != 0 {
+        if unsafe { IsIconic(app) } != 0 {
             // SAFETY: app is a live top-level window on this desktop.
             unsafe {
                 ShowWindow(app, SW_RESTORE);
             }
         }
+        let zoomed = unsafe { IsZoomed(app) } != 0;
         let style = unsafe { GetWindowLongPtrW(app, GWL_STYLE) };
-        let wanted = (style as u32 | WS_THICKFRAME) & !(WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
+        let wanted = sandbox_app_window_style(style as u32);
         let rect: RECT = unsafe {
             let mut rect = std::mem::zeroed();
             GetWindowRect(app, &mut rect);
             rect
         };
-        if wanted != style as u32 {
+        if !zoomed && wanted != style as u32 {
             // SAFETY: app is a live top-level window on this desktop.
             unsafe {
                 SetWindowLongPtrW(app, GWL_STYLE, wanted as isize);
@@ -2562,11 +2680,13 @@ fn ensure_sandbox_app(state: &mut SandboxBarState) -> Option<windows_sys::Win32:
         }
         let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let screen_height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-        if window_covers_screen(&rect, screen_width, screen_height) {
-            let work = bar_work_rect(screen_width, screen_height);
-            apply_app_rect(app, centered_default_rect(work), false);
-        } else {
-            enforce_sandbox_inset(app);
+        if !zoomed {
+            if window_covers_screen(&rect, screen_width, screen_height) {
+                let work = bar_work_rect(screen_width, screen_height);
+                apply_app_rect(app, centered_default_rect(work), false);
+            } else {
+                enforce_sandbox_inset(app);
+            }
         }
     }
     Some(state.app_hwnd)
@@ -2574,6 +2694,7 @@ fn ensure_sandbox_app(state: &mut SandboxBarState) -> Option<windows_sys::Win32:
 
 #[cfg(windows)]
 fn bar_timer(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, HWND_TOPMOST, IsWindowVisible, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
@@ -2581,42 +2702,47 @@ fn bar_timer(hwnd: windows_sys::Win32::Foundation::HWND) {
     let Some(state) = get_bar_state(hwnd) else {
         return;
     };
-    let mut app_found = false;
     if let Some(app) = ensure_sandbox_app(state) {
         enforce_sandbox_inset(app);
-        state.empty_ticks = 0;
-        app_found = true;
-    } else {
-        state.empty_ticks = state.empty_ticks.saturating_add(1);
     }
-    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    if !state.shown {
-        // Keep the topmost bar out of the way until the app window has been inset below it.
-        if app_found || state.empty_ticks >= 20 {
-            // SAFETY: hwnd is a live popup owned by this thread.
-            unsafe {
-                SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    width,
-                    SANDBOX_BAR_HEIGHT,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
-            state.shown = true;
+    let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let dock = bar_dock_rect(screen_width);
+    let mut cursor = POINT::default();
+    // SAFETY: cursor is a valid out pointer for GetCursorPos.
+    unsafe {
+        GetCursorPos(&mut cursor);
+    }
+    let should_show = dock_visibility(state.shown, state.dragging, cursor, &dock);
+    if should_show && !state.shown {
+        // SAFETY: hwnd is a live popup owned by this thread.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                dock.left,
+                dock.top,
+                dock.right - dock.left,
+                dock.bottom - dock.top,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
         }
-    } else if unsafe { IsWindowVisible(hwnd) } != 0 {
-        // SAFETY: hwnd is a live topmost popup owned by this thread.
+        state.shown = true;
+    } else if !should_show && state.shown {
+        // SAFETY: hwnd is a live popup owned by this thread.
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        state.shown = false;
+    } else if state.shown {
+        // SAFETY: hwnd is a live popup owned by this thread; keep it above the app.
         unsafe {
             SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
                 0,
                 0,
-                width,
-                SANDBOX_BAR_HEIGHT,
+                0,
+                0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
@@ -2773,12 +2899,9 @@ unsafe extern "system" fn sandbox_bar_wndproc(
                 SetBkMode(hdc, TRANSPARENT as i32);
                 SetTextColor(hdc, text);
                 let rects = bar_button_rects(client.right);
-                let label = {
-                    if let Some(state) = get_bar_state(hwnd) {
-                        format!("Husk Sandbox  \u{2014}  {}", state.profile_name)
-                    } else {
-                        String::from("Husk Sandbox")
-                    }
+                let label = match get_bar_state(hwnd) {
+                    Some(state) if !state.profile_name.is_empty() => state.profile_name.clone(),
+                    _ => String::from("Husk Sandbox"),
                 };
                 let label_wide = crate::wide(&label);
                 let mut label_rect = RECT {
@@ -2843,7 +2966,7 @@ unsafe extern "system" fn sandbox_bar_wndproc(
                 let mut left = state.drag_window.x + (cursor.x - state.drag_cursor.x);
                 let mut top = state.drag_window.y + (cursor.y - state.drag_cursor.y);
                 left = left.clamp(-(width - 80), screen_width - 80);
-                top = top.clamp(SANDBOX_BAR_HEIGHT, screen_height - 60);
+                top = top.clamp(0, screen_height - 60);
                 // SAFETY: app is live and we are only moving it.
                 unsafe {
                     SetWindowPos(
@@ -2908,10 +3031,9 @@ fn create_sandbox_bar_window(
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BS_OWNERDRAW, CreateWindowExW, GWLP_USERDATA, GetSystemMetrics, HWND_TOPMOST, IDC_ARROW,
-        LoadCursorW, RegisterClassW, SM_CXSCREEN, SWP_NOACTIVATE, SetTimer, SetWindowLongPtrW,
-        SetWindowPos, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+        BS_OWNERDRAW, CreateWindowExW, GWLP_USERDATA, GetSystemMetrics, IDC_ARROW, LoadCursorW,
+        RegisterClassW, SM_CXSCREEN, SetTimer, SetWindowLongPtrW, WNDCLASSW, WS_CHILD,
+        WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
     };
     static CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
     let registered = *CLASS_REGISTERED.get_or_init(|| {
@@ -2928,6 +3050,8 @@ fn create_sandbox_bar_window(
         return None;
     }
     let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let dock = bar_dock_rect(screen_width);
+    let dock_width = dock.right - dock.left;
     let title = crate::wide(&format!("Husk Sandbox — {profile_name}"));
     let class_wide = crate::wide("HuskSandboxBar");
     let module = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -2938,9 +3062,9 @@ fn create_sandbox_bar_window(
             class_wide.as_ptr(),
             title.as_ptr(),
             WS_POPUP | WS_CLIPCHILDREN,
-            0,
-            0,
-            screen_width,
+            dock.left,
+            dock.top,
+            dock_width,
             SANDBOX_BAR_HEIGHT,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -2977,11 +3101,10 @@ fn create_sandbox_bar_window(
         app_hwnd: std::ptr::null_mut(),
         dragging: false,
         shown: false,
-        empty_ticks: 0,
         drag_cursor: unsafe { std::mem::zeroed() },
         drag_window: unsafe { std::mem::zeroed() },
     });
-    let rects = bar_button_rects(screen_width);
+    let rects = bar_button_rects(dock_width);
     let button_class = crate::wide("BUTTON");
     // SAFETY: parent is live and these child buttons are created on the same thread.
     unsafe {
@@ -3002,15 +3125,6 @@ fn create_sandbox_bar_window(
                 std::ptr::null(),
             );
         }
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            screen_width,
-            SANDBOX_BAR_HEIGHT,
-            SWP_NOACTIVATE,
-        );
         SetTimer(hwnd, 1, 100, None);
     }
     Some(hwnd)
@@ -3168,6 +3282,7 @@ mod tests {
             launch_mode: crate::model::LaunchMode::Isolated,
             identity_mode: Some(crate::model::IdentityMode::ExistingUser),
             permitted_paths: vec![],
+            runtime_dlls: vec![],
             network_policy: crate::model::NetworkPolicy::Allow,
             network_endpoints: vec![],
             applock: crate::model::AppLockConfig::default(),

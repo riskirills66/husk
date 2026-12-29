@@ -266,6 +266,7 @@ mod tests {
             launch_mode: LaunchMode::Isolated,
             identity_mode: Some(IdentityMode::ExistingUser),
             permitted_paths: vec![],
+            runtime_dlls: vec![],
             network_policy: NetworkPolicy::Allow,
             network_endpoints: vec![],
             applock: AppLockConfig::default(),

@@ -192,6 +192,7 @@ pub fn plan_launch(profile: &Profile, context: &LaunchContext) -> Result<LaunchP
                 "WinSta0\\HuskSandbox-{sandbox_guid}-{}",
                 context.instance_number
             );
+            let working_directory = default_working_directory(&profile.executable, None)?;
             let (identity_source, identity_sid, identity_name) = match identity_mode {
                 IdentityMode::ExistingUser => (
                     IdentitySource::RequestingUserToken,
@@ -216,7 +217,7 @@ pub fn plan_launch(profile: &Profile, context: &LaunchContext) -> Result<LaunchP
                 appcontainer_package_sid: None,
                 executable: profile.executable.clone(),
                 desktop_name,
-                working_directory: paths.user_profile.clone(),
+                working_directory,
                 environment_overrides,
                 job: JobPlan::isolated(),
                 applock_idle_timeout_ms: profile.applock.idle_timeout_ms,
@@ -369,24 +370,28 @@ impl LaunchedProcess {
     }
 }
 
-struct EnumContext {
+type WindowEnumProc = Option<unsafe extern "system" fn(*mut core::ffi::c_void, isize) -> i32>;
+type EnumWindowsFn = unsafe extern "system" fn(WindowEnumProc, isize) -> i32;
+type GetWindowThreadProcessIdFn =
+    unsafe extern "system" fn(*mut core::ffi::c_void, *mut u32) -> u32;
+type PostMessageFn = unsafe extern "system" fn(*mut core::ffi::c_void, u32, usize, isize) -> i32;
+
+struct CloseWindowContext {
     pid: u32,
+    get_window_thread_process_id: GetWindowThreadProcessIdFn,
+    post_message: PostMessageFn,
 }
 
-unsafe extern "system" fn close_window_for_pid(
-    hwnd: windows_sys::Win32::Foundation::HWND,
-    lparam: isize,
-) -> i32 {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
-    };
-    let context = lparam as *const EnumContext;
+unsafe extern "system" fn close_window_for_pid(hwnd: *mut core::ffi::c_void, lparam: isize) -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE;
+    // SAFETY: lparam points to the CloseWindowContext alive for this synchronous enumeration.
+    let context = unsafe { &*(lparam as *const CloseWindowContext) };
     let mut window_pid: u32 = 0;
-    // SAFETY: context points to a stack value alive for the enumeration callback.
+    // SAFETY: hwnd is a window handle from EnumWindows and the context functions are resolved.
     unsafe {
-        GetWindowThreadProcessId(hwnd, &mut window_pid);
-        if window_pid == (*context).pid {
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        (context.get_window_thread_process_id)(hwnd, &mut window_pid);
+        if window_pid == context.pid {
+            (context.post_message)(hwnd, WM_CLOSE, 0, 0);
         }
     }
     1
@@ -398,10 +403,11 @@ pub fn request_graceful_close(pid: u32) {
     let context = EnumContext { pid };
     // SAFETY: callback and context are valid for the synchronous EnumWindows call.
     unsafe {
-        EnumWindows(
+        enum_windows(
             Some(close_window_for_pid),
-            &context as *const EnumContext as isize,
+            &context as *const CloseWindowContext as isize,
         );
+        FreeLibrary(user32);
     }
 }
 
@@ -734,6 +740,12 @@ pub fn launch_isolated(
     let identity = crate::identity::resolve_identity(store, profile, context)
         .map_err(|error| LaunchError::new(error.code, error.message))?;
     crate::debug_log("launch_isolated: identity resolved");
+    // Only a dedicated sandbox user gets an identity SID ACE beside the package SID; the
+    // shared-identity SID is the owner's own account and its ACLs must not be touched.
+    let identity_grant_sid = match profile.identity_mode {
+        Some(IdentityMode::DedicatedUser) => Some(identity.sid.as_str()),
+        _ => None,
+    };
     let user_profile = context.user_profile.clone().unwrap_or_default();
     let restricted = crate::sandbox::default_restricted_roots(&user_profile, r"C:\Users");
     crate::sandbox::validate_no_restricted_grants(&profile.permitted_paths, &restricted)
@@ -745,6 +757,12 @@ pub fn launch_isolated(
             .map_err(|error| LaunchError::new(error.code, error.message))?;
     crate::debug_log("launch_isolated: sandbox prepared");
     let package_sid = storage.appcontainer.package_sid.clone();
+    let staged_executable = crate::sandbox::stage_application_directory(
+        &storage.paths.package_root,
+        &profile.executable,
+    )
+    .map_err(|error| LaunchError::new(error.code, error.message))?;
+    crate::debug_log("launch_isolated: application directory staged");
     crate::debug_log("launch_isolated: applying network policy");
     let wfp_filter_ids = match crate::network::apply_profile_network_policy(profile, &package_sid) {
         Ok(ids) => ids,
@@ -752,15 +770,31 @@ pub fn launch_isolated(
     };
     crate::debug_log("launch_isolated: network policy applied");
     let mut effective_plan = plan.clone();
+    effective_plan.executable = staged_executable;
+    effective_plan.working_directory = storage.paths.app_dir.to_string_lossy().into_owned();
     let environment_paths =
         crate::sandbox::environment_paths_for_package_root(&storage.paths.package_root);
-    effective_plan.working_directory = environment_paths.user_profile.clone();
     effective_plan.environment_overrides =
         crate::identity::environment_overrides(&environment_paths);
     effective_plan.environment_overrides.push((
         "HUSK_REGISTRY_PIPE".to_string(),
         crate::sandbox::registry_broker_pipe_name(&crate::sandbox::normalize_profile_guid(profile)),
     ));
+    if let Some(map_file) = runtime_staging.map_file {
+        let map = match std::fs::read_to_string(&map_file) {
+            Ok(map) => map,
+            Err(error) => {
+                crate::network::remove_profile_filters(&wfp_filter_ids);
+                return Err(LaunchError::internal(format!(
+                    "cannot read runtime DLL map {}: {error}",
+                    map_file.display()
+                )));
+            }
+        };
+        effective_plan
+            .environment_overrides
+            .push(("HUSK_RUNTIME_DLL_MAP".to_string(), map));
+    }
     effective_plan.appcontainer_package_sid = Some(package_sid.clone());
 
     let mut grant_directories: Vec<String> = Vec::new();
@@ -776,7 +810,7 @@ pub fn launch_isolated(
         }
         crate::sandbox::validate_permitted_path(path, &restricted)
             .map_err(|error| LaunchError::new(error.code, error.message))?;
-        crate::sandbox::apply_permitted_read_grant(path, &package_sid)
+        crate::sandbox::apply_permitted_read_grant(path, &package_sid, identity_grant_sid)
             .map_err(|error| LaunchError::new(error.code, error.message))?;
         grants.push(path.to_string());
         granted.push(path.to_string());
@@ -796,10 +830,16 @@ pub fn launch_isolated(
             crate::network::remove_profile_filters(&wfp_filter_ids);
             return Err(LaunchError::new(error.code, error.message));
         }
-        if let Err(error) =
-            crate::sandbox::apply_executable_read_grant(&profile.executable, &package_sid)
-        {
-            crate::sandbox::apply_executable_read_grant_cleanup(&profile.executable, &package_sid);
+        if let Err(error) = crate::sandbox::apply_executable_read_grant(
+            &profile.executable,
+            &package_sid,
+            identity_grant_sid,
+        ) {
+            crate::sandbox::apply_executable_read_grant_cleanup(
+                &profile.executable,
+                &package_sid,
+                identity_grant_sid,
+            );
             crate::network::remove_profile_filters(&wfp_filter_ids);
             return Err(LaunchError::new(error.code, error.message));
         }
@@ -808,7 +848,12 @@ pub fn launch_isolated(
     for path in &profile.permitted_paths {
         if let Err(error) = push_grant(path, &mut grant_directories, &mut granted_paths) {
             crate::network::remove_profile_filters(&wfp_filter_ids);
-            revoke_launch_grants(&granted_paths, executable_grant.as_deref(), &package_sid);
+            revoke_launch_grants(
+                &granted_paths,
+                executable_grant.as_deref(),
+                &package_sid,
+                identity_grant_sid,
+            );
             return Err(error);
         }
     }
@@ -846,11 +891,18 @@ pub fn launch_isolated(
         Ok(block) => block,
         Err(error) => {
             crate::network::remove_profile_filters(&wfp_filter_ids);
-            revoke_launch_grants(&granted_paths, executable_grant.as_deref(), &package_sid);
+            revoke_launch_grants(
+                &granted_paths,
+                executable_grant.as_deref(),
+                &package_sid,
+                identity_grant_sid,
+            );
             return Err(error);
         }
     };
     let merged = merge_environment_block(raw_environment, &effective_plan.environment_overrides);
+    // The app runs from its writable sandbox copy (`app`), so relative config writes stay
+    // inside the package instead of failing against the read-only host install directory.
     // SAFETY: raw_environment came from CreateEnvironmentBlock.
     unsafe {
         windows_sys::Win32::System::Environment::DestroyEnvironmentBlock(raw_environment);
@@ -859,7 +911,12 @@ pub fn launch_isolated(
         Ok(block) => block,
         Err(error) => {
             crate::network::remove_profile_filters(&wfp_filter_ids);
-            revoke_launch_grants(&granted_paths, executable_grant.as_deref(), &package_sid);
+            revoke_launch_grants(
+                &granted_paths,
+                executable_grant.as_deref(),
+                &package_sid,
+                identity_grant_sid,
+            );
             return Err(error);
         }
     };
@@ -868,7 +925,12 @@ pub fn launch_isolated(
         Ok(job) => job,
         Err(error) => {
             crate::network::remove_profile_filters(&wfp_filter_ids);
-            revoke_launch_grants(&granted_paths, executable_grant.as_deref(), &package_sid);
+            revoke_launch_grants(
+                &granted_paths,
+                executable_grant.as_deref(),
+                &package_sid,
+                identity_grant_sid,
+            );
             return Err(error);
         }
     };
@@ -889,19 +951,29 @@ pub fn launch_isolated(
             Ok(launched)
         }
         Err(error) => {
-            revoke_launch_grants(&granted_paths, executable_grant.as_deref(), &package_sid);
+            revoke_launch_grants(
+                &granted_paths,
+                executable_grant.as_deref(),
+                &package_sid,
+                identity_grant_sid,
+            );
             crate::network::remove_profile_filters(&wfp_filter_ids);
             Err(error)
         }
     }
 }
 
-fn revoke_launch_grants(permitted: &[String], executable: Option<&str>, package_sid: &str) {
+fn revoke_launch_grants(
+    permitted: &[String],
+    executable: Option<&str>,
+    package_sid: &str,
+    identity_sid: Option<&str>,
+) {
     for granted in permitted {
-        let _ = crate::sandbox::revoke_permitted_read_grant(granted, package_sid);
+        let _ = crate::sandbox::revoke_permitted_read_grant(granted, package_sid, identity_sid);
     }
     if let Some(executable) = executable {
-        let _ = crate::sandbox::revoke_executable_read_grant(executable, package_sid);
+        let _ = crate::sandbox::revoke_executable_read_grant(executable, package_sid, identity_sid);
     }
 }
 
@@ -1734,6 +1806,7 @@ mod tests {
             launch_mode: LaunchMode::LauncherOnly,
             identity_mode: None,
             permitted_paths: vec![],
+            runtime_dlls: vec![],
             network_policy: NetworkPolicy::Allow,
             network_endpoints: vec![],
             applock: AppLockConfig::default(),
@@ -1900,7 +1973,7 @@ mod tests {
         assert_eq!(plan.applock_idle_timeout_ms, 300_000);
         assert!(plan.applock_enabled);
         assert_ne!(plan.working_directory, r"C:\Users\owner");
-        assert!(plan.working_directory.ends_with(r"guid-1\package\home"));
+        assert_eq!(plan.working_directory, r"C:\Tools");
 
         // Dedicated user requires stored identity details and never falls back to owner.
         profile.identity_mode = Some(IdentityMode::DedicatedUser);

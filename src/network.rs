@@ -20,7 +20,6 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
 };
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::PSID;
-use windows_sys::Win32::System::Com::CoCreateGuid;
 use windows_sys::core::GUID;
 
 use crate::ipc::ErrorCode;
@@ -397,12 +396,7 @@ impl Drop for WfpEngine {
 }
 
 fn new_filter_key() -> GUID {
-    let mut guid = GUID::from_u128(0);
-    // SAFETY: guid is a valid out pointer for CoCreateGuid.
-    unsafe {
-        CoCreateGuid(&mut guid);
-    }
-    guid
+    crate::random_guid().unwrap_or_else(|_| GUID::from_u128(0))
 }
 
 impl WfpEngine {
@@ -793,6 +787,7 @@ mod tests {
                 None
             },
             permitted_paths: vec![],
+            runtime_dlls: vec![],
             network_policy: policy,
             network_endpoints: endpoints,
             applock: AppLockConfig::default(),

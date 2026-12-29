@@ -525,10 +525,33 @@ fn logon_user(name: &str, password: &str) -> Result<OwnedHandle, IdentityError> 
 fn token_is_administrator(
     token: windows_sys::Win32::Foundation::HANDLE,
 ) -> Result<bool, IdentityError> {
+    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Security::{
-        CheckTokenMembership, CreateWellKnownSid, SECURITY_MAX_SID_SIZE,
-        WinBuiltinAdministratorsSid,
+        CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx, SECURITY_MAX_SID_SIZE,
+        SecurityImpersonation, TOKEN_QUERY, TokenImpersonation, WinBuiltinAdministratorsSid,
     };
+    // CheckTokenMembership rejects primary tokens; the callers hold primary tokens.
+    let mut impersonation: HANDLE = std::ptr::null_mut();
+    // SAFETY: token is an open token handle and impersonation is an out pointer.
+    if unsafe {
+        DuplicateTokenEx(
+            token,
+            TOKEN_QUERY,
+            std::ptr::null(),
+            SecurityImpersonation,
+            TokenImpersonation,
+            &mut impersonation,
+        )
+    } == 0
+    {
+        return Err(IdentityError::identity(format!(
+            "cannot duplicate token for Administrators check: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: impersonation is a newly opened handle owned by the returned wrapper.
+    let impersonation = unsafe { OwnedHandle::from_raw(impersonation) }
+        .ok_or_else(|| IdentityError::identity("impersonation token handle is invalid"))?;
     let mut sid_buffer = [0u8; SECURITY_MAX_SID_SIZE as usize];
     let mut sid_size = SECURITY_MAX_SID_SIZE;
     // SAFETY: sid_buffer is writable for SECURITY_MAX_SID_SIZE bytes.
@@ -547,15 +570,16 @@ fn token_is_administrator(
     // SAFETY: token is open and sid_buffer holds the Administrators SID.
     if unsafe {
         CheckTokenMembership(
-            token,
+            impersonation.raw(),
             sid_buffer.as_mut_ptr() as *mut core::ffi::c_void,
             &mut is_member,
         )
     } == 0
     {
-        return Err(IdentityError::identity(
-            "cannot check Administrators membership",
-        ));
+        return Err(IdentityError::identity(format!(
+            "cannot check Administrators membership: {}",
+            io::Error::last_os_error()
+        )));
     }
     Ok(is_member != 0)
 }
@@ -981,6 +1005,28 @@ mod tests {
         let error = ensure_not_administrator(true).unwrap_err();
         assert_eq!(error.code, ErrorCode::PolicyFailed);
         assert!(error.message.contains("Administrators"));
+    }
+
+    #[test]
+    fn admin_membership_check_accepts_primary_token() {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: the current process pseudo-handle and token out pointer are valid.
+        assert_ne!(
+            unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_QUERY | TOKEN_DUPLICATE,
+                    &mut token,
+                )
+            },
+            0
+        );
+        let token = unsafe { OwnedHandle::from_raw(token) }.unwrap();
+        token_is_administrator(token.raw()).unwrap();
     }
 
     #[test]

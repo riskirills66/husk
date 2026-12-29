@@ -28,6 +28,7 @@ fn isolated_profile() -> husk::model::Profile {
         launch_mode: husk::model::LaunchMode::Isolated,
         identity_mode: Some(husk::model::IdentityMode::ExistingUser),
         permitted_paths: vec![],
+        runtime_dlls: vec![],
         network_policy: husk::model::NetworkPolicy::Block,
         network_endpoints: vec![],
         applock: husk::model::AppLockConfig::default(),

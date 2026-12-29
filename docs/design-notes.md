@@ -25,25 +25,63 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 ## Decisions
 
 - **Decision — Filesystem virtualization uses Windows AppContainer plus per-sandbox storage and
-  read-only ACL grants, not USVFS or API hooks** (`src/sandbox.rs`, `src/launcher.rs`). **Why —
-  AppContainer file isolation is enforced by Windows with no driver signing, no third-party
-  license, and no hook-bypass surface; USVFS is GPL-3.0 and hook-based and would place the
-  boundary in user-mode code the sandbox can bypass. **Trap — Do not replace AppContainer with a
-  user-mode hook, file-system filter, or USVFS to make an app work; grant a specific directory
-  read-only or move the profile to Launcher-only explicitly.
+  read-only ACL grants, not USVFS or API hooks** (`src/sandbox.rs`, `src/launcher.rs`). `huskd`
+  seeds a writable copy of the executable's directory into the package's `app` directory and
+  launches that copy, so relative install-directory reads and writes (for example `.con` config
+  files) happen inside the sandbox and appear in the virtual filesystem; the host install
+  directory stays read-only. **Why — AppContainer file isolation is enforced by Windows with no
+  driver signing, no third-party license, and no hook-bypass surface; apps that save config next
+  to their executable otherwise fail with access denied, while USVFS is GPL-3.0 and hook-based
+  and would place the boundary in user-mode code the sandbox can bypass. **Trap — Do not replace
+  AppContainer with a user-mode hook, file-system filter, or USVFS to make an app work; do not give
+  the sandbox write access to the host install directory, and keep syncing host files into `app`
+  one-way (host files newer than sandbox copies are copied, sandbox files newer than host stay).
+
+- **Decision — Isolated processes start in the writable sandbox copy of the executable's directory**
+  (`src/launcher.rs`). **Why — Windows desktop launches (Explorer) run an app from its install
+  directory, and launchers commonly resolve sibling binaries/config by relative name or
+  `ShellExecute`; using the sandbox `home` or the read-only host install directory as cwd breaks
+  relative siblings or makes relative writes fail closed. **Trap — Do not set cwd to the sandbox
+  home or run the host executable directly; environment variables (`USERPROFILE`, `APPDATA`,
+  `LOCALAPPDATA`, `TEMP`, `TMP`) remain redirected to sandbox storage, and the `app` copy must
+  keep the same package/identity ACLs as the rest of the package root.
+
+- **Decision — Protected runtime DLLs are copied into per-sandbox storage and redirected by the
+  injected shim, never by changing Windows ACLs** (`src/sandbox.rs`, `src/launcher.rs`,
+  `crates/husk-registry/src/lib.rs`). Add/Edit application detects files in the CLR runtime
+  directory (and PE imports) that lack an AppContainer read ACE, stores the selected absolute paths
+  in `Profile.runtime_dlls`, and `huskd` copies only selected DLLs into the package's
+  `.husk-runtime\dlls` directory, passes the redirect map inline through the environment, and
+  redirects `LoadLibrary*`, `CreateFileW`, and file-attribute lookups to those copies; the shim
+  also serves a minimal zero-object `HKEY_PERFORMANCE_DATA\Global` block and hides service `Performance`
+  keys so .NET Framework SQL static initialization skips unavailable performance counters instead
+  of failing inside the AppContainer. **Why — Windows framework files such as .NET Framework 3.5
+  `mscorwks.dll` can lack an `ALL APPLICATION PACKAGES` ACE, and modifying system file or registry
+  ACLs is forbidden. **Trap — Do not grant package SIDs on Windows system files or registry keys,
+  do not mirror the runtime directory by copying or hard-linking unselected files (hard-linking
+  system files fails with access denied), and do not copy every runtime DLL; selection must remain
+  ACL-driven and only selected DLLs may be copied.
 
 - **Decision — Each isolated instance gets its own desktop
   `WinSta0\HuskSandbox-<profile-guid>-<instance-number>` on interactive `WinSta0`, with an ACL
-  granting only SYSTEM and the sandbox package SID** (`src/session.rs`, `src/launcher.rs`).
-  The session host adds a minimal tracked `WinSta0` ACE for the package (enumerate/read
-  attributes, not `WINSTA_SWITCHDESKTOP` or `WINSTA_READSCREEN`), verifies it, and removes it when
-  the desktop is destroyed. **Why — Windows only displays and switches desktops on the
-  interactive window station, so a per-sandbox window station is invisible and cannot show the
-  app. The desktop is the R43 input-isolation boundary: input goes only to the active desktop,
-  and a locked sandbox desktop is not active, so message filtering and overlays are only
-  supplements. **Trap — Do not move sandboxes to a dedicated non-interactive window station or
-  the default desktop, and do not weaken the desktop/`WinSta0` DACLs to "fix" launch failures;
-  the app must not open the default desktop or call `SwitchDesktop`.
+  granting only SYSTEM, the sandbox package SID, and the token's logon SID** (`src/session.rs`,
+  `src/launcher.rs`).
+  The session host adds minimal tracked `WinSta0` ACEs for both the package SID and the token's
+  logon SID (enumerate/read attributes, not `WINSTA_SWITCHDESKTOP` or `WINSTA_READSCREEN`),
+  verifies them, and removes them when the desktop is destroyed. The desktop is created with a
+  Low mandatory label (`S:(ML;;NW;;;LW)`) alongside its DACL. **Why — Windows only displays and
+  switches desktops on the interactive window station, so a per-sandbox window station is
+  invisible and cannot show the app. The desktop is the R43 input-isolation boundary: input goes
+  only to the active desktop, and a locked sandbox desktop is not active, so message filtering
+  and overlays are only supplements. The Low label is required because the sandbox token is Low
+  integrity: an unlabelled desktop counts as Medium and user32 initialization fails with
+  `0xC0000142` before the app runs. AppContainer access checks also require both a restricted
+  SID (package SID) and a normal SID (the token's logon SID) ACE; the interactive session's
+  default `WinSta0` DACL has no entry for a dedicated sandbox user's logon SID, so omitting it
+  fails user32 initialization the same way. **Trap — Do not move sandboxes to a dedicated
+  non-interactive window station, the default desktop, or drop the desktop's mandatory label or
+  the logon SID ACE, and do not weaken the desktop/`WinSta0` DACLs to "fix" launch failures; the
+  app must not open the default desktop or call `SwitchDesktop`.
 
 - **Decision — Isolated launch runs in `huskd` using a verified, session-bound token and creates
   the app on a fully qualified `WinSta0\...` desktop** (`src/service.rs`, `src/launcher.rs`). The
@@ -70,7 +108,11 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   process. **Trap — Do not let the UI call `CreateProcessAsUser`, run the app with the service or
   session-host token, or add a session-host command that acts on host files/registry. Treat a
   session-host compromise as a critical audit item because SYSTEM in an interactive session is a
-  high-value target.
+  high-value target. **Trap — `huskd` must not statically import `user32` or any DLL that pulls it
+  in (including `ole32`, which windows-sys uses for `CoCreateGuid` and `CoTaskMemFree`): the
+  AppContainer profile helper runs as the dedicated user without an interactive window station, so
+  a user32 import fails DLL initialization (`0xC0000142`) before `huskd_main` can dispatch
+  `--appcontainer-helper`. Use `BCryptGenRandom` for GUIDs and `combase.dll` for task memory.
 
 - **Decision — One owner SID per installation** (`src/service.rs`, `src/model.rs`). `config.json`
   stores a single `owner_sid`; the UI pipe DACL and `authorize_client` admit only that SID (plus
@@ -84,15 +126,23 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 - **Decision — The registry broker and injected shim are compatibility, not a security boundary**
   (`src/session.rs`, `crates/husk-registry/src/lib.rs`). AppContainer denies direct host `HKCU`
   writes because the package SID has no write ACE; the shim intercepts common Win32 `HKCU` APIs
-  for the direct isolated process only and forwards them over the package-SID pipe to a broker
-  that exposes only that sandbox's hive (dedicated user's `HKU\<sid>` or existing-user virtual
-  `husk.hiv`) with read-only host fallback. Handles are synthetic tokens; unhooked APIs fail
-  closed; children are not injected and their writes are denied by AppContainer. **Why —
-  unpackaged apps expect `HKCU` APIs and a write overlay, while AppContainer alone still must
-  remain the enforcement point. **Trap — Do not treat shim API coverage as the boundary, add a
-  host-write operation to the broker, pass the owner's real registry handles, or assume child
-  processes inherit registry compatibility; upgrade to child injection or `ntdll` hooks only if
-  a registered app needs another API, and never weaken AppContainer ACLs.
+  for the isolated process and injects itself into children created through
+  `CreateProcessW`/`CreateProcessAsUserW` (including the ShellExecute path used by
+  `Process.Start`), forwarding them over the package/identity-SID pipe to a broker that exposes only
+  that sandbox's hive (dedicated user's `HKU\<sid>` or existing-user virtual `husk.hiv`) with read-only
+  host fallback. The broker pipe DACL grants SYSTEM, the sandbox identity SID (the AppContainer
+  token's normal user SID), and the package SID (the restricted-token SID), because Windows checks
+  both token SID lists for AppContainer clients. Handles are synthetic tokens; unhooked APIs fail
+  closed; cross-bitness children fail closed. The shim also hides the `TokenIsAppContainer` query
+  result from .NET Framework 4
+  so `PerformanceCounter` reaches the shim's registry/Perflib compatibility layer instead of
+  throwing `NotSupportedException` during `SqlConnection` static initialization, while the OS
+  token remains an AppContainer token. **Why — unpackaged apps expect `HKCU` APIs and a write
+  overlay, while AppContainer alone still must remain the enforcement point. **Trap — Do not
+  treat shim API coverage as the boundary, add a host-write operation to the broker, pass the
+  owner's real registry handles, or assume child processes inherit registry compatibility; keep
+  injecting children on process creation, add `ntdll` hooks only if a registered app needs
+  another API, and never weaken AppContainer ACLs.
 
 - **Decision — Unauthorized-launch monitoring is best-effort and post-launch** (`src/monitor.rs`,
   `src/ui/mod.rs`). Every 500 ms `huskd` polls a Toolhelp process snapshot and compares new
@@ -135,9 +185,10 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 - **Decision — Virtual filesystem browsing and editing run through `huskd` behind the admin grant;
   files open in an embedded Win32 multiline editor, not an external Notepad** (`src/sandbox.rs`,
   `src/service.rs`, `src/ui/main_window.rs`). Both identity modes resolve through the existing
-  `sandbox.json` `package_root`; `vfs_read`/`vfs_write` are path-confined, edit only UTF-8 text up
-  to 128 KiB (worst-case JSON escaping fits the 1 MiB IPC frame), and save through a sibling temp
-  plus rename so a failed save leaves the original file intact. **Why — managers need to inspect
+  `sandbox.json` `package_root`; the root includes the writable `app` directory, so process-written
+  config files are browsable and editable there; `vfs_read`/`vfs_write` are path-confined, edit only
+  UTF-8 text up to 128 KiB (worst-case JSON escaping fits the 1 MiB IPC frame), and save through a
+  sibling temp plus rename so a failed save leaves the original file intact. **Why — managers need to inspect
   env/conf files in Shared identity and Dedicated user sandboxes without weakening the password
   gate or launching a host editor outside Husk's trust boundary. **Trap — Do not bypass
   `grants.check`, expose host paths or file contents in audit logs, write the destination in place,

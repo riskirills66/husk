@@ -191,6 +191,9 @@ pub struct Profile {
     pub identity_mode: Option<IdentityMode>,
     #[serde(default)]
     pub permitted_paths: Vec<String>,
+    /// Protected runtime DLLs copied into sandbox storage and redirected by the shim.
+    #[serde(default)]
+    pub runtime_dlls: Vec<String>,
     #[serde(default)]
     pub network_policy: NetworkPolicy,
     #[serde(default)]
@@ -257,7 +260,12 @@ impl Profile {
         }
         for path in &self.permitted_paths {
             if !Path::new(path).is_absolute() {
-                return Err(format!("permitted directory must be absolute: {path}"));
+                return Err(format!("permitted path must be absolute: {path}"));
+            }
+        }
+        for path in &self.runtime_dlls {
+            if !Path::new(path).is_absolute() {
+                return Err(format!("runtime DLL must be absolute: {path}"));
             }
         }
         for endpoint in &self.network_endpoints {
@@ -426,6 +434,7 @@ mod tests {
             launch_mode: LaunchMode::Isolated,
             identity_mode: Some(IdentityMode::DedicatedUser),
             permitted_paths: vec![],
+            runtime_dlls: vec![],
             network_policy: NetworkPolicy::Block,
             network_endpoints: vec![],
             applock: AppLockConfig::default(),

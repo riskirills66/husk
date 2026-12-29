@@ -1082,7 +1082,7 @@ fn spawn_process_in_job(
     ));
     let original_command_line = command_line.clone();
     // SAFETY: token, strings, environment block, and out structure are valid for the call.
-    let created = unsafe {
+    let mut created = unsafe {
         CreateProcessAsUserW(
             token,
             executable_wide.as_ptr(),
@@ -1097,9 +1097,49 @@ fn spawn_process_in_job(
             &mut process_info,
         )
     };
-    let create_error = io::Error::last_os_error();
+    let mut create_error = io::Error::last_os_error();
+    let mut impersonated = false;
+    if created == 0 && create_error.raw_os_error() == Some(2) {
+        // AppContainer profiles are registered per user in HKCU; retry under the target
+        // token so Windows resolves the profile under that user instead of SYSTEM.
+        // SAFETY: token is an open access token.
+        impersonated = unsafe { windows_sys::Win32::Security::ImpersonateLoggedOnUser(token) } != 0;
+        if impersonated {
+            let mut retry_command = original_command_line.clone();
+            let mut retry_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: same inputs as above; impersonation only changes the profile lookup context.
+            let retry = unsafe {
+                CreateProcessAsUserW(
+                    token,
+                    executable_wide.as_ptr(),
+                    retry_command.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    creation_flags,
+                    environment,
+                    working_directory_wide.as_ptr(),
+                    &startup.StartupInfo,
+                    &mut retry_info,
+                )
+            };
+            let retry_error = io::Error::last_os_error();
+            // SAFETY: restores this thread to the service token.
+            unsafe {
+                windows_sys::Win32::Security::RevertToSelf();
+            }
+            crate::debug_log(&format!(
+                "spawn: impersonated CreateProcessAsUser returned {retry} err={retry_error}"
+            ));
+            if retry != 0 {
+                created = retry;
+                process_info = retry_info;
+                create_error = retry_error;
+            }
+        }
+    }
     crate::debug_log(&format!(
-        "spawn: CreateProcessAsUser returned {created} err={create_error}"
+        "spawn: CreateProcessAsUser returned {created} err={create_error} impersonated={impersonated}"
     ));
     if created == 0 && create_error.raw_os_error() == Some(2) {
         let mut probe_startup = startup;

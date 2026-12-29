@@ -2370,7 +2370,7 @@ unsafe extern "system" fn sandbox_bar_wndproc(
                 // SAFETY: pointer is owned by this window and cleared in WM_NCDESTROY.
                 let state = unsafe { &*pointer };
                 let method = match id {
-                    1 => Some("hotkey_home"),
+                    1 => Some("minimize"),
                     2 => Some("bar_terminate"),
                     _ => None,
                 };
@@ -2390,7 +2390,7 @@ unsafe extern "system" fn sandbox_bar_wndproc(
                         bar_rgb(229, 231, 235),
                         bar_rgb(156, 163, 175),
                         bar_rgb(31, 41, 55),
-                        "Lock",
+                        "Minimize",
                     ),
                     2 => (
                         bar_rgb(254, 226, 226),
@@ -2567,7 +2567,7 @@ fn create_sandbox_bar_window(
         CreateWindowExW(
             0,
             button_class.as_ptr(),
-            crate::wide("Lock").as_ptr(),
+            crate::wide("Minimize").as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
             lock_rect.left,
             lock_rect.top,

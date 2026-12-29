@@ -536,7 +536,11 @@ fn valid_sddl_sid(sid: &str) -> bool {
             .all(|character| character.is_ascii_digit() || character == '-')
 }
 
-pub fn storage_acl_plan(paths: &SandboxPaths, package_sid: &str) -> Vec<AclPlan> {
+pub fn storage_acl_plan(
+    paths: &SandboxPaths,
+    package_sid: &str,
+    identity_sid: &str,
+) -> Vec<AclPlan> {
     let directories = [
         &paths.package_root,
         &paths.home,
@@ -553,6 +557,11 @@ pub fn storage_acl_plan(paths: &SandboxPaths, package_sid: &str) -> Vec<AclPlan>
             entries: vec![
                 AclEntry {
                     principal: SYSTEM_SID.to_string(),
+                    rights: AclRights::FullControl,
+                    inheritance: AclInheritance::ContainerAndObject,
+                },
+                AclEntry {
+                    principal: identity_sid.to_string(),
                     rights: AclRights::FullControl,
                     inheritance: AclInheritance::ContainerAndObject,
                 },
@@ -1768,7 +1777,9 @@ pub fn prepare_sandbox(
             ))
         })?;
     }
-    for plan in storage_acl_plan(&paths, &appcontainer.package_sid) {
+    let identity_sid = crate::launcher::token_sid(identity_token)
+        .map_err(|error| SandboxError::internal(error.message))?;
+    for plan in storage_acl_plan(&paths, &appcontainer.package_sid, &identity_sid) {
         apply_sddl_plan(&plan)?;
     }
     apply_sddl_plan(&metadata_acl_plan(&paths.metadata_root))?;
@@ -2181,13 +2192,20 @@ mod tests {
         let package_root = Path::new(r"C:\Users\owner\AppData\Local\Packages\S-1-15-2-1\AC");
         let paths = sandbox_paths_from_package_root(package_root, metadata);
         let package_sid = "S-1-15-2-1-2-3";
-        let plans = storage_acl_plan(&paths, package_sid);
+        let identity_sid = "S-1-5-21-1-2-3-1001";
+        let plans = storage_acl_plan(&paths, package_sid, identity_sid);
         assert_eq!(plans.len(), 5);
         for plan in &plans {
             assert!(plan.protected);
             assert!(plan.low_integrity);
             assert_eq!(plan.owner_sid.as_deref(), Some(SYSTEM_SID));
-            assert_eq!(plan.entries.len(), 2);
+            assert_eq!(plan.entries.len(), 3);
+            assert!(
+                plan.entries
+                    .iter()
+                    .any(|entry| entry.principal == identity_sid
+                        && entry.rights == AclRights::FullControl)
+            );
             let package_entry = plan
                 .entries
                 .iter()

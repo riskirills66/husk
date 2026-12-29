@@ -258,7 +258,7 @@ fn create_main_controls(hwnd: HWND) {
         (MF_STRING, IDC_LAUNCH, "&Launch"),
         (MF_STRING, IDC_TERMINATE, "&Terminate"),
         (MF_STRING, IDC_SWITCH, "Swi&tch"),
-        (MF_STRING, IDC_LOCK, "&Lock"),
+        (MF_STRING, IDC_LOCK, "&Minimize"),
     ]);
     let sandbox = menu_popup(&[
         (MF_STRING, IDC_VFS, "&Virtual filesystem..."),
@@ -571,7 +571,7 @@ fn instance_state_for(app: &AppState, profile_id: &str) -> &'static str {
     {
         Some(instance) => match instance.record.state {
             InstanceState::Running => "Running",
-            InstanceState::Locked => "Locked",
+            InstanceState::Locked => "Minimized",
             InstanceState::Stopped => "Stopped",
             InstanceState::TerminatedUnauthorized => "Terminated as unauthorized",
         },
@@ -991,7 +991,7 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
                 message_box(hwnd, "Select an application first.", "Husk", MB_OK);
                 return;
             };
-            match send_request(app, "lock", json!({"profile_id": profile.id})) {
+            match send_request(app, "minimize", json!({"profile_id": profile.id})) {
                 Ok(_) => reload(hwnd, app),
                 Err(message) => {
                     message_box(hwnd, &message, "Husk", MB_OK | MB_ICONERROR);
@@ -1003,28 +1003,6 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
                 message_box(hwnd, "Select an application first.", "Husk", MB_OK);
                 return;
             };
-            let locked = app.instances.iter().any(|instance| {
-                instance.record.profile_id == profile.id
-                    && instance.record.state == InstanceState::Locked
-            });
-            if locked {
-                let Some(client) = app.client.as_mut() else {
-                    return;
-                };
-                let client_ptr: *mut UiClient = client;
-                if run_password_dialog(
-                    hwnd,
-                    client_ptr,
-                    PasswordMode::Unlock {
-                        profile_id: profile.id.clone(),
-                    },
-                )
-                .is_some()
-                {
-                    reload(hwnd, app);
-                }
-                return;
-            }
             match send_request(app, "switch", json!({"profile_id": profile.id})) {
                 Ok(_) => reload(hwnd, app),
                 Err(message) => {
@@ -1039,27 +1017,6 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
 /// Launches a stopped profile or switches to an already-running isolated sandbox. A locked
 /// sandbox prompts for the sandbox administrator password before unlocking and switching.
 fn activate_profile(hwnd: HWND, app: &mut AppState, profile: &Profile) {
-    let locked = app.instances.iter().any(|instance| {
-        instance.record.profile_id == profile.id && instance.record.state == InstanceState::Locked
-    });
-    if locked {
-        let Some(client) = app.client.as_mut() else {
-            return;
-        };
-        let client_ptr: *mut UiClient = client;
-        if run_password_dialog(
-            hwnd,
-            client_ptr,
-            PasswordMode::Unlock {
-                profile_id: profile.id.clone(),
-            },
-        )
-        .is_some()
-        {
-            reload(hwnd, app);
-        }
-        return;
-    }
     match send_request(
         app,
         "launch",
@@ -1347,7 +1304,6 @@ enum PasswordMode {
     Setup,
     Authenticate,
     Change,
-    Unlock { profile_id: String },
 }
 
 struct PasswordDialogState {
@@ -1376,10 +1332,6 @@ fn run_password_dialog(parent: HWND, client: *mut UiClient, mode: PasswordMode) 
         PasswordMode::Change => (
             "Change sandbox administrator password",
             vec![(CURRENT_PASSWORD, PW_FIELD1), (NEW_PASSWORD, PW_FIELD2)],
-        ),
-        PasswordMode::Unlock { .. } => (
-            "Unlock sandbox",
-            vec![("Sandbox administrator password", PW_FIELD1)],
         ),
     };
     let hwnd = create_dialog(parent, PASSWORD_CLASS, title, s(440), s(280), 0).ok()?;
@@ -1460,7 +1412,7 @@ unsafe extern "system" fn password_wndproc(
 fn password_submit(hwnd: HWND, state: &mut PasswordDialogState) {
     let first = win::get_text_and_wipe(win::hwnd_from_id(hwnd, PW_FIELD1));
     let mut second = match &state.mode {
-        PasswordMode::Authenticate | PasswordMode::Unlock { .. } => String::new(),
+        PasswordMode::Authenticate => String::new(),
         PasswordMode::Setup | PasswordMode::Change => {
             win::get_text_and_wipe(win::hwnd_from_id(hwnd, PW_FIELD2))
         }
@@ -1483,13 +1435,6 @@ fn password_submit(hwnd: HWND, state: &mut PasswordDialogState) {
                 state.client,
                 "change_password",
                 json!({"current": first, "new": second}),
-            )
-        },
-        PasswordMode::Unlock { profile_id } => unsafe {
-            client_request(
-                state.client,
-                "unlock",
-                json!({"profile_id": profile_id, "password": first}),
             )
         },
     };

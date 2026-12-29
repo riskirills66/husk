@@ -1685,11 +1685,10 @@ impl ServiceCore {
             );
         }
         match self.instances[index].record.state {
-            InstanceState::Locked => Response::error(
-                request.id,
-                ErrorCode::LockRequired,
-                "the sandbox is locked; unlock it to switch",
-            ),
+            InstanceState::Locked => match self.restore_locked_instance(index) {
+                Ok(()) => Response::ok(request.id, json!({"ok": true})),
+                Err(error) => Self::error_response(request.id, error),
+            },
             InstanceState::Running => {
                 let session_id = self.instances[index].record.session_id;
                 let desktop_name = self.instances[index].record.desktop_name.clone();
@@ -1893,6 +1892,72 @@ impl ServiceCore {
             let _ = profile_id;
         }
         false
+    }
+
+    /// Switches back to a Locked instance's desktop without re-authentication (maximize/restore).
+    fn restore_locked_instance(&mut self, index: usize) -> Result<(), ServiceError> {
+        let record = self.instances[index].record.clone();
+        if record.state != InstanceState::Locked {
+            return Ok(());
+        }
+        if record.launch_mode != crate::model::LaunchMode::Isolated {
+            return Err(ServiceError::invalid(
+                "only isolated sandboxes can be restored",
+            ));
+        }
+        self.send_session_command(
+            record.session_id,
+            "switch_desktop",
+            json!({"name": record.desktop_name}),
+        )?;
+        self.instances[index].record.state = InstanceState::Running;
+        self.applock.remove(&record.profile_id);
+        self.save_instances()?;
+        let event = applock::unlock_audit_event(
+            &self.owner_sid,
+            &record.profile_id,
+            record.session_id,
+            record.pid,
+            "ok",
+        );
+        let _ = self.record_audit(event);
+        self.broadcast_event(
+            crate::ipc::EVENT_LOCK_CHANGED,
+            applock::lock_changed_payload(&record.profile_id, applock::LockState::Unlocked),
+        );
+        Ok(())
+    }
+
+    /// Leaves an isolated sandbox running on its desktop and returns to the normal desktop.
+    pub fn minimize_instance(&mut self, session_id: u32, profile_id: Option<&str>) -> bool {
+        let target = profile_id
+            .and_then(|profile_id| {
+                self.instances.iter().position(|instance| {
+                    instance.record.profile_id == profile_id
+                        && instance.record.session_id == session_id
+                        && instance.record.launch_mode.is_isolated()
+                        && matches!(
+                            instance.record.state,
+                            InstanceState::Running | InstanceState::Locked
+                        )
+                })
+            })
+            .or_else(|| {
+                self.instances.iter().position(|instance| {
+                    instance.record.session_id == session_id
+                        && instance.record.launch_mode.is_isolated()
+                        && matches!(
+                            instance.record.state,
+                            InstanceState::Running | InstanceState::Locked
+                        )
+                })
+            });
+        let Some(index) = target else {
+            return false;
+        };
+        let session_id = self.instances[index].record.session_id;
+        self.send_session_command(session_id, "switch_default", json!({}))
+            .is_ok()
     }
 
     fn mark_restart_required(&mut self, profile_id: &str) -> Result<(), ServiceError> {
@@ -2136,10 +2201,23 @@ impl ServiceCore {
         {
             match existing.record.state {
                 InstanceState::Locked => {
-                    return Response::error(
+                    let Some(index) = self
+                        .instances
+                        .iter()
+                        .position(|instance| instance.record.profile_id == profile_id)
+                    else {
+                        return Response::error(
+                            request.id,
+                            ErrorCode::NotFound,
+                            "no running sandbox for profile",
+                        );
+                    };
+                    if let Err(error) = self.restore_locked_instance(index) {
+                        return Self::error_response(request.id, error);
+                    }
+                    return Response::ok(
                         request.id,
-                        ErrorCode::LockRequired,
-                        "the sandbox is locked; unlock it to switch",
+                        json!({"instance": self.instances[index].record}),
                     );
                 }
                 InstanceState::Running => {
@@ -3144,7 +3222,7 @@ fn session_reader_loop(
                 let method = request.method.clone();
                 if matches!(
                     method.as_str(),
-                    "hotkey_lock" | "hotkey_home" | "bar_terminate"
+                    "hotkey_lock" | "hotkey_home" | "bar_terminate" | "minimize"
                 ) {
                     let profile_id = request
                         .params
@@ -3165,6 +3243,9 @@ fn session_reader_loop(
                                 }
                                 "bar_terminate" => {
                                     guard.bar_terminate(session_id, profile_id.as_deref());
+                                }
+                                "minimize" => {
+                                    guard.minimize_instance(session_id, profile_id.as_deref());
                                 }
                                 _ => {}
                             }

@@ -926,31 +926,6 @@ pub fn secure_store_directories(store: &Store) -> Result<(), SandboxError> {
 
 // ---------- AppContainer profile and sandbox preparation ----------
 
-struct ImpersonationGuard;
-
-impl ImpersonationGuard {
-    fn impersonate(token: windows_sys::Win32::Foundation::HANDLE) -> Result<Self, SandboxError> {
-        use windows_sys::Win32::Security::ImpersonateLoggedOnUser;
-        // SAFETY: token is an open primary/impersonation token for the identity.
-        if unsafe { ImpersonateLoggedOnUser(token) } == 0 {
-            return Err(SandboxError::policy(format!(
-                "cannot impersonate the selected identity: {}",
-                io::Error::last_os_error()
-            )));
-        }
-        Ok(Self)
-    }
-}
-
-impl Drop for ImpersonationGuard {
-    fn drop(&mut self) {
-        // SAFETY: reverts the impersonation started by ImpersonationGuard::impersonate.
-        unsafe {
-            windows_sys::Win32::Security::RevertToSelf();
-        }
-    }
-}
-
 pub(crate) fn sid_to_string_for_check(
     sid: windows_sys::Win32::Security::PSID,
 ) -> Result<String, crate::launcher::LaunchError> {
@@ -1052,15 +1027,18 @@ pub(crate) fn capability_sids(
     Ok(sids)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppContainerProfile {
     pub name: String,
     pub package_sid: String,
     pub folder: PathBuf,
 }
 
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub fn ensure_appcontainer_profile(
-    identity_token: windows_sys::Win32::Foundation::HANDLE,
+pub const APPCONTAINER_HELPER_FLAG: &str = "--appcontainer-helper";
+
+/// Creates or derives the AppContainer profile for the current user. The caller must already be
+/// running under the selected identity (or be that user); this is the helper-process entry point.
+pub fn create_appcontainer_profile_current_user(
     profile_guid: &str,
     capabilities: &[String],
 ) -> Result<AppContainerProfile, SandboxError> {
@@ -1072,7 +1050,6 @@ pub fn ensure_appcontainer_profile(
     use windows_sys::Win32::Security::{FreeSid, PSID, SID_AND_ATTRIBUTES};
     use windows_sys::Win32::System::Com::CoTaskMemFree;
 
-    let _guard = ImpersonationGuard::impersonate(identity_token)?;
     let name = appcontainer_profile_name(profile_guid);
     let name_wide = crate::wide(&name);
     let display_wide = crate::wide(&name);
@@ -1125,7 +1102,6 @@ pub fn ensure_appcontainer_profile(
         }
     }
     let package_sid = sid_to_string(sid)?;
-    // Free the SID returned by CreateAppContainerProfile / Derive.
     // SAFETY: sid was allocated by the AppContainer profile APIs.
     unsafe {
         FreeSid(sid);
@@ -1155,6 +1131,209 @@ pub fn ensure_appcontainer_profile(
         name,
         package_sid,
         folder: PathBuf::from(folder_text),
+    })
+}
+
+/// Creates the AppContainer profile in a helper process running as the selected identity. Creating
+/// it from the LocalSystem service under impersonation fails firewall registration with
+/// E_ACCESSDENIED; running the helper as the user avoids the cross-user impersonation path.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn ensure_appcontainer_profile(
+    identity_token: windows_sys::Win32::Foundation::HANDLE,
+    profile_guid: &str,
+    capabilities: &[String],
+) -> Result<AppContainerProfile, SandboxError> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_READ, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Environment::DestroyEnvironmentBlock;
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetExitCodeProcess,
+        STARTF_USESTDHANDLES, STARTUPINFOW, WaitForSingleObject,
+    };
+
+    let helper = std::env::current_exe().map_err(|error| {
+        SandboxError::internal(format!(
+            "cannot locate AppContainer helper executable: {error}"
+        ))
+    })?;
+    let capability_args = capabilities
+        .iter()
+        .map(|capability| format!("\"{}\"", capability.replace('"', "")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let command_line = format!(
+        "\"{}\" {} \"{}\" {}",
+        helper.display(),
+        APPCONTAINER_HELPER_FLAG,
+        profile_guid.replace('"', ""),
+        capability_args
+    );
+    let mut command_wide = crate::wide(command_line.trim_end());
+
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+    let mut read_handle = INVALID_HANDLE_VALUE;
+    let mut write_handle = INVALID_HANDLE_VALUE;
+    // SAFETY: attributes are valid and both handles are out pointers.
+    if unsafe { CreatePipe(&mut read_handle, &mut write_handle, &attributes, 0) } == 0 {
+        return Err(SandboxError::internal(format!(
+            "cannot create AppContainer helper pipe: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    // Keep the read end inside the service; the helper only inherits the write end.
+    // SAFETY: read_handle was returned by CreatePipe.
+    unsafe {
+        SetHandleInformation(read_handle, HANDLE_FLAG_INHERIT, 0);
+    }
+    let nul_wide = crate::wide("NUL");
+    // SAFETY: NUL path is NUL-terminated; attributes allow the child to inherit stdin.
+    let nul = unsafe {
+        CreateFileW(
+            nul_wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &attributes,
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if nul == INVALID_HANDLE_VALUE {
+        // SAFETY: pipe handles were created above.
+        unsafe {
+            CloseHandle(read_handle);
+            CloseHandle(write_handle);
+        }
+        return Err(SandboxError::internal(format!(
+            "cannot open NUL for AppContainer helper: {}",
+            io::Error::last_os_error()
+        )));
+    }
+
+    let environment_block = match crate::launcher::token_environment_block(identity_token) {
+        Ok(block) => block,
+        Err(error) => {
+            // SAFETY: pipe/NUL handles were created above.
+            unsafe {
+                CloseHandle(read_handle);
+                CloseHandle(write_handle);
+                CloseHandle(nul);
+            }
+            return Err(SandboxError::internal(format!(
+                "cannot build identity environment for AppContainer helper: {}",
+                error.message
+            )));
+        }
+    };
+    let desktop = crate::wide(r"WinSta0\Default");
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = nul;
+    startup.hStdOutput = write_handle;
+    startup.hStdError = write_handle;
+    startup.lpDesktop = desktop.as_ptr() as *mut u16;
+    let mut process_info: windows_sys::Win32::System::Threading::PROCESS_INFORMATION =
+        unsafe { std::mem::zeroed() };
+    // SAFETY: token, command line, environment, and startup struct are valid for the call.
+    let created = unsafe {
+        CreateProcessAsUserW(
+            identity_token,
+            std::ptr::null(),
+            command_wide.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            environment_block,
+            std::ptr::null(),
+            &startup,
+            &mut process_info,
+        )
+    };
+    let creation_error = io::Error::last_os_error();
+    // SAFETY: resources were created above.
+    unsafe {
+        DestroyEnvironmentBlock(environment_block);
+        CloseHandle(write_handle);
+        CloseHandle(nul);
+    }
+    if created == 0 {
+        // SAFETY: read handle was created above.
+        unsafe {
+            CloseHandle(read_handle);
+        }
+        return Err(SandboxError::policy(format!(
+            "cannot start AppContainer helper as selected identity: {creation_error}"
+        )));
+    }
+    // SAFETY: process/thread handles were returned by CreateProcessAsUserW.
+    unsafe {
+        CloseHandle(process_info.hThread);
+    }
+    let wait_result = unsafe { WaitForSingleObject(process_info.hProcess, 30_000) };
+    if wait_result != 0 {
+        // SAFETY: process handle is open; terminate a stuck helper before giving up.
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(process_info.hProcess, 1);
+            CloseHandle(process_info.hProcess);
+            CloseHandle(read_handle);
+        }
+        return Err(SandboxError::policy(
+            "AppContainer helper did not finish in time",
+        ));
+    }
+    let mut exit_code: u32 = 0;
+    // SAFETY: process handle is open.
+    unsafe {
+        GetExitCodeProcess(process_info.hProcess, &mut exit_code);
+        CloseHandle(process_info.hProcess);
+    }
+    let mut output = Vec::new();
+    let mut buffer = [0u8; 1024];
+    loop {
+        let mut read = 0u32;
+        // SAFETY: read_handle and buffer are valid for the call.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::ReadFile(
+                read_handle,
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || read == 0 {
+            break;
+        }
+        output.extend_from_slice(&buffer[..read as usize]);
+    }
+    // SAFETY: read_handle was created above.
+    unsafe {
+        CloseHandle(read_handle);
+    }
+    let text = String::from_utf8_lossy(&output).trim().to_string();
+    if exit_code != 0 {
+        return Err(SandboxError::policy(if text.is_empty() {
+            format!("AppContainer helper exited with status {exit_code}")
+        } else {
+            format!("AppContainer helper failed: {text}")
+        }));
+    }
+    serde_json::from_str::<AppContainerProfile>(&text).map_err(|error| {
+        SandboxError::internal(format!(
+            "AppContainer helper returned invalid data ({error}): {text}"
+        ))
     })
 }
 

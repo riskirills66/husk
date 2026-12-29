@@ -2061,10 +2061,46 @@ impl ServiceCore {
                 );
             }
         }
-        let profile = match self.config.find_profile(profile_id).cloned() {
-            Some(profile) => profile,
-            None => return Response::error(request.id, ErrorCode::NotFound, "profile not found"),
+        let Some(profile_index) = self
+            .config
+            .profiles
+            .iter()
+            .position(|profile| profile.id == profile_id)
+        else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
         };
+        let mut profile = self.config.profiles[profile_index].clone();
+        if profile.is_isolated() {
+            let profile_guid = crate::sandbox::normalize_profile_guid(&profile);
+            let has_metadata =
+                match crate::sandbox::read_sandbox_metadata(&self.store, &profile_guid) {
+                    Ok(metadata) => metadata.is_some(),
+                    Err(_) => true,
+                };
+            if !has_metadata {
+                // A previous first provision may have failed before metadata was written,
+                // leaving an unusable AppContainer name. Assign fresh per-sandbox storage so the
+                // next launch can recover without requiring the user to re-add the profile.
+                let previous_guid = profile.sandbox_guid.clone();
+                let Ok(guid) = new_guid() else {
+                    return Response::error(
+                        request.id,
+                        ErrorCode::Internal,
+                        "cannot allocate sandbox storage",
+                    );
+                };
+                profile.sandbox_guid = Some(guid);
+                self.config.profiles[profile_index].sandbox_guid = profile.sandbox_guid.clone();
+                if let Err(error) = self.store.save_config(&self.config) {
+                    self.config.profiles[profile_index].sandbox_guid = previous_guid;
+                    return Response::error(
+                        request.id,
+                        ErrorCode::Internal,
+                        format!("cannot persist sandbox storage: {error}"),
+                    );
+                }
+            }
+        }
         if profile.cleanup_required {
             return Response::error(
                 request.id,
@@ -2620,7 +2656,12 @@ impl ServiceCore {
                 Ok(())
             }
             CleanupStep::DeleteAppContainerProfile => {
-                sandbox::delete_appcontainer_profile(&profile_guid).map_err(|error| error.message)
+                if metadata.is_some() {
+                    sandbox::delete_appcontainer_profile(&profile_guid)
+                        .map_err(|error| error.message)
+                } else {
+                    Ok(())
+                }
             }
             CleanupStep::DeleteDedicatedUserProfile => {
                 crate::identity::delete_dedicated_profile(&profile).map_err(|error| error.message)
@@ -3696,6 +3737,21 @@ mod scm {
 pub fn huskd_main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some(crate::sandbox::APPCONTAINER_HELPER_FLAG) => {
+            let Some(profile_guid) = args.get(1) else {
+                return Err("AppContainer helper requires a profile GUID".to_string());
+            };
+            let capabilities = args.iter().skip(2).cloned().collect::<Vec<_>>();
+            let profile = crate::sandbox::create_appcontainer_profile_current_user(
+                profile_guid,
+                &capabilities,
+            )
+            .map_err(|error| error.to_string())?;
+            let json = serde_json::to_string(&profile)
+                .map_err(|error| format!("cannot encode AppContainer helper result: {error}"))?;
+            println!("{json}");
+            Ok(())
+        }
         Some("install") => {
             let mut owner: Option<String> = None;
             let mut index = 1;

@@ -905,6 +905,7 @@ impl ServiceCore {
             "lock" => self.handle_lock(connection_id, request),
             "unlock" => self.handle_unlock(connection_id, request, now_ms),
             "switch" => self.handle_switch(connection_id, request),
+            "minimize" => self.handle_minimize(connection_id, request),
             "vfs_list" => self.handle_vfs_list(connection_id, request, now_ms),
             "vfs_import" => self.handle_vfs_import(connection_id, request, now_ms),
             "vfs_delete" => self.handle_vfs_delete(connection_id, request, now_ms),
@@ -1657,6 +1658,36 @@ impl ServiceCore {
             applock::lock_changed_payload(profile_id, applock::LockState::Unlocked),
         );
         Response::ok(request.id, json!({"ok": true}))
+    }
+
+    fn handle_minimize(&mut self, connection_id: u64, request: &Request) -> Response {
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let Some(index) = self
+            .instances
+            .iter()
+            .position(|instance| instance.record.profile_id == profile_id)
+        else {
+            return Response::error(
+                request.id,
+                ErrorCode::NotFound,
+                "no running sandbox for profile",
+            );
+        };
+        if let Err(error) = self.require_instance_session(connection_id, &self.instances[index]) {
+            return Self::error_response(request.id, error);
+        }
+        let session_id = self.instances[index].record.session_id;
+        if self.minimize_instance(session_id, Some(profile_id)) {
+            Response::ok(request.id, json!({"ok": true}))
+        } else {
+            Response::error(
+                request.id,
+                ErrorCode::SessionUnavailable,
+                "cannot minimize the sandbox",
+            )
+        }
     }
 
     fn handle_switch(&mut self, connection_id: u64, request: &Request) -> Response {

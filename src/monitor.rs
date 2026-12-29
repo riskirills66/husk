@@ -735,6 +735,18 @@ pub fn start_process_monitor(core: Arc<Mutex<ServiceCore>>) {
                     let Some(process) = guard.processes.remove(&profile_id) else {
                         continue;
                     };
+                    let mut exit_code: u32 = 0;
+                    // SAFETY: process handle is open.
+                    unsafe {
+                        windows_sys::Win32::System::Threading::GetExitCodeProcess(
+                            process.process.raw(),
+                            &mut exit_code,
+                        );
+                    }
+                    crate::debug_log(&format!(
+                        "monitor: reaping stopped tree profile={} pid={} exit_code={exit_code}",
+                        profile_id, process.pid
+                    ));
                     let instance_cleanup = if let Some(pos) = guard
                         .instances
                         .iter()

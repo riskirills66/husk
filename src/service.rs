@@ -1798,6 +1798,9 @@ impl ServiceCore {
         let profile_id = instance.record.profile_id.clone();
         let session_id = instance.record.session_id;
         let pid = instance.record.pid;
+        crate::debug_log(&format!(
+            "applock: locking profile={profile_id} pid={pid} idle_ms={idle_ms:?}"
+        ));
         self.instances[index].record.state = InstanceState::Locked;
         self.save_instances()?;
         if let Some(machine) = self.applock.get_mut(&profile_id) {

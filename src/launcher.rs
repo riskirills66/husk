@@ -349,7 +349,8 @@ impl LaunchedProcess {
                 std::ptr::null_mut(),
             )
         };
-        ok != 0 && info.ActiveProcesses > 0
+        let job_has_processes = ok != 0 && info.ActiveProcesses > 0;
+        job_has_processes || self.is_running()
     }
 
     /// Closes top-level windows, waits up to the grace period, then terminates the job tree.

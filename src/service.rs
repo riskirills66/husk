@@ -2676,12 +2676,7 @@ impl ServiceCore {
         }
     }
 
-    fn handle_vfs_write(
-        &mut self,
-        connection_id: u64,
-        request: &Request,
-        now_ms: u64,
-    ) -> Response {
+    fn handle_vfs_write(&mut self, connection_id: u64, request: &Request, now_ms: u64) -> Response {
         if let Err(error) = self.grants.check(connection_id, now_ms) {
             return Self::error_response(request.id, error);
         }
@@ -4179,14 +4174,20 @@ mod tests {
         fs::write(root.join("config.txt"), content).unwrap();
         let metadata = sandbox::SandboxMetadata {
             schema_version: 1,
-            appcontainer_name: sandbox::appcontainer_profile_name(&sandbox::normalize_profile_guid(profile)),
+            appcontainer_name: sandbox::appcontainer_profile_name(
+                &sandbox::normalize_profile_guid(profile),
+            ),
             package_sid: "S-1-15-2-1".into(),
             package_root: root.to_string_lossy().into_owned(),
             granted_paths: vec![],
             executable_grants: vec![],
         };
-        sandbox::write_sandbox_metadata(store, &sandbox::normalize_profile_guid(profile), &metadata)
-            .unwrap();
+        sandbox::write_sandbox_metadata(
+            store,
+            &sandbox::normalize_profile_guid(profile),
+            &metadata,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -4507,11 +4508,7 @@ mod tests {
 
         // Without a management grant every VFS method is refused and nothing changes.
         for (id, method, params) in [
-            (
-                1,
-                "vfs_list",
-                json!({"profile_id": "existing", "path": ""}),
-            ),
+            (1, "vfs_list", json!({"profile_id": "existing", "path": ""})),
             (
                 2,
                 "vfs_read",
@@ -4592,10 +4589,7 @@ mod tests {
             );
             assert!(response.ok, "write {profile_id}");
             assert_eq!(response.result.unwrap()["ok"], true);
-            assert_eq!(
-                fs::read_to_string(root.join("config.txt")).unwrap(),
-                edited
-            );
+            assert_eq!(fs::read_to_string(root.join("config.txt")).unwrap(), edited);
         }
 
         // Uninitialized storage reports the launch guidance and creates nothing.

@@ -14,18 +14,18 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON,
-    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE,
-    CBS_DROPDOWNLIST, CW_USEDEFAULT, CreateMenu, CreatePopupMenu, CreateWindowExW, DestroyWindow,
-    DispatchMessageW, DrawMenuBar, EN_CHANGE, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD,
-    ES_WANTRETURN, EnableMenuItem, GetMenu, GetMessageW, GetSubMenu, IDYES, IsDialogMessageW,
-    KillTimer, LB_ADDSTRING, LB_RESETCONTENT, LBS_NOINTEGRALHEIGHT, MB_ICONERROR, MB_ICONWARNING,
-    MB_OK, MB_YESNO, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MessageBoxW, PostQuitMessage, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetMenu, SetTimer, SetWindowPos, TranslateMessage, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_DPICHANGED, WM_SIZE, WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_GROUP, WS_OVERLAPPEDWINDOW,
-    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    AdjustWindowRectEx, AppendMenuW, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX,
+    BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
+    CBN_SELCHANGE, CBS_DROPDOWNLIST, CW_USEDEFAULT, CreateMenu, CreatePopupMenu, CreateWindowExW,
+    DestroyWindow, DispatchMessageW, DrawMenuBar, EN_CHANGE, ES_AUTOVSCROLL, ES_MULTILINE,
+    ES_PASSWORD, ES_WANTRETURN, EnableMenuItem, GetMenu, GetMessageW, GetSubMenu, IDYES,
+    IsDialogMessageW, KillTimer, LB_ADDSTRING, LB_RESETCONTENT, LBS_NOINTEGRALHEIGHT, MB_ICONERROR,
+    MB_ICONWARNING, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MessageBoxW, PostQuitMessage, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageW, SetMenu, SetTimer, SetWindowPos, TranslateMessage, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_SIZE, WM_TIMER, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_GROUP,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::applock::{self, LockScreenSelection, LockedSandbox};
@@ -1050,23 +1050,36 @@ fn create_dialog(
     height: i32,
     background: i32,
 ) -> Result<HWND, String> {
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+    let ex_style = WS_EX_DLGMODALFRAME;
+    let mut window_rect = RECT {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+    // SAFETY: style/ex_style are valid window styles and window_rect is a live RECT.
+    unsafe {
+        AdjustWindowRectEx(&mut window_rect, style, 0, ex_style);
+    }
+    let outer_width = window_rect.right - window_rect.left;
+    let outer_height = window_rect.bottom - window_rect.top;
     let parent_rect = win::window_rect(parent);
-    let x = parent_rect.left + ((parent_rect.right - parent_rect.left) - width).max(0) / 2;
-    let y = parent_rect.top + ((parent_rect.bottom - parent_rect.top) - height).max(0) / 2;
+    let x = parent_rect.left + ((parent_rect.right - parent_rect.left) - outer_width).max(0) / 2;
+    let y = parent_rect.top + ((parent_rect.bottom - parent_rect.top) - outer_height).max(0) / 2;
     let class_wide = crate::wide(class);
     let title_wide = crate::wide(title);
-    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
     // SAFETY: class is registered; title is a valid UTF-16 string.
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
+            ex_style,
             class_wide.as_ptr(),
             title_wide.as_ptr(),
             style,
             x.max(0),
             y.max(0),
-            width,
-            height,
+            outer_width,
+            outer_height,
             parent,
             std::ptr::null_mut(),
             win::module_handle(),

@@ -141,8 +141,10 @@
   Added `overlapped_pipe_allows_concurrent_read_and_write`.
 - `d1c16de`: replaced the two bottom button rows with an Alt-accessible **Applications** / **Sandbox**
   native menu bar; menu items reuse the same gated commands and enable/disable rules.
-- `bash scripts/check_gate.sh` → `all checks passed` (86 unit tests, 9 ignored acceptance tests,
-  30 loop tests). Installer clippy and shortcut test passed; debug UI menu enumeration confirmed
-  both menus and a responsive window.
+ - `bash scripts/check_gate.sh` → `all checks passed` (86 unit tests, 9 ignored acceptance tests,
+   30 loop tests). Installer clippy and shortcut test passed; debug UI menu enumeration confirmed
+   both menus and a responsive window.
+- Dialog windows now convert requested client dimensions through `AdjustWindowRectEx`, keeping the
+  password and management dialog buttons inside the visible frame.
 - Skipped: elevated acceptance rerun and Windows UI smoke after installing the rebuilt
   `target/release/HuskSetup.exe`; the installer still needs the user's UAC approval.

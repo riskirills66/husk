@@ -1,0 +1,6 @@
+- [ ] make it updates without downtime
+- [ ] make it has similar UI to revo uninstaller
+- [ ] if possible, make the vfs are files like virtual machines disk(each for dedicated sandbox and one for shared)
+- [ ] if possible, make this into server with OpenAPI SwaggerUI user interface. And make each container display is remoteable through video/keyboard/mouse inputs with clipboards
+- [ ] embed https://github.com/derceg/explorerplusplus to have vfs browse better, if possible
+- [ ] make the container backup and restore able so it has same identity, vfs, etc.

@@ -490,11 +490,12 @@ pub(crate) mod win {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetClientRect,
-        GetDlgItem, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-        GetWindowTextW, IDC_ARROW, IsDialogMessageW, IsWindow, LoadCursorW, MSG, MoveWindow,
-        RegisterClassExW, SW_SHOW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
-        WM_CTLCOLORSTATIC, WNDCLASSEXW, WNDPROC,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GW_OWNER, GWLP_USERDATA,
+        GetClientRect, GetDlgItem, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
+        GetWindowTextLengthW, GetWindowTextW, IDC_ARROW, IsDialogMessageW, IsIconic, IsWindow,
+        LoadCursorW, MSG, MoveWindow, RegisterClassExW, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WM_CTLCOLORSTATIC,
+        WNDCLASSEXW, WNDPROC,
     };
 
     pub fn hwnd_from_id(parent: HWND, id: i32) -> HWND {

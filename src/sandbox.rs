@@ -1246,6 +1246,583 @@ pub fn revoke_permitted_read_grant(
     package_result.and(identity_result)
 }
 
+fn windows_directory() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+fn file_allows_appcontainer_read(path: &Path) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, PSECURITY_DESCRIPTOR, PSID,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
+    use windows_sys::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+    let wide_path = crate::wide(&path.to_string_lossy());
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: wide_path is NUL-terminated and out pointers are valid.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return false;
+    }
+    let mut allowed_sid: PSID = std::ptr::null_mut();
+    let mut restricted_sid: PSID = std::ptr::null_mut();
+    let allowed_wide = crate::wide("S-1-15-2-1");
+    let restricted_wide = crate::wide("S-1-15-2-2");
+    // SAFETY: SID strings are NUL-terminated and out pointers are valid.
+    let converted = unsafe {
+        ConvertStringSidToSidW(allowed_wide.as_ptr(), &mut allowed_sid) != 0
+            && ConvertStringSidToSidW(restricted_wide.as_ptr(), &mut restricted_sid) != 0
+    };
+    let mut provides = false;
+    if converted && !dacl.is_null() {
+        // SAFETY: zeroed ACL_SIZE_INFORMATION is valid output memory.
+        let mut info = unsafe { std::mem::zeroed::<ACL_SIZE_INFORMATION>() };
+        // SAFETY: dacl is valid and info is an out pointer.
+        let ok = unsafe {
+            GetAclInformation(
+                dacl,
+                &mut info as *mut ACL_SIZE_INFORMATION as *mut core::ffi::c_void,
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        };
+        if ok != 0 {
+            for index in 0..info.AceCount {
+                let mut ace_pointer: *mut core::ffi::c_void = std::ptr::null_mut();
+                // SAFETY: dacl is valid and ace_pointer is an out pointer.
+                if unsafe { GetAce(dacl, index, &mut ace_pointer) } == 0 {
+                    continue;
+                }
+                // SAFETY: GetAce returned a valid ACE pointer.
+                let ace = unsafe { &*(ace_pointer as *const ACCESS_ALLOWED_ACE) };
+                if u32::from(ace.Header.AceType) != ACCESS_ALLOWED_ACE_TYPE {
+                    continue;
+                }
+                // SAFETY: SidStart begins the ACE's SID.
+                let ace_sid = &ace.SidStart as *const u32 as PSID;
+                // SAFETY: both are valid SIDs.
+                let matched = unsafe {
+                    EqualSid(ace_sid, allowed_sid) != 0 || EqualSid(ace_sid, restricted_sid) != 0
+                };
+                if matched
+                    && (ace.Mask & FILE_GENERIC_READ) == FILE_GENERIC_READ
+                    && (ace.Mask & FILE_GENERIC_EXECUTE) == FILE_GENERIC_EXECUTE
+                {
+                    provides = true;
+                    break;
+                }
+            }
+        }
+    }
+    // SAFETY: allocations came from Win32 LocalAlloc APIs.
+    unsafe {
+        if !allowed_sid.is_null() {
+            LocalFree(allowed_sid);
+        }
+        if !restricted_sid.is_null() {
+            LocalFree(restricted_sid);
+        }
+        LocalFree(descriptor);
+    }
+    provides
+}
+
+#[derive(Debug, Default)]
+struct PeInfo {
+    machine: u16,
+    requires_32bit: bool,
+    clr_version: Option<String>,
+    imports: Vec<String>,
+}
+
+fn pe_read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(
+        bytes.get(offset..offset + 2)?.try_into().ok()?,
+    ))
+}
+
+fn pe_read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        bytes.get(offset..offset + 4)?.try_into().ok()?,
+    ))
+}
+
+fn read_file_at(file: &mut fs::File, offset: u64, buffer: &mut [u8]) -> Option<()> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    file.read_exact(buffer).ok()?;
+    Some(())
+}
+
+fn parse_pe_info(path: &Path) -> Option<PeInfo> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut dos = [0u8; 64];
+    read_file_at(&mut file, 0, &mut dos)?;
+    if &dos[..2] != b"MZ" {
+        return None;
+    }
+    let pe_offset = pe_read_u32(&dos, 0x3c)? as u64;
+    let mut coff = [0u8; 24];
+    read_file_at(&mut file, pe_offset, &mut coff)?;
+    if &coff[..4] != b"PE\0\0" {
+        return None;
+    }
+    let machine = pe_read_u16(&coff, 4)?;
+    let section_count = pe_read_u16(&coff, 6)? as usize;
+    let optional_size = pe_read_u16(&coff, 20)? as usize;
+    let mut optional = vec![0u8; optional_size];
+    read_file_at(&mut file, pe_offset + 24, &mut optional)?;
+    let magic = pe_read_u16(&optional, 0)?;
+    let (rva_count, directory_offset) = match magic {
+        0x10b => (pe_read_u32(&optional, 92)?, 96usize),
+        0x20b => (pe_read_u32(&optional, 108)?, 112usize),
+        _ => return None,
+    };
+    let clr_rva = if rva_count > 14 {
+        pe_read_u32(&optional, directory_offset + 14 * 8).unwrap_or(0)
+    } else {
+        0
+    };
+    let import_rva = if rva_count > 1 {
+        pe_read_u32(&optional, directory_offset + 8).unwrap_or(0)
+    } else {
+        0
+    };
+    let sections_offset = pe_offset + 24 + optional_size as u64;
+    let mut sections = Vec::with_capacity(section_count);
+    for index in 0..section_count {
+        let mut header = [0u8; 40];
+        read_file_at(&mut file, sections_offset + index as u64 * 40, &mut header)?;
+        let virtual_size = pe_read_u32(&header, 8)?;
+        let virtual_address = pe_read_u32(&header, 12)?;
+        let raw_size = pe_read_u32(&header, 16)?;
+        let raw_pointer = pe_read_u32(&header, 20)?;
+        sections.push((virtual_address, virtual_size.max(raw_size), raw_pointer));
+    }
+    let rva_to_offset = |rva: u32| -> Option<u64> {
+        for (virtual_address, span, raw_pointer) in &sections {
+            let Some(delta) = rva.checked_sub(*virtual_address) else {
+                continue;
+            };
+            if delta < *span {
+                return u64::from(*raw_pointer).checked_add(u64::from(delta));
+            }
+        }
+        None
+    };
+    let mut info = PeInfo {
+        machine,
+        ..Default::default()
+    };
+    if clr_rva != 0 {
+        let cor_offset = rva_to_offset(clr_rva)?;
+        let mut cor = [0u8; 72];
+        read_file_at(&mut file, cor_offset, &mut cor)?;
+        info.requires_32bit = pe_read_u32(&cor, 16)? & 0x2 != 0;
+        let metadata_rva = pe_read_u32(&cor, 8)?;
+        if metadata_rva != 0 {
+            let metadata_offset = rva_to_offset(metadata_rva)?;
+            let mut metadata = [0u8; 16];
+            read_file_at(&mut file, metadata_offset, &mut metadata)?;
+            if pe_read_u32(&metadata, 0)? == 0x424a_5342 {
+                let version_length = pe_read_u32(&metadata, 12)? as usize;
+                if version_length > 0 && version_length <= 256 {
+                    let mut version_bytes = vec![0u8; version_length];
+                    read_file_at(&mut file, metadata_offset + 16, &mut version_bytes)?;
+                    let version = String::from_utf8_lossy(&version_bytes);
+                    info.clr_version = Some(version.trim_end_matches('\0').to_string());
+                }
+            }
+        }
+    }
+    if import_rva != 0
+        && let Some(mut descriptor_offset) = rva_to_offset(import_rva)
+    {
+        for _ in 0..4096 {
+            let mut descriptor = [0u8; 20];
+            if read_file_at(&mut file, descriptor_offset, &mut descriptor).is_none() {
+                break;
+            }
+            if descriptor.iter().all(|byte| *byte == 0) {
+                break;
+            }
+            let name_rva = pe_read_u32(&descriptor, 12).unwrap_or(0);
+            if name_rva != 0
+                && let Some(name_offset) = rva_to_offset(name_rva)
+            {
+                let mut name = [0u8; 256];
+                if read_file_at(&mut file, name_offset, &mut name).is_some() {
+                    let end = name
+                        .iter()
+                        .position(|byte| *byte == 0)
+                        .unwrap_or(name.len());
+                    if end > 0 {
+                        info.imports
+                            .push(String::from_utf8_lossy(&name[..end]).to_string());
+                    }
+                }
+            }
+            descriptor_offset += 20;
+        }
+    }
+    Some(info)
+}
+
+fn collect_protected_runtime_dlls(directory: &Path, output: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_protected_runtime_dlls(&path, output);
+            continue;
+        }
+        if !metadata.is_file() {
+            continue;
+        }
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("");
+        if !extension.eq_ignore_ascii_case("dll") && !extension.eq_ignore_ascii_case("exe") {
+            continue;
+        }
+        if !file_allows_appcontainer_read(&path) {
+            output.push(path.to_string_lossy().into_owned());
+        }
+    }
+}
+
+/// Returns runtime DLLs the sandboxed process would not be allowed to read from their
+/// original Windows location. The result is used to preselect the profile's runtime DLL
+/// list; nothing on the host is modified.
+pub fn detect_protected_runtime_dlls(executable: &str) -> Vec<String> {
+    let path = Path::new(executable);
+    if !path.is_file() {
+        return Vec::new();
+    }
+    let Some(pe) = parse_pe_info(path) else {
+        return Vec::new();
+    };
+    let windows = windows_directory();
+    let mut protected = Vec::new();
+    if let Some(version) = &pe.clr_version {
+        let framework = if cfg!(target_pointer_width = "64") && !pe.requires_32bit {
+            "Framework64"
+        } else {
+            "Framework"
+        };
+        let runtime_directory = windows.join("Microsoft.NET").join(framework).join(version);
+        if runtime_directory.is_dir() {
+            collect_protected_runtime_dlls(&runtime_directory, &mut protected);
+        }
+    }
+    let system_directory = if pe.machine == 0x14c {
+        windows.join("SysWOW64")
+    } else {
+        windows.join("System32")
+    };
+    for name in &pe.imports {
+        let candidate = system_directory.join(name);
+        if candidate.is_file() && !file_allows_appcontainer_read(&candidate) {
+            protected.push(candidate.to_string_lossy().into_owned());
+        }
+    }
+    protected.sort();
+    protected.dedup();
+    protected
+}
+
+fn copy_file_for_staging(source: &Path, destination: &Path) -> Result<(), SandboxError> {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            SandboxError::internal(format!("cannot create runtime staging directory: {error}"))
+        })?;
+    }
+    let mut input = fs::File::open(source).map_err(|error| {
+        SandboxError::invalid(format!(
+            "cannot read runtime DLL {}: {error}",
+            source.display()
+        ))
+    })?;
+    let mut output = fs::File::create(destination).map_err(|error| {
+        SandboxError::internal(format!(
+            "cannot create staged runtime DLL {}: {error}",
+            destination.display()
+        ))
+    })?;
+    io::copy(&mut input, &mut output)
+        .map_err(|error| SandboxError::internal(format!("cannot copy runtime DLL: {error}")))?;
+    Ok(())
+}
+
+pub fn validate_runtime_dlls(paths: &[String]) -> Result<(), SandboxError> {
+    for path in paths {
+        let trimmed = path.trim();
+        validate_permitted_path(trimmed, &[])?;
+        let metadata = fs::symlink_metadata(Path::new(trimmed)).map_err(|error| {
+            SandboxError::invalid(format!("runtime DLL does not exist: {trimmed}: {error}"))
+        })?;
+        if !metadata.is_file() {
+            return Err(SandboxError::invalid(format!(
+                "runtime DLL must be a regular file: {trimmed}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn copy_application_entries(source: &Path, destination: &Path) -> Result<(), SandboxError> {
+    use std::os::windows::fs::MetadataExt;
+    let entries = fs::read_dir(source).map_err(|error| {
+        SandboxError::invalid(format!(
+            "cannot list application directory {}: {error}",
+            source.display()
+        ))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            SandboxError::invalid(format!(
+                "cannot read application directory {}: {error}",
+                source.display()
+            ))
+        })?;
+        let source_path = entry.path();
+        let metadata = fs::symlink_metadata(&source_path).map_err(|error| {
+            SandboxError::invalid(format!(
+                "cannot inspect application file {}: {error}",
+                source_path.display()
+            ))
+        })?;
+        if metadata.file_type().is_symlink()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            continue;
+        }
+        let destination_path = destination.join(entry.file_name());
+        if metadata.is_dir() {
+            let blocked_by_file = destination_path.exists() && !destination_path.is_dir();
+            if is_reparse_path(&destination_path) || blocked_by_file {
+                return Err(SandboxError::internal(format!(
+                    "application staging path is not a directory: {}",
+                    destination_path.display()
+                )));
+            }
+            fs::create_dir_all(&destination_path).map_err(|error| {
+                SandboxError::internal(format!(
+                    "cannot create application staging directory {}: {error}",
+                    destination_path.display()
+                ))
+            })?;
+            copy_application_entries(&source_path, &destination_path)?;
+        } else if metadata.is_file() {
+            let should_copy = match fs::metadata(&destination_path) {
+                Ok(existing) if existing.is_file() => {
+                    match (metadata.modified(), existing.modified()) {
+                        (Ok(source_time), Ok(destination_time)) => source_time > destination_time,
+                        _ => true,
+                    }
+                }
+                Ok(_) => {
+                    return Err(SandboxError::internal(format!(
+                        "application staging path is not a file: {}",
+                        destination_path.display()
+                    )));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+                Err(_) => true,
+            };
+            if should_copy {
+                fs::copy(&source_path, &destination_path).map_err(|error| {
+                    SandboxError::internal(format!(
+                        "cannot copy application file {} into sandbox storage: {error}",
+                        source_path.display()
+                    ))
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copies the executable's directory into the sandbox `app` directory and returns the staged
+/// executable path. Existing sandbox files are preserved unless the host source is newer, so
+/// files written by the application survive restarts while host updates still propagate.
+pub fn stage_application_directory(
+    package_root: &Path,
+    executable: &str,
+) -> Result<String, SandboxError> {
+    let executable_path = Path::new(executable);
+    if !executable_path.is_absolute() {
+        return Err(SandboxError::invalid("executable path must be absolute"));
+    }
+    if !executable_path.is_file() {
+        return Err(SandboxError::invalid(format!(
+            "executable does not exist: {executable}"
+        )));
+    }
+    let source_dir = executable_path
+        .parent()
+        .ok_or_else(|| SandboxError::invalid("executable has no parent directory"))?;
+    if source_dir.parent().is_none() {
+        return Err(SandboxError::policy(
+            "application directory must not be a drive root",
+        ));
+    }
+    if is_reparse_path(source_dir) {
+        return Err(SandboxError::policy(
+            "application directory must not be a reparse point",
+        ));
+    }
+    let file_name = executable_path
+        .file_name()
+        .ok_or_else(|| SandboxError::invalid("executable has no file name"))?;
+    let app_dir = package_root.join("app");
+    if is_reparse_path(&app_dir) {
+        return Err(SandboxError::vfs_denied(
+            "application staging directory must not be a reparse point",
+        ));
+    }
+    fs::create_dir_all(&app_dir).map_err(|error| {
+        SandboxError::internal(format!(
+            "cannot create application staging directory {}: {error}",
+            app_dir.display()
+        ))
+    })?;
+    copy_application_entries(source_dir, &app_dir)?;
+    let staged = app_dir.join(file_name);
+    if !staged.is_file() {
+        return Err(SandboxError::internal(format!(
+            "staged executable is missing: {}",
+            staged.display()
+        )));
+    }
+    Ok(staged.to_string_lossy().into_owned())
+}
+
+pub struct RuntimeDllStaging {
+    pub map_file: Option<PathBuf>,
+}
+
+/// Copies selected protected runtime DLLs into sandbox storage and returns the shim redirect
+/// map. Unselected runtime files are never copied or linked.
+pub fn stage_runtime_dlls(
+    package_root: &Path,
+    runtime_dlls: &[String],
+) -> Result<RuntimeDllStaging, SandboxError> {
+    if runtime_dlls.is_empty() {
+        return Ok(RuntimeDllStaging { map_file: None });
+    }
+    validate_runtime_dlls(runtime_dlls)?;
+    let mut selected = Vec::new();
+    for path in runtime_dlls {
+        let canonical = canonical_path_string(Path::new(path.trim()));
+        if !selected
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&canonical))
+        {
+            selected.push(canonical);
+        }
+    }
+    let staging_root = package_root.join(".husk-runtime");
+    let dll_root = staging_root.join("dlls");
+    let mut map_entries: Vec<(String, PathBuf)> = Vec::new();
+    let mut names: HashSet<String> = HashSet::new();
+    for original in &selected {
+        let source = Path::new(original);
+        let file_name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "runtime.dll".to_string());
+        let mut name = file_name.clone();
+        let mut counter = 1u32;
+        while !names.insert(name.to_ascii_lowercase()) {
+            name = format!("{counter}-{file_name}");
+            counter += 1;
+        }
+        map_entries.push((original.clone(), dll_root.join(name)));
+    }
+    let mut manifest = String::new();
+    for (original, target) in &map_entries {
+        let metadata = fs::metadata(original).map_err(|error| {
+            SandboxError::invalid(format!("cannot read runtime DLL {original}: {error}"))
+        })?;
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let target_name = target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        manifest.push_str(&format!(
+            "dll|{original}|{}|{modified}|{target_name}\n",
+            metadata.len()
+        ));
+    }
+    let manifest_path = staging_root.join(".manifest");
+    let map_path = staging_root.join("dll-map.txt");
+    let needs_rebuild = fs::read_to_string(&manifest_path)
+        .map(|existing| existing != manifest)
+        .unwrap_or(true)
+        || !map_path.is_file()
+        || map_entries.iter().any(|(_, target)| !target.is_file());
+    if needs_rebuild {
+        if staging_root.exists() {
+            fs::remove_dir_all(&staging_root).map_err(|error| {
+                SandboxError::internal(format!("cannot reset runtime staging: {error}"))
+            })?;
+        }
+        fs::create_dir_all(&dll_root).map_err(|error| {
+            SandboxError::internal(format!("cannot create runtime staging: {error}"))
+        })?;
+        let mut map_text = String::new();
+        for (original, target) in &map_entries {
+            copy_file_for_staging(Path::new(original), target)?;
+            map_text.push_str(original);
+            map_text.push('|');
+            map_text.push_str(&target.to_string_lossy());
+            map_text.push('\n');
+        }
+        fs::write(&map_path, map_text).map_err(|error| {
+            SandboxError::internal(format!("cannot write runtime DLL map: {error}"))
+        })?;
+        fs::write(&manifest_path, &manifest).map_err(|error| {
+            SandboxError::internal(format!("cannot write runtime staging manifest: {error}"))
+        })?;
+    }
+    Ok(RuntimeDllStaging {
+        map_file: Some(map_path),
+    })
+}
+
 fn executable_ancestor_directories(executable_path: &Path) -> Vec<PathBuf> {
     let mut ancestors = Vec::new();
     let mut current = executable_path.parent().and_then(|parent| parent.parent());
@@ -2582,6 +3159,135 @@ mod tests {
         let error = validate_no_restricted_grants(&grants, &restricted).unwrap_err();
         assert_eq!(error.code, ErrorCode::PolicyFailed);
         validate_no_restricted_grants(&[allowed_text], &restricted).unwrap();
+    }
+
+    #[test]
+    fn application_staging_copies_directory_and_preserves_sandbox_changes() {
+        let temp = TempDir::new("application-stage");
+        let source = temp.0.join("source");
+        let package_root = temp.0.join("package");
+        fs::create_dir_all(source.join("sub")).unwrap();
+        fs::write(source.join("App.exe"), b"exe").unwrap();
+        fs::write(source.join("config.con"), b"host").unwrap();
+        fs::write(source.join("sub").join("lib.bin"), b"lib").unwrap();
+        let executable = source.join("App.exe");
+        let staged =
+            stage_application_directory(&package_root, &executable.to_string_lossy()).unwrap();
+        assert_eq!(Path::new(&staged), package_root.join("app").join("App.exe"));
+        assert_eq!(fs::read(&staged).unwrap(), b"exe");
+        assert_eq!(
+            fs::read(package_root.join("app").join("config.con")).unwrap(),
+            b"host"
+        );
+        assert_eq!(
+            fs::read(package_root.join("app").join("sub").join("lib.bin")).unwrap(),
+            b"lib"
+        );
+        // A config written inside the sandbox is newer than the host file and must survive.
+        fs::write(package_root.join("app").join("config.con"), b"sandbox").unwrap();
+        stage_application_directory(&package_root, &executable.to_string_lossy()).unwrap();
+        assert_eq!(
+            fs::read(package_root.join("app").join("config.con")).unwrap(),
+            b"sandbox"
+        );
+        // A new host file is still copied into the existing sandbox app directory.
+        fs::write(source.join("new.con"), b"new").unwrap();
+        stage_application_directory(&package_root, &executable.to_string_lossy()).unwrap();
+        assert_eq!(
+            fs::read(package_root.join("app").join("new.con")).unwrap(),
+            b"new"
+        );
+        let root_entries = vfs_list(&package_root, "").unwrap();
+        assert!(
+            root_entries
+                .iter()
+                .any(|entry| entry.name == "app" && entry.is_dir)
+        );
+        let app_entries = vfs_list(&package_root, "app").unwrap();
+        assert!(app_entries.iter().any(|entry| entry.name == "config.con"));
+    }
+
+    #[test]
+    fn application_staging_skips_reparse_entries() {
+        let temp = TempDir::new("application-reparse");
+        let source = temp.0.join("source");
+        let package_root = temp.0.join("package");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("App.exe"), b"exe").unwrap();
+        let target = temp.0.join("outside");
+        fs::write(&target, b"secret").unwrap();
+        #[cfg(windows)]
+        {
+            let link = source.join("link.dll");
+            if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
+                stage_application_directory(
+                    &package_root,
+                    &source.join("App.exe").to_string_lossy(),
+                )
+                .unwrap();
+                assert!(!package_root.join("app").join("link.dll").exists());
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_staging_copies_only_selected_dll_and_maps_it() {
+        let temp = TempDir::new("runtime-stage");
+        let package_root = temp.0.join("package");
+        let runtime = temp.0.join("runtime").join("v2.0.50727");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(runtime.join("mscorwks.dll"), b"clr").unwrap();
+        fs::write(runtime.join("other.dll"), b"other").unwrap();
+        let selected = vec![runtime.join("mscorwks.dll").to_string_lossy().into_owned()];
+        let staging = stage_runtime_dlls(&package_root, &selected).unwrap();
+        let map = fs::read_to_string(staging.map_file.unwrap()).unwrap();
+        let lines: Vec<&str> = map.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let (original, staged) = lines[0].split_once('|').unwrap();
+        assert!(original.eq_ignore_ascii_case(&selected[0]));
+        assert_eq!(fs::read(staged).unwrap(), b"clr");
+        assert!(staged.ends_with("mscorwks.dll"));
+        let staged_files: Vec<_> = fs::read_dir(package_root.join(".husk-runtime").join("dlls"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(staged_files.len(), 1);
+    }
+
+    #[test]
+    fn runtime_staging_disambiguates_duplicate_file_names() {
+        let temp = TempDir::new("runtime-names");
+        let package_root = temp.0.join("package");
+        let first = temp.0.join("a").join("same.dll");
+        let second = temp.0.join("b").join("same.dll");
+        fs::create_dir_all(first.parent().unwrap()).unwrap();
+        fs::create_dir_all(second.parent().unwrap()).unwrap();
+        fs::write(&first, b"a").unwrap();
+        fs::write(&second, b"b").unwrap();
+        let selected = vec![
+            first.to_string_lossy().into_owned(),
+            second.to_string_lossy().into_owned(),
+        ];
+        let staging = stage_runtime_dlls(&package_root, &selected).unwrap();
+        let map = fs::read_to_string(staging.map_file.unwrap()).unwrap();
+        let targets: Vec<String> = map
+            .lines()
+            .map(|line| line.split_once('|').unwrap().1.to_string())
+            .collect();
+        assert_eq!(targets.len(), 2);
+        assert_ne!(
+            targets[0].to_ascii_lowercase(),
+            targets[1].to_ascii_lowercase()
+        );
+        assert_eq!(fs::read(&targets[0]).unwrap(), b"a");
+        assert_eq!(fs::read(&targets[1]).unwrap(), b"b");
+    }
+
+    #[test]
+    fn pe_parser_reads_current_test_binary() {
+        let executable = std::env::current_exe().unwrap();
+        let info = parse_pe_info(&executable).expect("test binary is a PE image");
+        assert_ne!(info.machine, 0);
     }
 
     #[test]

@@ -399,8 +399,53 @@ unsafe extern "system" fn close_window_for_pid(hwnd: *mut core::ffi::c_void, lpa
 
 /// Sends WM_CLOSE to every visible or hidden top-level window owned by `pid`.
 pub fn request_graceful_close(pid: u32) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
-    let context = EnumContext { pid };
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    // Resolve user32 lazily: huskd links this module and spawns the AppContainer helper as a
+    // dedicated user that cannot open an interactive window station, so a static user32 import
+    // would fail DLL initialization (0xC0000142) before the helper runs.
+    let user32_name = crate::wide("user32.dll");
+    // SAFETY: name is NUL-terminated UTF-16.
+    let user32 = unsafe { LoadLibraryW(user32_name.as_ptr()) };
+    if user32.is_null() {
+        return;
+    }
+    // SAFETY: each name is NUL-terminated and transmuted to the matching Win32 function type.
+    let (enum_windows, get_window_thread_process_id, post_message) = unsafe {
+        let Some(enum_windows) = GetProcAddress(user32, c"EnumWindows".as_ptr() as *const u8)
+        else {
+            FreeLibrary(user32);
+            return;
+        };
+        let Some(get_window_thread_process_id) =
+            GetProcAddress(user32, c"GetWindowThreadProcessId".as_ptr() as *const u8)
+        else {
+            FreeLibrary(user32);
+            return;
+        };
+        let Some(post_message) = GetProcAddress(user32, c"PostMessageW".as_ptr() as *const u8)
+        else {
+            FreeLibrary(user32);
+            return;
+        };
+        (
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, EnumWindowsFn>(
+                enum_windows,
+            ),
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, GetWindowThreadProcessIdFn>(
+                get_window_thread_process_id,
+            ),
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, PostMessageFn>(
+                post_message,
+            ),
+        )
+    };
+    let context = CloseWindowContext {
+        pid,
+        get_window_thread_process_id,
+        post_message,
+    };
     // SAFETY: callback and context are valid for the synchronous EnumWindows call.
     unsafe {
         enum_windows(
@@ -769,6 +814,25 @@ pub fn launch_isolated(
         Err(error) => return Err(LaunchError::new(error.code, error.message)),
     };
     crate::debug_log("launch_isolated: network policy applied");
+    let runtime_staging = match crate::sandbox::stage_runtime_dlls(
+        &storage.paths.package_root,
+        &profile.runtime_dlls,
+    ) {
+        Ok(staging) => staging,
+        Err(error) => {
+            crate::network::remove_profile_filters(&wfp_filter_ids);
+            return Err(LaunchError::new(error.code, error.message));
+        }
+    };
+    let runtime_root = storage.paths.package_root.join(".husk-runtime");
+    for root in [&runtime_root, &storage.paths.app_dir] {
+        if let Err(error) =
+            crate::sandbox::secure_storage_tree_acl(root, &package_sid, &identity.sid)
+        {
+            crate::network::remove_profile_filters(&wfp_filter_ids);
+            return Err(LaunchError::new(error.code, error.message));
+        }
+    }
     let mut effective_plan = plan.clone();
     effective_plan.executable = staged_executable;
     effective_plan.working_directory = storage.paths.app_dir.to_string_lossy().into_owned();
@@ -876,14 +940,24 @@ pub fn launch_isolated(
     crate::debug_log("launch_isolated: applying low integrity");
     if let Err(error) = crate::sandbox::apply_low_integrity(identity.token.raw()) {
         crate::network::remove_profile_filters(&wfp_filter_ids);
-        revoke_launch_grants(&granted_paths, executable_grant.as_deref(), &package_sid);
+        revoke_launch_grants(
+            &granted_paths,
+            executable_grant.as_deref(),
+            &package_sid,
+            identity_grant_sid,
+        );
         return Err(LaunchError::new(error.code, error.message));
     }
     crate::debug_log("launch_isolated: creating desktop");
     let logon_sid = token_logon_sid(identity.token.raw())?;
     if let Err(error) = on_desktop(&effective_plan.desktop_name, &package_sid, &logon_sid) {
         crate::network::remove_profile_filters(&wfp_filter_ids);
-        revoke_launch_grants(&granted_paths, executable_grant.as_deref(), &package_sid);
+        revoke_launch_grants(
+            &granted_paths,
+            executable_grant.as_deref(),
+            &package_sid,
+            identity_grant_sid,
+        );
         return Err(error);
     }
     crate::debug_log("launch_isolated: building environment");
@@ -1846,6 +1920,77 @@ mod tests {
 
         // Default desktop is not a sandbox desktop.
         assert!(!plan.desktop_name.starts_with("HuskSandbox-"));
+    }
+
+    #[test]
+    fn graceful_close_posts_wm_close_to_process_windows() {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IsWindow, MSG,
+            PM_REMOVE, PeekMessageW, RegisterClassW, TranslateMessage, UnregisterClassW, WNDCLASSW,
+            WS_OVERLAPPEDWINDOW,
+        };
+
+        let class_name = crate::wide("HuskGracefulCloseTest");
+        // SAFETY: null requests the current module handle.
+        let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let class = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(DefWindowProcW),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: instance,
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        // SAFETY: the class name is unique to this test and the struct is valid.
+        assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+        // SAFETY: class atom was registered above; null parent/menu are allowed.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                100,
+                100,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        request_graceful_close(std::process::id());
+        let mut closed = false;
+        for _ in 0..50 {
+            let mut message: MSG = unsafe { std::mem::zeroed() };
+            // SAFETY: message is a valid out pointer for this thread's queue.
+            unsafe {
+                while PeekMessageW(&mut message, hwnd, 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+            if unsafe { IsWindow(hwnd) } == 0 {
+                closed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // SAFETY: handles came from the calls above.
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                DestroyWindow(hwnd);
+            }
+            UnregisterClassW(class_name.as_ptr(), instance);
+        }
+        assert!(closed, "WM_CLOSE was not delivered to the process window");
     }
 
     #[test]

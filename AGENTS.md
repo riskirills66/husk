@@ -136,6 +136,20 @@ Take the `ponytail` skill's ladder before writing code; read every place the cha
 - **Goal-driven.** Turn the task into something verifiable and loop until it passes; state a plan
   with a check per step. No new documentation files; comments only where needed.
 
+## Windows Compatibility
+
+Husk must work on every Windows machine, not only the one in front of you. Expect the unexpected:
+other editions, builds, locales, users, profiles, group policies and ACLs.
+
+- **Never hack the Windows OS.** No registry edits, policy changes, system-file edits, service or
+  user-profile tweaks outside the product's own install to make the code, a test or a sandbox app
+  work. Fix the code instead.
+- **Hack the code, not the machine.** Never change the current host to make something pass; the
+  fix goes into the code so the behavior holds on any Windows machine, with nothing to set up by
+  hand.
+- **Every sandboxed app works.** No change may make one app work at another app's expense; every
+  sandboxed app must run together, in any combination and launch order, under the same isolation.
+
 ## Verification
 
 - The gate is `bash scripts/check_gate.sh`; a change may not add to its failures. Run it after the

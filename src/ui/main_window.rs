@@ -7,10 +7,11 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
-    LVCOLUMNW, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS,
-    LVM_ENSUREVISIBLE, LVM_GETNEXTITEM, LVM_GETTOPINDEX, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
-    LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVNI_SELECTED, LVS_REPORT, LVS_SHOWSELALWAYS,
-    LVS_SINGLESEL, NM_DBLCLK, NMHDR, NMITEMACTIVATE,
+    EM_GETSEL, EM_SETSEL, LVCOLUMNW, LVIF_TEXT, LVIR_BOUNDS, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
+    LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETITEMRECT, LVM_GETNEXTITEM, LVM_GETTOPINDEX,
+    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE,
+    LVM_SETITEMTEXTW, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT,
+    LVS_SHOWSELALWAYS, LVS_SINGLESEL, NM_CLICK, NM_DBLCLK, NM_RCLICK, NMHDR, NMITEMACTIVATE,
 };
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -19,17 +20,21 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX,
     BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
-    CBN_SELCHANGE, CBS_DROPDOWNLIST, CW_USEDEFAULT, CreateMenu, CreatePopupMenu, CreateWindowExW,
-    DestroyWindow, DispatchMessageW, DrawMenuBar, EN_CHANGE, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_PASSWORD, ES_WANTRETURN, EnableMenuItem, GetMenu, GetMessageW, GetSubMenu, IDYES,
-    IsDialogMessageW, KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN,
-    LB_RESETCONTENT, LBN_DBLCLK, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, MB_ICONERROR, MB_ICONWARNING,
-    MB_OK, MB_YESNO, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MessageBoxW, PostQuitMessage, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetMenu, SetTimer, SetWindowPos, TranslateMessage, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_DPICHANGED, WM_NOTIFY, WM_SIZE, WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_GROUP, WS_OVERLAPPEDWINDOW,
-    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CBN_SELCHANGE, CBS_DROPDOWNLIST, CW_USEDEFAULT, CallWindowProcW, CreateMenu, CreatePopupMenu,
+    CreateWindowExW, DestroyMenu, DestroyWindow, DispatchMessageW, DrawMenuBar, EN_CHANGE,
+    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, ES_WANTRETURN,
+    EnableMenuItem, GWL_STYLE, GWLP_USERDATA, GWLP_WNDPROC, GetCursorPos, GetMenu, GetMessageW,
+    GetSubMenu, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, IDYES, IsDialogMessageW,
+    KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LBN_DBLCLK,
+    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, MF_BYCOMMAND,
+    MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MessageBoxW, PostQuitMessage,
+    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetMenu, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN,
+    TrackPopupMenuEx, TranslateMessage, WM_CLEAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPY,
+    WM_CTLCOLORSTATIC, WM_CUT, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_NOTIFY, WM_PASTE,
+    WM_RBUTTONUP, WM_SIZE, WM_TIMER, WM_UNDO, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
+    WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_GROUP, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::model::{IdentityMode, Instance, InstanceState, LaunchMode, NetworkPolicy, Profile};
@@ -741,6 +746,179 @@ fn selected_profile(hwnd: HWND, app: &AppState) -> Option<Profile> {
     app.profiles.get(index as usize).cloned()
 }
 
+#[derive(Clone, Copy)]
+struct ContextMenuEntry {
+    label: &'static str,
+    id: i32,
+    enabled: bool,
+    separator_before: bool,
+}
+
+fn application_context_menu_entries(
+    connected: bool,
+    isolated: bool,
+    instance_state: Option<InstanceState>,
+) -> Vec<ContextMenuEntry> {
+    let active = matches!(
+        instance_state,
+        Some(InstanceState::Running | InstanceState::Locked)
+    );
+    let isolated_active = isolated && active;
+    vec![
+        ContextMenuEntry {
+            label: "&Edit...",
+            id: IDC_EDIT,
+            enabled: connected,
+            separator_before: false,
+        },
+        ContextMenuEntry {
+            label: "&Remove...",
+            id: IDC_REMOVE,
+            enabled: connected,
+            separator_before: false,
+        },
+        ContextMenuEntry {
+            label: "&Launch",
+            id: IDC_LAUNCH,
+            enabled: connected,
+            separator_before: true,
+        },
+        ContextMenuEntry {
+            label: "&Terminate",
+            id: IDC_TERMINATE,
+            enabled: connected && active,
+            separator_before: false,
+        },
+        ContextMenuEntry {
+            label: "Swi&tch",
+            id: IDC_SWITCH,
+            enabled: connected && isolated_active,
+            separator_before: false,
+        },
+        ContextMenuEntry {
+            label: "&Minimize",
+            id: IDC_LOCK,
+            enabled: connected && isolated_active,
+            separator_before: false,
+        },
+        ContextMenuEntry {
+            label: "&Virtual filesystem...",
+            id: IDC_VFS,
+            enabled: connected && isolated,
+            separator_before: true,
+        },
+        ContextMenuEntry {
+            label: "Change &identity mode...",
+            id: IDC_CHANGE_IDENTITY,
+            enabled: connected && isolated,
+            separator_before: false,
+        },
+        ContextMenuEntry {
+            label: "&Reset sandbox data...",
+            id: IDC_RESET,
+            enabled: connected,
+            separator_before: true,
+        },
+        ContextMenuEntry {
+            label: "&Delete sandbox data...",
+            id: IDC_DELETE,
+            enabled: connected,
+            separator_before: false,
+        },
+    ]
+}
+
+fn context_menu_anchor(list: HWND, index: i32) -> (i32, i32) {
+    if index >= 0 {
+        let mut rect = RECT {
+            left: LVIR_BOUNDS as i32,
+            ..Default::default()
+        };
+        // SAFETY: list is live; rect.left selects LVIR_BOUNDS and rect receives the item bounds.
+        let ok = unsafe {
+            SendMessageW(
+                list,
+                LVM_GETITEMRECT,
+                index as usize,
+                &mut rect as *mut RECT as isize,
+            )
+        };
+        if ok != 0 {
+            let mut point = POINT {
+                x: rect.left + 8,
+                y: rect.bottom,
+            };
+            // SAFETY: list is live and point is a valid in/out coordinate pair.
+            unsafe {
+                ClientToScreen(list, &mut point);
+            }
+            return (point.x, point.y);
+        }
+    }
+    let mut rect = RECT::default();
+    // SAFETY: list is live and rect is a valid out pointer.
+    unsafe {
+        GetWindowRect(list, &mut rect);
+    }
+    (rect.left + 24, rect.top + 24)
+}
+
+fn show_application_context_menu(hwnd: HWND, app: &mut AppState, x: i32, y: i32) {
+    let connected = app.client.is_some() && app.error.is_none() && !app.loading;
+    if !connected || app.busy {
+        return;
+    }
+    let Some(profile) = selected_profile(hwnd, app) else {
+        return;
+    };
+    let instance_state = app
+        .instances
+        .iter()
+        .find(|instance| instance.record.profile_id == profile.id)
+        .map(|instance| instance.record.state);
+    let entries =
+        application_context_menu_entries(connected, profile.is_isolated(), instance_state);
+    // SAFETY: CreatePopupMenu returns null only on allocation failure.
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() {
+        return;
+    }
+    for entry in &entries {
+        if entry.separator_before {
+            // SAFETY: menu is live; a separator uses null text.
+            unsafe {
+                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            }
+        }
+        let flags = MF_STRING | if entry.enabled { MF_ENABLED } else { MF_GRAYED };
+        let label = crate::wide(entry.label);
+        // SAFETY: menu is live and label is NUL-terminated for this call.
+        unsafe {
+            AppendMenuW(menu, flags, entry.id as usize, label.as_ptr());
+        }
+    }
+    app.busy = true;
+    // SAFETY: menu is live; TPM_RETURNCMD returns the selected command or zero.
+    let command = unsafe {
+        TrackPopupMenuEx(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN,
+            x,
+            y,
+            hwnd,
+            std::ptr::null(),
+        )
+    };
+    // SAFETY: menu was created by CreatePopupMenu above.
+    unsafe {
+        DestroyMenu(menu);
+    }
+    app.busy = false;
+    if command != 0 {
+        handle_command(hwnd, app, command as i32);
+    }
+}
+
 unsafe extern "system" fn main_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -801,6 +979,30 @@ unsafe extern "system" fn main_wndproc(
                         app.busy = true;
                         activate_profile(hwnd, app, &profile);
                         app.busy = false;
+                    }
+                } else if header.hwndFrom == list && header.code == NM_CLICK {
+                    let item = unsafe { &*(lparam as *const NMITEMACTIVATE) };
+                    if item.iItem >= 0 && item.iSubItem == ACTIONS_COLUMN {
+                        select_list_item(list, item.iItem);
+                        let app = unsafe { &mut *pointer };
+                        let mut point = item.ptAction;
+                        // SAFETY: list is live and point holds client coordinates.
+                        unsafe {
+                            ClientToScreen(list, &mut point);
+                        }
+                        show_application_context_menu(hwnd, app, point.x, point.y);
+                    }
+                } else if header.hwndFrom == list && header.code == NM_RCLICK {
+                    let item = unsafe { &*(lparam as *const NMITEMACTIVATE) };
+                    if item.iItem >= 0 {
+                        select_list_item(list, item.iItem);
+                        let app = unsafe { &mut *pointer };
+                        let mut point = item.ptAction;
+                        // SAFETY: list is live and point holds client coordinates.
+                        unsafe {
+                            ClientToScreen(list, &mut point);
+                        }
+                        show_application_context_menu(hwnd, app, point.x, point.y);
                     }
                 }
             }
@@ -1217,6 +1419,178 @@ fn button(
         width,
         height,
     )
+}
+
+const EDIT_MENU_UNDO: usize = 1;
+const EDIT_MENU_CUT: usize = 2;
+const EDIT_MENU_COPY: usize = 3;
+const EDIT_MENU_PASTE: usize = 4;
+const EDIT_MENU_DELETE: usize = 5;
+const EDIT_MENU_SELECT_ALL: usize = 6;
+
+fn is_select_all_shortcut(msg: u32, wparam: usize, ctrl_down: bool, alt_down: bool) -> bool {
+    msg == WM_KEYDOWN && ctrl_down && !alt_down && wparam == b'A' as usize
+}
+
+fn handle_edit_key(hwnd: HWND, msg: u32, wparam: usize, ctrl_down: bool, alt_down: bool) -> bool {
+    if is_select_all_shortcut(msg, wparam, ctrl_down, alt_down) {
+        // SAFETY: hwnd is an EDIT control.
+        unsafe {
+            SendMessageW(hwnd, EM_SETSEL, 0, -1);
+        }
+        return true;
+    }
+    false
+}
+
+fn install_edit_subclass(hwnd: HWND) {
+    // SAFETY: hwnd is a freshly created EDIT control; the previous class procedure fits isize.
+    unsafe {
+        let previous = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        if previous == 0 {
+            return;
+        }
+        let subclass: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+            edit_subclass_proc;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, previous);
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, subclass as usize as isize);
+    }
+}
+
+unsafe extern "system" fn edit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_KEYDOWN {
+        // SAFETY: GetKeyState has no preconditions and reads the current key state.
+        let ctrl_down = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+        let alt_down = unsafe { GetKeyState(VK_MENU as i32) } < 0;
+        if handle_edit_key(hwnd, msg, wparam, ctrl_down, alt_down) {
+            return 0;
+        }
+    } else if msg == WM_RBUTTONUP {
+        let mut point = POINT::default();
+        // SAFETY: point is a valid out pointer for GetCursorPos.
+        unsafe {
+            GetCursorPos(&mut point);
+        }
+        show_edit_context_menu(hwnd, point.x, point.y);
+        return 0;
+    } else if msg == WM_CONTEXTMENU {
+        let (x, y) = if lparam == -1 {
+            let mut rect = RECT::default();
+            // SAFETY: hwnd is live and rect is a valid out pointer.
+            unsafe {
+                GetWindowRect(hwnd, &mut rect);
+            }
+            (rect.left, rect.bottom)
+        } else {
+            (
+                ((lparam & 0xFFFF) as i16) as i32,
+                (((lparam >> 16) & 0xFFFF) as i16) as i32,
+            )
+        };
+        show_edit_context_menu(hwnd, x, y);
+        return 0;
+    }
+    // SAFETY: GWLP_USERDATA holds the original EDIT class procedure stored at subclass install.
+    let previous = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if previous == 0 {
+        return win::default_proc(hwnd, msg, wparam, lparam);
+    }
+    // SAFETY: previous is the original EDIT window procedure.
+    let procedure: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+        unsafe { std::mem::transmute(previous) };
+    // SAFETY: forwarding the message to the original window procedure.
+    unsafe { CallWindowProcW(Some(procedure), hwnd, msg, wparam, lparam) }
+}
+
+fn show_edit_context_menu(hwnd: HWND, x: i32, y: i32) {
+    // SAFETY: hwnd is the live EDIT control receiving WM_CONTEXTMENU.
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    let password = style & ES_PASSWORD as u32 != 0;
+    let readonly = style & ES_READONLY as u32 != 0;
+    // SAFETY: hwnd is a live EDIT control and no out pointer is passed.
+    let has_text = unsafe { GetWindowTextLengthW(hwnd) } > 0;
+    // SAFETY: EM_GETSEL with null buffers returns start/end in the low/high words.
+    let selection = unsafe { SendMessageW(hwnd, EM_GETSEL, 0, 0) } as usize;
+    let has_selection = (selection & 0xFFFF) != ((selection >> 16) & 0xFFFF);
+    // SAFETY: CreatePopupMenu returns null only on allocation failure.
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() {
+        return;
+    }
+    let add_item = |label: &str, id: usize, enabled: bool| {
+        let flags = MF_STRING | if enabled { 0 } else { MF_GRAYED };
+        let wide_label = crate::wide(label);
+        // SAFETY: menu is live and wide_label is NUL-terminated for this call.
+        unsafe {
+            AppendMenuW(menu, flags, id, wide_label.as_ptr());
+        }
+    };
+    add_item("Undo", EDIT_MENU_UNDO, !readonly);
+    // SAFETY: menu is live; a separator uses null text.
+    unsafe {
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    }
+    add_item(
+        "Cut",
+        EDIT_MENU_CUT,
+        has_selection && !readonly && !password,
+    );
+    add_item("Copy", EDIT_MENU_COPY, has_selection && !password);
+    add_item("Paste", EDIT_MENU_PASTE, !readonly);
+    add_item("Delete", EDIT_MENU_DELETE, has_selection && !readonly);
+    // SAFETY: menu is live; a separator uses null text.
+    unsafe {
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    }
+    add_item("Select All\tCtrl+A", EDIT_MENU_SELECT_ALL, has_text);
+    // SAFETY: menu is live; TrackPopupMenuEx returns the chosen command with TPM_RETURNCMD.
+    let command = unsafe {
+        TrackPopupMenuEx(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN,
+            x,
+            y,
+            hwnd,
+            std::ptr::null(),
+        )
+    } as usize;
+    // SAFETY: menu was created by CreatePopupMenu above.
+    unsafe {
+        DestroyMenu(menu);
+    }
+    if command == 0 {
+        return;
+    }
+    // SAFETY: hwnd is the EDIT control that owns the menu command.
+    unsafe {
+        SetFocus(hwnd);
+        match command {
+            EDIT_MENU_UNDO => {
+                SendMessageW(hwnd, WM_UNDO, 0, 0);
+            }
+            EDIT_MENU_CUT => {
+                SendMessageW(hwnd, WM_CUT, 0, 0);
+            }
+            EDIT_MENU_COPY => {
+                SendMessageW(hwnd, WM_COPY, 0, 0);
+            }
+            EDIT_MENU_PASTE => {
+                SendMessageW(hwnd, WM_PASTE, 0, 0);
+            }
+            EDIT_MENU_DELETE => {
+                SendMessageW(hwnd, WM_CLEAR, 0, 0);
+            }
+            EDIT_MENU_SELECT_ALL => {
+                SendMessageW(hwnd, EM_SETSEL, 0, -1);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2834,6 +3208,223 @@ unsafe extern "system" fn identity_wndproc(
 mod tests {
     use super::*;
 
+    #[test]
+    fn edit_select_all_shortcut_requires_ctrl_without_alt() {
+        assert!(is_select_all_shortcut(
+            WM_KEYDOWN,
+            b'A' as usize,
+            true,
+            false
+        ));
+        assert!(!is_select_all_shortcut(
+            WM_KEYDOWN,
+            b'A' as usize,
+            false,
+            false
+        ));
+        assert!(!is_select_all_shortcut(
+            WM_KEYDOWN,
+            b'A' as usize,
+            true,
+            true
+        ));
+        assert!(!is_select_all_shortcut(
+            WM_KEYDOWN,
+            b'B' as usize,
+            true,
+            false
+        ));
+        assert!(!is_select_all_shortcut(0x0102, b'A' as usize, true, false));
+    }
+
+    #[test]
+    fn edit_controls_select_all_and_delete_including_password() {
+        win::register_class(
+            "HuskEditSelectionTestParent",
+            Some(windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW),
+        )
+        .unwrap();
+        let parent_class = crate::wide("HuskEditSelectionTestParent");
+        // SAFETY: class is registered; null parent/menu are valid for a hidden top-level window.
+        let parent = unsafe {
+            CreateWindowExW(
+                0,
+                parent_class.as_ptr(),
+                crate::wide("test").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win::module_handle(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!parent.is_null());
+        let edit_class = crate::wide("EDIT");
+        for password in [false, true] {
+            let mut style = WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL as u32;
+            if password {
+                style |= ES_PASSWORD as u32;
+            }
+            let text = crate::wide("secret text");
+            // SAFETY: parent is live and strings are NUL-terminated for the call.
+            let control = unsafe {
+                CreateWindowExW(
+                    0,
+                    edit_class.as_ptr(),
+                    text.as_ptr(),
+                    style,
+                    0,
+                    0,
+                    200,
+                    24,
+                    parent,
+                    std::ptr::null_mut(),
+                    win::module_handle(),
+                    std::ptr::null(),
+                )
+            };
+            assert!(!control.is_null());
+            install_edit_subclass(control);
+            assert!(handle_edit_key(
+                control,
+                WM_KEYDOWN,
+                b'A' as usize,
+                true,
+                false
+            ));
+            // SAFETY: control is a live EDIT control; EM_GETSEL packs start/end words.
+            let selection = unsafe { SendMessageW(control, EM_GETSEL, 0, 0) } as usize;
+            assert_eq!(selection & 0xFFFF, 0);
+            assert_eq!((selection >> 16) & 0xFFFF, "secret text".len());
+            // SAFETY: deleting the selected text through the edit control.
+            unsafe {
+                SendMessageW(control, WM_CLEAR, 0, 0);
+            }
+            assert_eq!(win::get_text(control), "");
+            // SAFETY: control was created above and is no longer needed.
+            unsafe {
+                DestroyWindow(control);
+            }
+        }
+        // SAFETY: parent is a live window created above.
+        unsafe {
+            DestroyWindow(parent);
+        }
+    }
+
+    #[test]
+    fn editor_preserves_file_line_endings() {
+        assert_eq!(detect_line_ending("a\r\nb"), LineEnding::CrLf);
+        assert_eq!(detect_line_ending("a\nb"), LineEnding::Lf);
+        assert_eq!(detect_line_ending("a\rb"), LineEnding::Cr);
+        assert_eq!(detect_line_ending("plain"), LineEnding::CrLf);
+        assert_eq!(apply_line_ending("a\r\nb\r\n", LineEnding::Lf), "a\nb\n");
+        assert_eq!(
+            apply_line_ending("a\r\nb\r\n", LineEnding::CrLf),
+            "a\r\nb\r\n"
+        );
+        assert_eq!(apply_line_ending("a\r\nb", LineEnding::Cr), "a\rb");
+    }
+    #[test]
+    fn application_context_menu_enables_actions_by_state() {
+        let enabled = |entries: &[ContextMenuEntry], id: i32| {
+            entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .expect("entry present")
+                .enabled
+        };
+        let idle = application_context_menu_entries(true, true, None);
+        assert!(enabled(&idle, IDC_EDIT));
+        assert!(enabled(&idle, IDC_REMOVE));
+        assert!(enabled(&idle, IDC_LAUNCH));
+        assert!(!enabled(&idle, IDC_TERMINATE));
+        assert!(!enabled(&idle, IDC_SWITCH));
+        assert!(!enabled(&idle, IDC_LOCK));
+        assert!(enabled(&idle, IDC_VFS));
+        assert!(enabled(&idle, IDC_CHANGE_IDENTITY));
+
+        let running = application_context_menu_entries(true, true, Some(InstanceState::Running));
+        assert!(enabled(&running, IDC_TERMINATE));
+        assert!(enabled(&running, IDC_SWITCH));
+        assert!(enabled(&running, IDC_LOCK));
+
+        let locked = application_context_menu_entries(true, true, Some(InstanceState::Locked));
+        assert!(enabled(&locked, IDC_TERMINATE));
+        assert!(enabled(&locked, IDC_SWITCH));
+        assert!(enabled(&locked, IDC_LOCK));
+
+        let launcher_only =
+            application_context_menu_entries(true, false, Some(InstanceState::Running));
+        assert!(enabled(&launcher_only, IDC_TERMINATE));
+        assert!(!enabled(&launcher_only, IDC_SWITCH));
+        assert!(!enabled(&launcher_only, IDC_LOCK));
+        assert!(!enabled(&launcher_only, IDC_VFS));
+        assert!(!enabled(&launcher_only, IDC_CHANGE_IDENTITY));
+
+        let offline = application_context_menu_entries(false, true, Some(InstanceState::Running));
+        assert!(offline.iter().all(|entry| !entry.enabled));
+    }
+
+    #[test]
+    fn application_list_uses_full_row_selection() {
+        use windows_sys::Win32::UI::Controls::LVM_GETEXTENDEDLISTVIEWSTYLE;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_CHILD, WS_POPUP,
+        };
+        let static_class = crate::wide("STATIC");
+        // SAFETY: system STATIC class; hidden parent for the ListView child.
+        let parent = unsafe {
+            CreateWindowExW(
+                0,
+                static_class.as_ptr(),
+                crate::wide("p").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                200,
+                100,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win::module_handle(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!parent.is_null());
+        let list_class = crate::wide("SysListView32");
+        // SAFETY: parent is live; hidden ListView child.
+        let list = unsafe {
+            CreateWindowExW(
+                0,
+                list_class.as_ptr(),
+                crate::wide("").as_ptr(),
+                WS_CHILD | LVS_REPORT,
+                0,
+                0,
+                200,
+                100,
+                parent,
+                std::ptr::null_mut(),
+                win::module_handle(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!list.is_null());
+        configure_application_list(list);
+        // SAFETY: list is a live ListView control.
+        let style = unsafe { SendMessageW(list, LVM_GETEXTENDEDLISTVIEWSTYLE, 0, 0) } as u32;
+        assert_ne!(style & LVS_EX_FULLROWSELECT, 0);
+        assert_ne!(style & LVS_EX_DOUBLEBUFFER, 0);
+        // SAFETY: windows were created above.
+        unsafe {
+            DestroyWindow(list);
+            DestroyWindow(parent);
+        }
+    }
     #[test]
     fn vfs_path_join_and_parent_stay_relative() {
         assert_eq!(vfs_join_path("", "docs"), "docs");

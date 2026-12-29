@@ -24,6 +24,7 @@ use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows_sys::Win32::Security::Credentials::{
     CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW, CredWriteW,
 };
+use windows_sys::Win32::Security::{GetTokenInformation, TokenIsAppContainer};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileAttributesExW, GetFileAttributesW, OPEN_EXISTING, ReadFile, WriteFile,
 };
@@ -38,8 +39,13 @@ use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteValueW,
-    RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_PERFORMANCE_DATA, REG_BINARY, RegCloseKey,
+    RegCreateKeyExW, RegDeleteKeyExW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW,
+};
+use windows_sys::Win32::System::Threading::{
+    CREATE_SUSPENDED, CreateProcessAsUserW, CreateProcessW, CreateRemoteThread, GetExitCodeThread,
+    PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     CSIDL_APPDATA, CSIDL_LOCAL_APPDATA, CSIDL_PROFILE, FOLDERID_LocalAppData, FOLDERID_Profile,
@@ -109,6 +115,41 @@ type ShGetFolderPathWFn = unsafe extern "system" fn(
     pszpath: PWSTR,
 ) -> i32;
 
+type LoadLibraryExWFn =
+    unsafe extern "system" fn(PCWSTR, HANDLE, u32) -> windows_sys::Win32::Foundation::HMODULE;
+type LoadLibraryWFn = unsafe extern "system" fn(PCWSTR) -> windows_sys::Win32::Foundation::HMODULE;
+type CreateFileWFn =
+    unsafe extern "system" fn(PCWSTR, u32, u32, *const c_void, u32, u32, HANDLE) -> HANDLE;
+type GetFileAttributesWFn = unsafe extern "system" fn(PCWSTR) -> u32;
+type GetFileAttributesExWFn =
+    unsafe extern "system" fn(PCWSTR, i32, *mut c_void) -> windows_sys::core::BOOL;
+type GetTokenInformationFn =
+    unsafe extern "system" fn(HANDLE, i32, *mut c_void, u32, *mut u32) -> windows_sys::core::BOOL;
+type CreateProcessWFn = unsafe extern "system" fn(
+    PCWSTR,
+    PWSTR,
+    *const c_void,
+    *const c_void,
+    windows_sys::core::BOOL,
+    u32,
+    *const c_void,
+    PCWSTR,
+    *const STARTUPINFOW,
+    *mut PROCESS_INFORMATION,
+) -> windows_sys::core::BOOL;
+type CreateProcessAsUserWFn = unsafe extern "system" fn(
+    HANDLE,
+    PCWSTR,
+    PWSTR,
+    *const c_void,
+    *const c_void,
+    windows_sys::core::BOOL,
+    u32,
+    *const c_void,
+    PCWSTR,
+    *const STARTUPINFOW,
+    *mut PROCESS_INFORMATION,
+) -> windows_sys::core::BOOL;
 type RegOpenKeyExWFn = unsafe extern "system" fn(HKEY, PCWSTR, u32, u32, *mut HKEY) -> u32;
 type RegCreateKeyExWFn = unsafe extern "system" fn(
     HKEY,
@@ -388,6 +429,52 @@ unsafe fn query_original(
     unsafe { original(hkey, subkey, options, access, result) }
 }
 
+fn is_service_performance_key(subkey: &str) -> bool {
+    let normalized = subkey
+        .trim()
+        .trim_matches('\\')
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    normalized.starts_with(r"system\currentcontrolset\services\")
+        && normalized.ends_with(r"\performance")
+}
+
+fn synthetic_global_perf_data() -> [u8; 120] {
+    let mut data = [0u8; 120];
+    for (index, unit) in "PERF".encode_utf16().enumerate() {
+        data[index * 2..index * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    data[8..12].copy_from_slice(&1u32.to_le_bytes());
+    data[12..16].copy_from_slice(&1u32.to_le_bytes());
+    data[16..20].copy_from_slice(&1u32.to_le_bytes());
+    data[20..24].copy_from_slice(&120u32.to_le_bytes());
+    data[24..28].copy_from_slice(&120u32.to_le_bytes());
+    data
+}
+
+fn write_registry_binary(value: &[u8], kind: *mut u32, data: *mut u8, data_size: *mut u32) -> u32 {
+    // SAFETY: caller supplied kind/data/data_size pointers per the Win32 contract.
+    unsafe {
+        if !kind.is_null() {
+            *kind = REG_BINARY;
+        }
+        if !data_size.is_null() {
+            let capacity = *data_size;
+            if data.is_null() || capacity < value.len() as u32 {
+                *data_size = value.len() as u32;
+                return if data.is_null() {
+                    ERROR_SUCCESS
+                } else {
+                    ERROR_MORE_DATA
+                };
+            }
+            std::ptr::copy_nonoverlapping(value.as_ptr(), data, value.len());
+            *data_size = value.len() as u32;
+        }
+    }
+    ERROR_SUCCESS
+}
+
 unsafe extern "system" fn hook_reg_open_key_ex(
     hkey: HKEY,
     subkey: PCWSTR,
@@ -399,6 +486,17 @@ unsafe extern "system" fn hook_reg_open_key_ex(
     let token = match managed_token(hkey) {
         Ok(Some(token)) => token,
         Ok(None) => {
+            if hkey == HKEY_LOCAL_MACHINE
+                && !subkey.is_null()
+                // SAFETY: subkey is NUL-terminated.
+                && is_service_performance_key(&unsafe { pwstr_to_string(subkey) })
+            {
+                // SAFETY: result is an out pointer supplied by the caller.
+                if !result.is_null() {
+                    unsafe { *result = std::ptr::null_mut() };
+                }
+                return ERROR_FILE_NOT_FOUND;
+            }
             // SAFETY: pass-through to the original function.
             return unsafe { query_original(hkey, subkey, options, access, result) };
         }
@@ -472,6 +570,475 @@ unsafe extern "system" fn hook_reg_create_key_ex(
         },
         Err(code) => code,
     }
+}
+
+#[derive(Default)]
+struct RuntimeRedirects {
+    exact: HashMap<String, String>,
+    basenames: HashMap<String, String>,
+    ambiguous: HashSet<String>,
+}
+
+fn normalize_module_path(path: &str) -> String {
+    let mut value = path.trim().trim_matches('"').replace('/', "\\");
+    if let Some(stripped) = value.strip_prefix(r"\\?\") {
+        value = stripped.to_string();
+    }
+    value.to_ascii_lowercase()
+}
+
+fn parse_runtime_redirects(text: &str) -> RuntimeRedirects {
+    let mut redirects = RuntimeRedirects::default();
+    for line in text.lines() {
+        let Some((original, target)) = line.split_once('|') else {
+            continue;
+        };
+        if original.is_empty() || target.is_empty() {
+            continue;
+        }
+        let key = normalize_module_path(original);
+        let basename = key.rsplit('\\').next().unwrap_or("").to_string();
+        redirects.exact.insert(key, target.to_string());
+        if let Some(existing) = redirects.basenames.get(&basename) {
+            if !existing.eq_ignore_ascii_case(target) {
+                redirects.ambiguous.insert(basename);
+            }
+        } else {
+            redirects.basenames.insert(basename, target.to_string());
+        }
+    }
+    for basename in &redirects.ambiguous {
+        redirects.basenames.remove(basename);
+    }
+    redirects
+}
+
+impl RuntimeRedirects {
+    fn resolve(&self, path: &str) -> Option<String> {
+        let normalized = normalize_module_path(path);
+        if let Some(target) = self.exact.get(&normalized) {
+            return Some(target.clone());
+        }
+        let basename = normalized.rsplit('\\').next().unwrap_or("");
+        if let Some(target) = self.basenames.get(basename) {
+            return Some(target.clone());
+        }
+        if !basename.contains('.') {
+            return self.basenames.get(&format!("{basename}.dll")).cloned();
+        }
+        None
+    }
+}
+
+fn load_runtime_redirects() -> RuntimeRedirects {
+    std::env::var("HUSK_RUNTIME_DLL_MAP")
+        .map(|text| parse_runtime_redirects(&text))
+        .unwrap_or_default()
+}
+
+static RUNTIME_REDIRECTS: LazyLock<RuntimeRedirects> = LazyLock::new(load_runtime_redirects);
+
+fn redirect_module_path(path: &str) -> Option<String> {
+    RUNTIME_REDIRECTS.resolve(path)
+}
+
+unsafe extern "system" fn hook_load_library_ex(
+    filename: PCWSTR,
+    file: HANDLE,
+    flags: u32,
+) -> windows_sys::Win32::Foundation::HMODULE {
+    let original: LoadLibraryExWFn = original(TRAMP_LOAD_EX);
+    if !filename.is_null() {
+        // SAFETY: filename is NUL-terminated.
+        let name = unsafe { pwstr_to_string(filename) };
+        if let Some(redirected) = redirect_module_path(&name) {
+            let wide = crate::wide(&redirected);
+            // SAFETY: forwarded to the original function with a valid UTF-16 path.
+            return unsafe { original(wide.as_ptr(), file, flags) };
+        }
+    }
+    // SAFETY: pass-through to the original function.
+    unsafe { original(filename, file, flags) }
+}
+
+unsafe extern "system" fn hook_load_library(
+    filename: PCWSTR,
+) -> windows_sys::Win32::Foundation::HMODULE {
+    let original: LoadLibraryWFn = original(TRAMP_LOAD);
+    if !filename.is_null() {
+        // SAFETY: filename is NUL-terminated.
+        let name = unsafe { pwstr_to_string(filename) };
+        if let Some(redirected) = redirect_module_path(&name) {
+            let wide = crate::wide(&redirected);
+            // SAFETY: forwarded to the original function with a valid UTF-16 path.
+            return unsafe { original(wide.as_ptr()) };
+        }
+    }
+    // SAFETY: pass-through to the original function.
+    unsafe { original(filename) }
+}
+
+unsafe extern "system" fn hook_create_file_w(
+    filename: PCWSTR,
+    desired_access: u32,
+    share_mode: u32,
+    security_attributes: *const c_void,
+    creation_disposition: u32,
+    flags_and_attributes: u32,
+    template_file: HANDLE,
+) -> HANDLE {
+    let original: CreateFileWFn = original(TRAMP_CREATE_FILE);
+    if !filename.is_null() {
+        // SAFETY: filename is NUL-terminated.
+        let name = unsafe { pwstr_to_string(filename) };
+        if let Some(redirected) = redirect_module_path(&name) {
+            let wide = crate::wide(&redirected);
+            // SAFETY: forwarded to the original function with a valid UTF-16 path.
+            return unsafe {
+                original(
+                    wide.as_ptr(),
+                    desired_access,
+                    share_mode,
+                    security_attributes,
+                    creation_disposition,
+                    flags_and_attributes,
+                    template_file,
+                )
+            };
+        }
+    }
+    // SAFETY: pass-through to the original function.
+    unsafe {
+        original(
+            filename,
+            desired_access,
+            share_mode,
+            security_attributes,
+            creation_disposition,
+            flags_and_attributes,
+            template_file,
+        )
+    }
+}
+
+unsafe extern "system" fn hook_get_file_attributes_w(filename: PCWSTR) -> u32 {
+    let original: GetFileAttributesWFn = original(TRAMP_FILE_ATTRIBUTES);
+    if !filename.is_null() {
+        // SAFETY: filename is NUL-terminated.
+        let name = unsafe { pwstr_to_string(filename) };
+        if let Some(redirected) = redirect_module_path(&name) {
+            let wide = crate::wide(&redirected);
+            // SAFETY: forwarded to the original function with a valid UTF-16 path.
+            return unsafe { original(wide.as_ptr()) };
+        }
+    }
+    // SAFETY: pass-through to the original function.
+    unsafe { original(filename) }
+}
+
+unsafe extern "system" fn hook_get_file_attributes_ex_w(
+    filename: PCWSTR,
+    info_level: i32,
+    info: *mut c_void,
+) -> windows_sys::core::BOOL {
+    let original: GetFileAttributesExWFn = original(TRAMP_FILE_ATTRIBUTES_EX);
+    if !filename.is_null() {
+        // SAFETY: filename is NUL-terminated.
+        let name = unsafe { pwstr_to_string(filename) };
+        if let Some(redirected) = redirect_module_path(&name) {
+            let wide = crate::wide(&redirected);
+            // SAFETY: forwarded to the original function with a valid UTF-16 path.
+            return unsafe { original(wide.as_ptr(), info_level, info) };
+        }
+    }
+    // SAFETY: pass-through to the original function.
+    unsafe { original(filename, info_level, info) }
+}
+
+unsafe extern "system" fn hook_get_token_information(
+    token: HANDLE,
+    information_class: i32,
+    information: *mut c_void,
+    information_length: u32,
+    return_length: *mut u32,
+) -> windows_sys::core::BOOL {
+    if information_class == TokenIsAppContainer {
+        if information.is_null() || information_length < std::mem::size_of::<u32>() as u32 {
+            // SAFETY: return_length is an optional out pointer per the Win32 contract.
+            if !return_length.is_null() {
+                unsafe { *return_length = std::mem::size_of::<u32>() as u32 };
+            }
+            // SAFETY: sets the thread last-error for the caller.
+            unsafe { SetLastError(ERROR_INSUFFICIENT_BUFFER) };
+            return 0;
+        }
+        // SAFETY: caller supplied a writable DWORD buffer. Report false so .NET Framework
+        // compatibility checks do not disable writable performance counters; the OS token
+        // remains an AppContainer token, and the registry/file hooks still enforce isolation.
+        unsafe {
+            *(information as *mut u32) = 0;
+        }
+        if !return_length.is_null() {
+            // SAFETY: return_length is invalid only when null, checked above.
+            unsafe { *return_length = std::mem::size_of::<u32>() as u32 };
+        }
+        return 1;
+    }
+    let original: GetTokenInformationFn = original(TRAMP_TOKEN_INFO);
+    // SAFETY: pass-through with identical arguments.
+    unsafe {
+        original(
+            token,
+            information_class,
+            information,
+            information_length,
+            return_length,
+        )
+    }
+}
+
+fn shim_module_path() -> Option<Vec<u16>> {
+    let mut module: HMODULE = std::ptr::null_mut();
+    // SAFETY: the flags query the module containing our hook without incrementing refcount.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            hook_create_process_w as *const () as PCWSTR,
+            &mut module,
+        )
+    };
+    if found == 0 || module.is_null() {
+        return None;
+    }
+    let mut buffer = vec![0u16; 32768];
+    // SAFETY: buffer is writable for its full length.
+    let length =
+        unsafe { GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if length == 0 || length >= buffer.len() {
+        return None;
+    }
+    buffer.truncate(length);
+    buffer.push(0);
+    Some(buffer)
+}
+
+fn inject_shim_into_child(process: HANDLE) -> bool {
+    let Some(shim_path) = shim_module_path() else {
+        return false;
+    };
+    let byte_len = shim_path.len() * std::mem::size_of::<u16>();
+    // SAFETY: process is a newly created suspended child process handle.
+    let remote = unsafe {
+        VirtualAllocEx(
+            process,
+            std::ptr::null(),
+            byte_len,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        )
+    };
+    if remote.is_null() {
+        return false;
+    }
+    let mut written = 0usize;
+    // SAFETY: remote is allocated for byte_len bytes and shim_path is valid UTF-16.
+    let wrote = unsafe {
+        WriteProcessMemory(
+            process,
+            remote,
+            shim_path.as_ptr() as *const c_void,
+            byte_len,
+            &mut written,
+        )
+    };
+    if wrote == 0 || written != byte_len {
+        // SAFETY: remote was allocated by VirtualAllocEx above.
+        unsafe { VirtualFreeEx(process, remote, 0, MEM_RELEASE) };
+        return false;
+    }
+    let kernel32_name = crate::wide("kernel32.dll");
+    // SAFETY: kernel32 is loaded in every process.
+    let kernel32 = unsafe { GetModuleHandleW(kernel32_name.as_ptr()) };
+    let procedure = if kernel32.is_null() {
+        None
+    } else {
+        // SAFETY: GetProcAddress receives a NUL-terminated export name.
+        unsafe { GetProcAddress(kernel32, c"LoadLibraryW".as_ptr() as *const u8) }
+    };
+    let Some(procedure) = procedure else {
+        // SAFETY: remote was allocated by VirtualAllocEx above.
+        unsafe { VirtualFreeEx(process, remote, 0, MEM_RELEASE) };
+        return false;
+    };
+    // SAFETY: LoadLibraryW has the standard thread-start signature for the entry argument.
+    let start_routine: unsafe extern "system" fn(*mut c_void) -> u32 =
+        unsafe { std::mem::transmute(procedure) };
+    let mut thread_id = 0u32;
+    // SAFETY: process is suspended and remote holds a NUL-terminated UTF-16 path.
+    let thread = unsafe {
+        CreateRemoteThread(
+            process,
+            std::ptr::null(),
+            0,
+            Some(start_routine),
+            remote,
+            0,
+            &mut thread_id,
+        )
+    };
+    let mut loaded = false;
+    if !thread.is_null() {
+        // SAFETY: thread is a valid remote thread handle.
+        let waited = unsafe { WaitForSingleObject(thread, 15000) };
+        let mut exit_code = 0u32;
+        // SAFETY: exit_code is a valid out pointer.
+        let got_exit_code = unsafe { GetExitCodeThread(thread, &mut exit_code) };
+        loaded = waited == 0 && got_exit_code != 0 && exit_code != 0;
+        // SAFETY: thread handle came from CreateRemoteThread.
+        unsafe { CloseHandle(thread) };
+    }
+    // SAFETY: remote was allocated by VirtualAllocEx above.
+    unsafe { VirtualFreeEx(process, remote, 0, MEM_RELEASE) };
+    loaded
+}
+
+unsafe fn finish_child_process(
+    info: *mut PROCESS_INFORMATION,
+    caller_suspended: bool,
+) -> windows_sys::core::BOOL {
+    if info.is_null() {
+        return 0;
+    }
+    // SAFETY: CreateProcess succeeded and info is a valid out structure.
+    let process = unsafe { (*info).hProcess };
+    if !inject_shim_into_child(process) {
+        // SAFETY: process was created by this call; do not leave an uninjected child running.
+        unsafe { TerminateProcess(process, 1) };
+        return 0;
+    }
+    if !caller_suspended {
+        // SAFETY: info points to the newly created thread handle.
+        let resumed = unsafe { ResumeThread((*info).hThread) };
+        if resumed == u32::MAX {
+            return 0;
+        }
+    }
+    1
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn hook_create_process_w(
+    application_name: PCWSTR,
+    command_line: PWSTR,
+    process_attributes: *const c_void,
+    thread_attributes: *const c_void,
+    inherit_handles: windows_sys::core::BOOL,
+    creation_flags: u32,
+    environment: *const c_void,
+    current_directory: PCWSTR,
+    startup_info: *const STARTUPINFOW,
+    process_information: *mut PROCESS_INFORMATION,
+) -> windows_sys::core::BOOL {
+    let original: CreateProcessWFn = original(TRAMP_CREATE_PROCESS);
+    if CHILD_PROCESS_HOOK_ACTIVE.with(|active| active.get()) {
+        // SAFETY: pass-through with identical arguments.
+        return unsafe {
+            original(
+                application_name,
+                command_line,
+                process_attributes,
+                thread_attributes,
+                inherit_handles,
+                creation_flags,
+                environment,
+                current_directory,
+                startup_info,
+                process_information,
+            )
+        };
+    }
+    let caller_suspended = creation_flags & CREATE_SUSPENDED != 0;
+    CHILD_PROCESS_HOOK_ACTIVE.with(|active| active.set(true));
+    // SAFETY: forwarded to the original function with CREATE_SUSPENDED added.
+    let created = unsafe {
+        original(
+            application_name,
+            command_line,
+            process_attributes,
+            thread_attributes,
+            inherit_handles,
+            creation_flags | CREATE_SUSPENDED,
+            environment,
+            current_directory,
+            startup_info,
+            process_information,
+        )
+    };
+    CHILD_PROCESS_HOOK_ACTIVE.with(|active| active.set(false));
+    if created == 0 {
+        return 0;
+    }
+    // SAFETY: process_information was filled by the successful call.
+    unsafe { finish_child_process(process_information, caller_suspended) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn hook_create_process_as_user_w(
+    token: HANDLE,
+    application_name: PCWSTR,
+    command_line: PWSTR,
+    process_attributes: *const c_void,
+    thread_attributes: *const c_void,
+    inherit_handles: windows_sys::core::BOOL,
+    creation_flags: u32,
+    environment: *const c_void,
+    current_directory: PCWSTR,
+    startup_info: *const STARTUPINFOW,
+    process_information: *mut PROCESS_INFORMATION,
+) -> windows_sys::core::BOOL {
+    let original: CreateProcessAsUserWFn = original(TRAMP_CREATE_PROCESS_AS_USER);
+    if CHILD_PROCESS_HOOK_ACTIVE.with(|active| active.get()) {
+        // SAFETY: pass-through with identical arguments.
+        return unsafe {
+            original(
+                token,
+                application_name,
+                command_line,
+                process_attributes,
+                thread_attributes,
+                inherit_handles,
+                creation_flags,
+                environment,
+                current_directory,
+                startup_info,
+                process_information,
+            )
+        };
+    }
+    let caller_suspended = creation_flags & CREATE_SUSPENDED != 0;
+    CHILD_PROCESS_HOOK_ACTIVE.with(|active| active.set(true));
+    // SAFETY: forwarded to the original function with CREATE_SUSPENDED added.
+    let created = unsafe {
+        original(
+            token,
+            application_name,
+            command_line,
+            process_attributes,
+            thread_attributes,
+            inherit_handles,
+            creation_flags | CREATE_SUSPENDED,
+            environment,
+            current_directory,
+            startup_info,
+            process_information,
+        )
+    };
+    CHILD_PROCESS_HOOK_ACTIVE.with(|active| active.set(false));
+    if created == 0 {
+        return 0;
+    }
+    // SAFETY: process_information was filled by the successful call.
+    unsafe { finish_child_process(process_information, caller_suspended) }
 }
 
 unsafe extern "system" fn hook_reg_query_value_ex(

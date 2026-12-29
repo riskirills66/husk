@@ -1266,6 +1266,9 @@ impl ServiceCore {
         if let Err(error) = Self::validate_permitted_paths_list(&profile.permitted_paths) {
             return Self::error_response(request.id, error);
         }
+        if let Err(error) = crate::sandbox::validate_runtime_dlls(&profile.runtime_dlls) {
+            return Self::error_response(request.id, ServiceError::new(error.code, error.message));
+        }
         if self
             .config
             .profiles
@@ -1352,6 +1355,9 @@ impl ServiceCore {
         }
         if let Err(error) = Self::validate_permitted_paths_list(&profile.permitted_paths) {
             return Self::error_response(request.id, error);
+        }
+        if let Err(error) = crate::sandbox::validate_runtime_dlls(&profile.runtime_dlls) {
+            return Self::error_response(request.id, ServiceError::new(error.code, error.message));
         }
         let identity_changed = existing.identity_mode != profile.identity_mode;
         let instance_exists = self

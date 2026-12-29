@@ -490,7 +490,105 @@ const WINSTA_PACKAGE_RIGHTS: u32 = 0x0002_0327; // default package access to a w
 /// 0xC0000142 for a dedicated sandbox user. Existing ACEs (such as the interactive user's own
 /// logon SID in shared-identity mode) are reused and must never be modified or revoked.
 #[cfg(windows)]
-fn modify_window_station_ace(package_sid: &str, grant: bool) -> Result<(), String> {
+fn window_station_ace_rights(sid_text: &str) -> Result<Option<u32>, String> {
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetExplicitEntriesFromAclW,
+        GetSecurityInfo, SE_WINDOW_OBJECT, SET_ACCESS, TRUSTEE_IS_SID,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, EqualSid, PSECURITY_DESCRIPTOR, PSID,
+    };
+    use windows_sys::Win32::System::StationsAndDesktops::{CloseWindowStation, OpenWindowStationW};
+    if !validate_package_sid_text(sid_text) {
+        return Err("invalid SID for WinSta0 ACE".into());
+    }
+    let station_name = crate::wide("WinSta0");
+    // READ_CONTROL is required to read the station DACL.
+    let station = unsafe { OpenWindowStationW(station_name.as_ptr(), 0, 0x0002_0000) };
+    if station.is_null() {
+        return Err(format!(
+            "cannot open WinSta0: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let result = (|| -> Result<Option<u32>, String> {
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: station handle is open and out pointers are valid.
+        let status = unsafe {
+            GetSecurityInfo(
+                station,
+                SE_WINDOW_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut dacl,
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!("cannot read WinSta0 DACL: status {status}"));
+        }
+        let sid_wide = crate::wide(sid_text);
+        let mut sid: PSID = std::ptr::null_mut();
+        // SAFETY: sid_wide is NUL-terminated UTF-16 and sid is an out pointer.
+        if unsafe { ConvertStringSidToSidW(sid_wide.as_ptr(), &mut sid) } == 0 {
+            // SAFETY: descriptor came from GetSecurityInfo.
+            unsafe { LocalFree(descriptor) };
+            return Err("cannot convert sandbox SID".into());
+        }
+        let mut outcome: Result<Option<u32>, String> = Ok(None);
+        let mut count: u32 = 0;
+        let mut entries: *mut EXPLICIT_ACCESS_W = std::ptr::null_mut();
+        // SAFETY: dacl came from GetSecurityInfo.
+        let status = unsafe { GetExplicitEntriesFromAclW(dacl, &mut count, &mut entries) };
+        if status != ERROR_SUCCESS {
+            outcome = Err(format!("cannot read WinSta0 DACL entries: status {status}"));
+        } else {
+            let mut rights: u32 = 0;
+            // SAFETY: entries contains `count` explicit access entries.
+            for index in 0..count as usize {
+                let entry = unsafe { &*entries.add(index) };
+                if entry.Trustee.TrusteeForm != TRUSTEE_IS_SID || entry.Trustee.ptstrName.is_null()
+                {
+                    continue;
+                }
+                let trustee_sid = entry.Trustee.ptstrName as PSID;
+                // SAFETY: both are valid SIDs.
+                if unsafe { EqualSid(trustee_sid, sid) } == 0 {
+                    continue;
+                }
+                if entry.grfAccessMode != GRANT_ACCESS && entry.grfAccessMode != SET_ACCESS {
+                    outcome = Err("WinSta0 has a non-allow ACE for the sandbox SID".into());
+                    break;
+                }
+                rights |= entry.grfAccessPermissions;
+            }
+            if outcome.is_ok() && rights != 0 {
+                outcome = Ok(Some(rights));
+            }
+        }
+        // SAFETY: allocations came from Win32 LocalAlloc APIs.
+        unsafe {
+            if !entries.is_null() {
+                LocalFree(entries as *mut core::ffi::c_void);
+            }
+            LocalFree(sid);
+            LocalFree(descriptor);
+        }
+        outcome
+    })();
+    // SAFETY: station handle was opened above.
+    unsafe {
+        CloseWindowStation(station);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn modify_window_station_ace(sid_text: &str, grant: bool) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetExplicitEntriesFromAclW,
@@ -2399,6 +2497,35 @@ fn bar_button_rects(width: i32) -> [windows_sys::Win32::Foundation::RECT; 2] {
 }
 
 #[cfg(windows)]
+fn bar_dock_rect(screen_width: i32) -> windows_sys::Win32::Foundation::RECT {
+    let width = SANDBOX_DOCK_WIDTH.min(screen_width.max(120));
+    let left = (screen_width - width) / 2;
+    windows_sys::Win32::Foundation::RECT {
+        left,
+        top: 0,
+        right: left + width,
+        bottom: SANDBOX_BAR_HEIGHT,
+    }
+}
+
+#[cfg(windows)]
+fn dock_visibility(
+    shown: bool,
+    dragging: bool,
+    cursor: windows_sys::Win32::Foundation::POINT,
+    dock: &windows_sys::Win32::Foundation::RECT,
+) -> bool {
+    if !shown {
+        return (0..=SANDBOX_DOCK_SHOW_ZONE).contains(&cursor.y);
+    }
+    let inside = cursor.x >= dock.left
+        && cursor.x < dock.right
+        && cursor.y >= dock.top
+        && cursor.y < dock.bottom;
+    dragging || inside || (0..=SANDBOX_BAR_HEIGHT + SANDBOX_DOCK_KEEP_MARGIN).contains(&cursor.y)
+}
+
+#[cfg(windows)]
 fn bar_work_rect(screen_width: i32, screen_height: i32) -> windows_sys::Win32::Foundation::RECT {
     windows_sys::Win32::Foundation::RECT {
         left: 0,
@@ -2696,8 +2823,8 @@ fn ensure_sandbox_app(state: &mut SandboxBarState) -> Option<windows_sys::Win32:
 fn bar_timer(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, HWND_TOPMOST, IsWindowVisible, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
+        GetCursorPos, GetSystemMetrics, HWND_TOPMOST, SM_CXSCREEN, SW_HIDE, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
     };
     let Some(state) = get_bar_state(hwnd) else {
         return;
@@ -3134,6 +3261,95 @@ fn create_sandbox_bar_window(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn sandbox_app_style_preserves_maximize_and_strips_minimize() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_THICKFRAME,
+        };
+        let style = sandbox_app_window_style(WS_MAXIMIZEBOX | WS_MINIMIZEBOX);
+        assert_ne!(style & WS_MAXIMIZEBOX, 0);
+        assert_eq!(style & WS_MINIMIZEBOX, 0);
+        assert_ne!(style & WS_THICKFRAME, 0);
+    }
+    #[test]
+    fn dock_is_centered_and_reveals_only_near_top_edge() {
+        use windows_sys::Win32::Foundation::POINT;
+        let dock = bar_dock_rect(1920);
+        assert_eq!(dock.right - dock.left, SANDBOX_DOCK_WIDTH);
+        assert_eq!(dock.left, (1920 - SANDBOX_DOCK_WIDTH) / 2);
+        assert_eq!(dock.top, 0);
+        assert_eq!(dock.bottom, SANDBOX_BAR_HEIGHT);
+        // Hidden: only the top show-zone reveals it; the area where the dock will appear does not.
+        assert!(dock_visibility(
+            false,
+            false,
+            POINT {
+                x: 10,
+                y: SANDBOX_DOCK_SHOW_ZONE
+            },
+            &dock
+        ));
+        assert!(!dock_visibility(
+            false,
+            false,
+            POINT {
+                x: dock.left + 10,
+                y: 15
+            },
+            &dock
+        ));
+        // Shown: the dock stays while the cursor is on it, in the top keep band, or being dragged.
+        assert!(dock_visibility(
+            true,
+            false,
+            POINT {
+                x: dock.left + 10,
+                y: 15
+            },
+            &dock
+        ));
+        assert!(dock_visibility(
+            true,
+            false,
+            POINT {
+                x: 10,
+                y: SANDBOX_BAR_HEIGHT + SANDBOX_DOCK_KEEP_MARGIN
+            },
+            &dock
+        ));
+        assert!(!dock_visibility(
+            true,
+            false,
+            POINT {
+                x: 10,
+                y: SANDBOX_BAR_HEIGHT + SANDBOX_DOCK_KEEP_MARGIN + 1
+            },
+            &dock
+        ));
+        assert!(dock_visibility(true, true, POINT { x: 10, y: 300 }, &dock));
+        // The sandbox app gets the full screen; the dock floats above it.
+        let work = bar_work_rect(1920, 1080);
+        assert_eq!(
+            (work.left, work.top, work.right, work.bottom),
+            (0, 0, 1920, 1080)
+        );
+        // Very narrow screens clamp the dock to the available width.
+        let narrow = bar_dock_rect(160);
+        assert_eq!((narrow.left, narrow.right), (0, 160));
+    }
+
+    #[test]
+    fn sandbox_desktop_sddl_carries_low_mandatory_label() {
+        let sddl = sandbox_desktop_sddl("S-1-15-2-1", "S-1-5-5-0-1458560").unwrap();
+        assert!(
+            sddl.ends_with("S:(ML;;NW;;;LW)"),
+            "sandbox desktops need a low mandatory label for Low-integrity user32 init: {sddl}"
+        );
+        assert!(sddl.contains("(A;;0x001F01FF;;;S-1-5-18)"));
+        assert!(sddl.contains("(A;;0x000F00FF;;;S-1-15-2-1)"));
+        assert!(sddl.contains("(A;;0x000F00FF;;;S-1-5-5-0-1458560)"));
+    }
 
     #[test]
     fn nonce_generation_and_constant_time_verify() {

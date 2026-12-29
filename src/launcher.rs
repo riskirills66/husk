@@ -1137,35 +1137,46 @@ fn spawn_process_in_job(
         }
         // Probe a system executable that AppContainer tokens can normally execute.
         let probe_exe = crate::wide(r"C:\Windows\System32\cmd.exe");
-        let mut probe_cmd = crate::wide(r#""C:\Windows\System32\cmd.exe""#);
         let probe_wd = crate::wide(r"C:\Windows");
-        let mut probe_cmd_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-        let probe_cmd = unsafe {
-            CreateProcessAsUserW(
-                token,
-                probe_exe.as_ptr(),
-                probe_cmd.as_mut_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                0,
-                creation_flags,
-                environment,
-                probe_wd.as_ptr(),
-                &probe_startup.StartupInfo,
-                &mut probe_cmd_info,
-            )
-        };
-        let probe_cmd_error = io::Error::last_os_error();
-        crate::debug_log(&format!(
-            "spawn: cmd probe returned {probe_cmd} err={probe_cmd_error}"
-        ));
-        if probe_cmd != 0 {
-            unsafe {
-                windows_sys::Win32::System::Threading::TerminateProcess(probe_cmd_info.hProcess, 1);
-                windows_sys::Win32::Foundation::CloseHandle(probe_cmd_info.hThread);
-                windows_sys::Win32::Foundation::CloseHandle(probe_cmd_info.hProcess);
-            }
-        }
+        let run_cmd_probe =
+            |label: &str, env_ptr: *const core::ffi::c_void, dir_ptr: *const u16| {
+                let mut probe_cmd = crate::wide(r#""C:\Windows\System32\cmd.exe""#);
+                let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+                // SAFETY: diagnostic launch is terminated while still suspended.
+                let ok = unsafe {
+                    CreateProcessAsUserW(
+                        token,
+                        probe_exe.as_ptr(),
+                        probe_cmd.as_mut_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                        creation_flags,
+                        env_ptr,
+                        dir_ptr,
+                        &probe_startup.StartupInfo,
+                        &mut info,
+                    )
+                };
+                crate::debug_log(&format!(
+                    "spawn: {label} returned {ok} err={}",
+                    io::Error::last_os_error()
+                ));
+                if ok != 0 {
+                    unsafe {
+                        windows_sys::Win32::System::Threading::TerminateProcess(info.hProcess, 1);
+                        windows_sys::Win32::Foundation::CloseHandle(info.hThread);
+                        windows_sys::Win32::Foundation::CloseHandle(info.hProcess);
+                    }
+                }
+            };
+        run_cmd_probe("cmd env=null wd=null", std::ptr::null(), std::ptr::null());
+        run_cmd_probe("cmd env=real wd=null", environment, std::ptr::null());
+        run_cmd_probe(
+            "cmd env=null wd=C:\\Windows",
+            std::ptr::null(),
+            probe_wd.as_ptr(),
+        );
         // Probe without the AppContainer attribute list to isolate token/path from attributes.
         let mut plain_startup = startup;
         plain_startup.StartupInfo.cb =

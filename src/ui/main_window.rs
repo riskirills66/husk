@@ -21,13 +21,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CBN_SELCHANGE, CBS_DROPDOWNLIST, CW_USEDEFAULT, CreateMenu, CreatePopupMenu, CreateWindowExW,
     DestroyWindow, DispatchMessageW, DrawMenuBar, EN_CHANGE, ES_AUTOVSCROLL, ES_MULTILINE,
     ES_PASSWORD, ES_WANTRETURN, EnableMenuItem, GetMenu, GetMessageW, GetSubMenu, IDYES,
-    IsDialogMessageW, KillTimer, LB_ADDSTRING, LB_RESETCONTENT, LBS_NOINTEGRALHEIGHT, MB_ICONERROR,
-    MB_ICONWARNING, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MessageBoxW, PostQuitMessage, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SendMessageW, SetMenu, SetTimer, SetWindowPos, TranslateMessage, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_NOTIFY, WM_SIZE, WM_TIMER, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_GROUP,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    IsDialogMessageW, KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN,
+    LB_RESETCONTENT, LBN_DBLCLK, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, MB_ICONERROR, MB_ICONWARNING,
+    MB_OK, MB_YESNO, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MessageBoxW, PostQuitMessage, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+    SetMenu, SetTimer, SetWindowPos, TranslateMessage, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_DPICHANGED, WM_NOTIFY, WM_SIZE, WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_GROUP, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::model::{IdentityMode, Instance, InstanceState, LaunchMode, NetworkPolicy, Profile};
@@ -92,11 +93,15 @@ const VFS_REFRESH: i32 = 43;
 const VFS_IMPORT: i32 = 44;
 const VFS_DELETE: i32 = 45;
 const VFS_LIST: i32 = 46;
+const VFS_UP: i32 = 47;
+const VFS_EDIT: i32 = 48;
 
 const DESTRUCTIVE_CHECK: i32 = 50;
 
 const IDENTITY_DEDICATED: i32 = 60;
 const IDENTITY_SHARED: i32 = 61;
+
+const EDITOR_TEXT: i32 = 70;
 
 struct AppState {
     client: Option<UiClient>,
@@ -880,7 +885,7 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
             }
             if let Some(client) = app.client.as_mut() {
                 let client_ptr: *mut UiClient = client;
-                run_vfs_dialog(hwnd, client_ptr, &profile.id);
+                run_vfs_dialog(hwnd, client_ptr, &profile);
             }
         }
         IDC_RESET => {
@@ -1863,7 +1868,7 @@ struct VfsDialogState {
 
 const VFS_CLASS: &str = "HuskVfsDialog";
 
-fn run_vfs_dialog(parent: HWND, client: *mut UiClient, profile_id: &str) {
+fn run_vfs_dialog(parent: HWND, client: *mut UiClient, profile: &Profile) {
     if register_dialog_class(VFS_CLASS, vfs_wndproc).is_err() {
         return;
     }
@@ -1872,23 +1877,34 @@ fn run_vfs_dialog(parent: HWND, client: *mut UiClient, profile_id: &str) {
         return;
     };
     label(hwnd, VIRTUAL_FILESYSTEM, s(16), s(12), s(300), s(22));
-    label(hwnd, "Sandbox path", s(16), s(44), s(120), s(20));
-    edit(hwnd, VFS_PATH, s(16), s(64), s(592), s(24), false, false);
+    label(
+        hwnd,
+        &format!(
+            "Identity: {}",
+            profile_identity_badge(profile).unwrap_or("")
+        ),
+        s(16),
+        s(40),
+        s(400),
+        s(20),
+    );
+    label(hwnd, "Sandbox path", s(16), s(70), s(120), s(20));
+    edit(hwnd, VFS_PATH, s(16), s(90), s(592), s(24), false, false);
     label(
         hwnd,
         "Host source path (import)",
         s(16),
-        s(96),
+        s(122),
         s(220),
         s(20),
     );
-    edit(hwnd, VFS_SOURCE, s(16), s(116), s(500), s(24), false, false);
+    edit(hwnd, VFS_SOURCE, s(16), s(142), s(500), s(24), false, false);
     button(
         hwnd,
         "Browse…",
         VFS_BROWSE,
         s(528),
-        s(115),
+        s(141),
         s(80),
         s(26),
         false,
@@ -1897,21 +1913,29 @@ fn run_vfs_dialog(parent: HWND, client: *mut UiClient, profile_id: &str) {
         hwnd,
         "LISTBOX",
         "",
-        WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WS_VSCROLL | (LBS_NOINTEGRALHEIGHT as u32),
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_BORDER
+            | WS_TABSTOP
+            | WS_VSCROLL
+            | (LBS_NOINTEGRALHEIGHT as u32)
+            | (LBS_NOTIFY as u32),
         0,
         VFS_LIST,
         s(16),
-        s(156),
+        s(180),
         s(592),
-        s(220),
+        s(196),
     );
     let _ = list;
+    let button_y = s(388);
+    button(hwnd, "Up", VFS_UP, s(16), button_y, s(90), s(28), false);
     button(
         hwnd,
         "Refresh",
         VFS_REFRESH,
-        s(16),
-        s(388),
+        s(118),
+        button_y,
         s(90),
         s(28),
         false,
@@ -1920,8 +1944,8 @@ fn run_vfs_dialog(parent: HWND, client: *mut UiClient, profile_id: &str) {
         hwnd,
         "Import",
         VFS_IMPORT,
-        s(118),
-        s(388),
+        s(220),
+        button_y,
         s(90),
         s(28),
         false,
@@ -1930,8 +1954,18 @@ fn run_vfs_dialog(parent: HWND, client: *mut UiClient, profile_id: &str) {
         hwnd,
         "Delete",
         VFS_DELETE,
-        s(220),
-        s(388),
+        s(322),
+        button_y,
+        s(90),
+        s(28),
+        false,
+    );
+    button(
+        hwnd,
+        "Edit",
+        VFS_EDIT,
+        s(424),
+        button_y,
         s(90),
         s(28),
         false,
@@ -1941,7 +1975,7 @@ fn run_vfs_dialog(parent: HWND, client: *mut UiClient, profile_id: &str) {
         "Close",
         DLG_CANCEL,
         s(518),
-        s(388),
+        button_y,
         s(90),
         s(28),
         true,
@@ -1950,7 +1984,7 @@ fn run_vfs_dialog(parent: HWND, client: *mut UiClient, profile_id: &str) {
 
     let state = Box::into_raw(Box::new(VfsDialogState {
         client,
-        profile_id: profile_id.to_string(),
+        profile_id: profile.id.clone(),
     }));
     win::set_user_data(hwnd, state as isize);
     vfs_refresh(hwnd, unsafe { &*state });
@@ -2008,6 +2042,89 @@ fn vfs_refresh(hwnd: HWND, state: &VfsDialogState) {
     }
 }
 
+fn vfs_join_path(base: &str, name: &str) -> String {
+    let mut parts: Vec<&str> = base
+        .trim()
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    parts.push(name.trim_matches(['/', '\\']));
+    parts.join("/")
+}
+
+fn vfs_parent_path(path: &str) -> String {
+    let mut parts: Vec<&str> = path
+        .trim()
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    parts.pop();
+    parts.join("/")
+}
+
+fn vfs_selected_entry(hwnd: HWND) -> Option<String> {
+    let list = win::hwnd_from_id(hwnd, VFS_LIST);
+    // SAFETY: list is a live list box control.
+    let index = unsafe { SendMessageW(list, LB_GETCURSEL, 0, 0) };
+    if index < 0 {
+        return None;
+    }
+    // SAFETY: list is a live list box control.
+    let length = unsafe { SendMessageW(list, LB_GETTEXTLEN, index as usize, 0) };
+    if length < 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; length as usize + 1];
+    // SAFETY: list is a live list box and buffer is large enough for its text.
+    let copied = unsafe {
+        SendMessageW(
+            list,
+            LB_GETTEXT,
+            index as usize,
+            buffer.as_mut_ptr() as isize,
+        )
+    };
+    if copied < 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buffer[..copied as usize]))
+}
+
+fn vfs_open_editor(hwnd: HWND, state: &VfsDialogState, path: &str) {
+    let result = unsafe {
+        client_request(
+            state.client,
+            "vfs_read",
+            json!({"profile_id": state.profile_id, "path": path}),
+        )
+    };
+    match result {
+        Ok(value) => {
+            let content = value
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            run_editor_dialog(hwnd, state.client, &state.profile_id, path, content);
+        }
+        Err(message) => show_dialog_error(hwnd, DLG_ERROR, &message),
+    }
+}
+
+fn vfs_activate_selection(hwnd: HWND, state: &VfsDialogState) {
+    let Some(entry) = vfs_selected_entry(hwnd) else {
+        return;
+    };
+    let current = win::get_text(win::hwnd_from_id(hwnd, VFS_PATH));
+    if let Some(name) = entry.strip_suffix('/') {
+        let path = vfs_join_path(&current, name);
+        win::set_text(win::hwnd_from_id(hwnd, VFS_PATH), &path);
+        vfs_refresh(hwnd, state);
+    } else {
+        let path = vfs_join_path(&current, &entry);
+        vfs_open_editor(hwnd, state, &path);
+    }
+}
+
 unsafe extern "system" fn vfs_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -2021,7 +2138,13 @@ unsafe extern "system" fn vfs_wndproc(
     match msg {
         WM_COMMAND => {
             let id = win::lo_word(wparam) as i32;
-            if win::hi_word(wparam) == BN_CLICKED {
+            let notification = win::hi_word(wparam);
+            if id == VFS_LIST && notification == LBN_DBLCLK {
+                let state = unsafe { &*pointer };
+                vfs_activate_selection(hwnd, state);
+                return 0;
+            }
+            if notification == BN_CLICKED {
                 let state = unsafe { &*pointer };
                 match id {
                     DLG_CANCEL => {
@@ -2031,6 +2154,23 @@ unsafe extern "system" fn vfs_wndproc(
                         }
                     }
                     VFS_REFRESH => vfs_refresh(hwnd, state),
+                    VFS_UP => {
+                        let current = win::get_text(win::hwnd_from_id(hwnd, VFS_PATH));
+                        let parent = vfs_parent_path(&current);
+                        win::set_text(win::hwnd_from_id(hwnd, VFS_PATH), &parent);
+                        vfs_refresh(hwnd, state);
+                    }
+                    VFS_EDIT => match vfs_selected_entry(hwnd) {
+                        None => show_dialog_error(hwnd, DLG_ERROR, "Select a file to edit."),
+                        Some(entry) if entry.ends_with('/') => {
+                            show_dialog_error(hwnd, DLG_ERROR, "Cannot edit a directory.")
+                        }
+                        Some(entry) => {
+                            let current = win::get_text(win::hwnd_from_id(hwnd, VFS_PATH));
+                            let path = vfs_join_path(&current, &entry);
+                            vfs_open_editor(hwnd, state, &path);
+                        }
+                    },
                     VFS_BROWSE => {
                         if let Some(path) =
                             pick_file(hwnd, "Select file to import", "All files (*.*)\0*.*\0\0")
@@ -2078,6 +2218,159 @@ unsafe extern "system" fn vfs_wndproc(
             // SAFETY: closing the dialog ends its modal loop.
             unsafe {
                 DestroyWindow(hwnd);
+            }
+            0
+        }
+        WM_CTLCOLORSTATIC => win::static_color_proc(hwnd, msg, wparam, lparam),
+        _ => win::default_proc(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ---------- Virtual filesystem editor dialog ----------
+
+struct EditorState {
+    client: *mut UiClient,
+    profile_id: String,
+    path: String,
+    dirty: bool,
+    ready: bool,
+}
+
+const EDITOR_CLASS: &str = "HuskVfsEditorDialog";
+
+fn run_editor_dialog(
+    parent: HWND,
+    client: *mut UiClient,
+    profile_id: &str,
+    path: &str,
+    content: &str,
+) {
+    if register_dialog_class(EDITOR_CLASS, editor_wndproc).is_err() {
+        return;
+    }
+    let s = |value: i32| win::dpi_scale(parent, value);
+    let Ok(hwnd) = create_dialog(parent, EDITOR_CLASS, "Edit file", s(720), s(560), 0) else {
+        return;
+    };
+    label(
+        hwnd,
+        &format!("Editing: {path}"),
+        s(16),
+        s(12),
+        s(688),
+        s(22),
+    );
+    // shortcut: the Win32 multiline edit control may normalize line endings to CRLF; upgrade to a rich/raw editor only if a profile needs byte-exact line endings.
+    let editor = edit(hwnd, EDITOR_TEXT, s(16), s(42), s(688), s(400), false, true);
+    label_id(hwnd, "", DLG_ERROR, s(16), s(452), s(688), s(40));
+    button(hwnd, "Save", DLG_OK, s(500), s(500), s(100), s(28), true);
+    button(
+        hwnd,
+        "Cancel",
+        DLG_CANCEL,
+        s(614),
+        s(500),
+        s(90),
+        s(28),
+        false,
+    );
+    let state = Box::into_raw(Box::new(EditorState {
+        client,
+        profile_id: profile_id.to_string(),
+        path: path.to_string(),
+        dirty: false,
+        ready: false,
+    }));
+    win::set_user_data(hwnd, state as isize);
+    win::set_text(editor, content);
+    // SAFETY: state is the live editor state owned by this modal dialog.
+    unsafe {
+        (*state).ready = true;
+    }
+    win::modal_loop(hwnd, parent);
+    drop(unsafe { Box::from_raw(state) });
+}
+
+fn editor_confirm_discard(hwnd: HWND, state: &EditorState) -> bool {
+    !state.dirty
+        || message_box(
+            hwnd,
+            "Discard unsaved changes?",
+            "Husk",
+            MB_YESNO | MB_ICONWARNING,
+        ) == IDYES
+}
+
+unsafe extern "system" fn editor_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let pointer = win::user_data(hwnd) as *mut EditorState;
+    if pointer.is_null() {
+        return win::default_proc(hwnd, msg, wparam, lparam);
+    }
+    match msg {
+        WM_COMMAND => {
+            let id = win::lo_word(wparam) as i32;
+            let notification = win::hi_word(wparam);
+            if id == EDITOR_TEXT && notification == EN_CHANGE {
+                let state = unsafe { &mut *pointer };
+                if state.ready {
+                    state.dirty = true;
+                }
+                return 0;
+            }
+            if notification == BN_CLICKED {
+                let state = unsafe { &mut *pointer };
+                match id {
+                    DLG_OK => {
+                        let content = win::get_text(win::hwnd_from_id(hwnd, EDITOR_TEXT));
+                        let result = unsafe {
+                            client_request(
+                                state.client,
+                                "vfs_write",
+                                json!({
+                                    "profile_id": state.profile_id,
+                                    "path": state.path,
+                                    "content": content,
+                                }),
+                            )
+                        };
+                        match result {
+                            Ok(_) => {
+                                state.dirty = false;
+                                // SAFETY: closing the dialog ends its modal loop.
+                                unsafe {
+                                    DestroyWindow(hwnd);
+                                }
+                            }
+                            Err(message) => show_dialog_error(hwnd, DLG_ERROR, &message),
+                        }
+                    }
+                    DLG_CANCEL => {
+                        if editor_confirm_discard(hwnd, state) {
+                            state.dirty = false;
+                            // SAFETY: closing the dialog ends its modal loop.
+                            unsafe {
+                                DestroyWindow(hwnd);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            let state = unsafe { &mut *pointer };
+            if editor_confirm_discard(hwnd, state) {
+                state.dirty = false;
+                // SAFETY: closing the dialog ends its modal loop.
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
             }
             0
         }
@@ -2385,5 +2678,22 @@ unsafe extern "system" fn identity_wndproc(
         }
         WM_CTLCOLORSTATIC => win::static_color_proc(hwnd, msg, wparam, lparam),
         _ => win::default_proc(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vfs_path_join_and_parent_stay_relative() {
+        assert_eq!(vfs_join_path("", "docs"), "docs");
+        assert_eq!(vfs_join_path("docs", "notes.txt"), "docs/notes.txt");
+        assert_eq!(vfs_join_path("docs/", "notes.txt"), "docs/notes.txt");
+        assert_eq!(vfs_join_path("a\\b", "c"), "a/b/c");
+        assert_eq!(vfs_parent_path(""), "");
+        assert_eq!(vfs_parent_path("docs"), "");
+        assert_eq!(vfs_parent_path("docs/notes.txt"), "docs");
+        assert_eq!(vfs_parent_path("docs/sub/"), "docs");
     }
 }

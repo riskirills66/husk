@@ -2216,6 +2216,7 @@ impl ServiceCore {
         let launch_result = {
             let core_cell = std::cell::RefCell::new(&mut *self);
             let profile_for_desktop = profile.id.clone();
+            let profile_name_for_desktop = profile.name.clone();
             let mut on_desktop = |desktop: &str,
                                   package_sid: &str,
                                   logon_sid: &str|
@@ -2230,6 +2231,7 @@ impl ServiceCore {
                             "package_sid": package_sid,
                             "logon_sid": logon_sid,
                             "profile_id": profile_for_desktop,
+                            "profile_name": profile_name_for_desktop,
                         }),
                     )
                     .map(|_| ())
@@ -2392,7 +2394,6 @@ impl ServiceCore {
         let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
             return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
         };
-        let profile_id = profile_id.to_string();
         let Some(index) = self
             .instances
             .iter()
@@ -2407,7 +2408,15 @@ impl ServiceCore {
         if let Err(error) = self.require_instance_session(connection_id, &self.instances[index]) {
             return Self::error_response(request.id, error);
         }
+        match self.terminate_instance(index, "terminated process tree") {
+            Ok(()) => Response::ok(request.id, json!({"ok": true})),
+            Err(error) => Self::error_response(request.id, error),
+        }
+    }
+
+    fn terminate_instance(&mut self, index: usize, detail: &str) -> Result<(), ServiceError> {
         let mut instance = self.instances.remove(index);
+        let profile_id = instance.record.profile_id.clone();
         let process = self.processes.remove(&profile_id);
         let isolated = instance.record.launch_mode.is_isolated();
         if isolated {
@@ -2439,20 +2448,43 @@ impl ServiceCore {
         if let Err(error) = self.append_history(&instance) {
             self.instances.insert(index, instance);
             let _ = self.save_instances();
-            return Self::error_response(request.id, error);
+            return Err(ServiceError::new(error.code, error.message));
         }
         if let Err(error) = self.save_instances() {
-            return Self::error_response(request.id, error);
+            return Err(ServiceError::new(error.code, error.message));
         }
         let event = AuditEvent::new(AuditEventKind::Terminate, self.owner_sid.clone(), "ok")
             .profile(profile_id)
             .session(instance.record.session_id)
             .pid(instance.record.pid)
-            .detail("terminated process tree");
+            .detail(detail);
         if let Err(error) = self.record_audit(event) {
-            return Self::error_response(request.id, error);
+            return Err(ServiceError::new(error.code, error.message));
         }
-        Response::ok(request.id, json!({"ok": true}))
+        Ok(())
+    }
+
+    /// Terminates the isolated sandbox from its on-desktop control bar without a password.
+    pub fn bar_terminate(&mut self, session_id: u32, profile_id: Option<&str>) -> bool {
+        let target = profile_id
+            .and_then(|profile_id| {
+                self.instances.iter().position(|instance| {
+                    instance.record.profile_id == profile_id
+                        && instance.record.session_id == session_id
+                        && instance.record.launch_mode.is_isolated()
+                })
+            })
+            .or_else(|| {
+                self.instances.iter().position(|instance| {
+                    instance.record.session_id == session_id
+                        && instance.record.launch_mode.is_isolated()
+                })
+            });
+        let Some(index) = target else {
+            return false;
+        };
+        self.terminate_instance(index, "terminated from sandbox control bar")
+            .is_ok()
     }
 
     fn sandbox_root(&self, profile: &Profile) -> Result<std::path::PathBuf, ServiceError> {
@@ -3109,23 +3141,33 @@ fn session_reader_loop(
         };
         if frame.get("method").is_some() && frame.get("ok").is_none() {
             if let Ok(request) = serde_json::from_value::<Request>(frame) {
-                let home = match request.method.as_str() {
-                    "hotkey_lock" => Some(false),
-                    "hotkey_home" => Some(true),
-                    _ => None,
-                };
-                if let Some(home) = home {
+                let method = request.method.clone();
+                if matches!(
+                    method.as_str(),
+                    "hotkey_lock" | "hotkey_home" | "bar_terminate"
+                ) {
                     let profile_id = request
                         .params
                         .get("profile_id")
                         .and_then(Value::as_str)
                         .map(str::to_string);
                     let core = Arc::clone(&core);
-                    // The handler sends switch_default back over this same pipe; run it off the
-                    // reader thread so the reader can receive the session host's response.
+                    // These handlers send commands back over this same pipe; run them off the
+                    // reader thread so the reader can receive the session host's responses.
                     std::thread::spawn(move || {
                         if let Ok(mut guard) = core.lock() {
-                            guard.hotkey_lock(session_id, profile_id.as_deref(), home);
+                            match method.as_str() {
+                                "hotkey_lock" => {
+                                    guard.hotkey_lock(session_id, profile_id.as_deref(), false);
+                                }
+                                "hotkey_home" => {
+                                    guard.hotkey_lock(session_id, profile_id.as_deref(), true);
+                                }
+                                "bar_terminate" => {
+                                    guard.bar_terminate(session_id, profile_id.as_deref());
+                                }
+                                _ => {}
+                            }
                         }
                     });
                 }

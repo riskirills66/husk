@@ -757,6 +757,7 @@ struct DesktopEntry {
     handle: windows_sys::Win32::System::StationsAndDesktops::HDESK,
     package_sid: String,
     profile_id: Option<String>,
+    profile_name: String,
     hotkey_thread: Option<HotkeyThread>,
 }
 
@@ -928,6 +929,12 @@ impl SessionRuntime {
                             .get("profile_id")
                             .and_then(Value::as_str)
                             .map(str::to_string),
+                        profile_name: request
+                            .params
+                            .get("profile_name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Sandbox")
+                            .to_string(),
                         hotkey_thread: None,
                     },
                 );
@@ -997,11 +1004,13 @@ impl SessionRuntime {
             return;
         }
         let handle = entry.handle;
+        let profile_name = entry.profile_name.clone();
         let thread = spawn_desktop_hotkey_thread(
             handle,
             Arc::clone(&self.writer),
             Arc::clone(&self.active_profile),
             name,
+            &profile_name,
         );
         if let Some(entry) = self.desktops.get_mut(name) {
             entry.hotkey_thread = Some(thread);
@@ -2108,16 +2117,20 @@ fn spawn_desktop_hotkey_thread(
     writer: Arc<Mutex<PipeStream>>,
     active_profile: Arc<Mutex<Option<String>>>,
     desktop_name: &str,
+    profile_name: &str,
 ) -> HotkeyThread {
     use windows_sys::Win32::System::StationsAndDesktops::SetThreadDesktop;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MOD_ALT, MOD_CONTROL, RegisterHotKey, UnregisterHotKey,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, MSG, TranslateMessage, WM_HOTKEY,
+    };
     const HOTKEY_LOCK: i32 = 1;
     const HOTKEY_HOME: i32 = 2;
     let desktop_label = desktop_name.to_string();
+    let profile_label = profile_name.to_string();
     let desktop_raw = desktop as usize;
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let handle = thread::spawn(move || {
@@ -2127,6 +2140,11 @@ fn spawn_desktop_hotkey_thread(
             let _ = ready_tx.send((0u32, 0i32, 0i32, std::io::Error::last_os_error()));
             return;
         }
+        let bar = create_sandbox_bar_window(
+            Arc::clone(&writer),
+            Arc::clone(&active_profile),
+            &profile_label,
+        );
         let thread_id = unsafe { GetCurrentThreadId() };
         // SAFETY: thread is attached to the sandbox desktop.
         let lock_registered = unsafe {
@@ -2152,7 +2170,7 @@ fn spawn_desktop_hotkey_thread(
             home_registered,
             registration_error,
         ));
-        if lock_registered == 0 && home_registered == 0 {
+        if lock_registered == 0 && home_registered == 0 && bar.is_none() {
             return;
         }
         let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -2162,23 +2180,34 @@ fn spawn_desktop_hotkey_thread(
             if result <= 0 {
                 break;
             }
-            if msg.message != WM_HOTKEY {
-                continue;
-            }
-            let method = if msg.wParam as i32 == HOTKEY_LOCK {
-                "hotkey_lock"
+            if msg.message == WM_HOTKEY {
+                let method = if msg.wParam as i32 == HOTKEY_LOCK {
+                    "hotkey_lock"
+                } else {
+                    "hotkey_home"
+                };
+                let Some(profile_id) = active_profile.lock().ok().and_then(|active| active.clone())
+                else {
+                    continue;
+                };
+                let request = Request::new(1_000_000, method, json!({"profile_id": profile_id}));
+                if let Ok(mut writer) = writer.lock()
+                    && crate::ipc::write_frame(&mut *writer, &request).is_err()
+                {
+                    break;
+                }
             } else {
-                "hotkey_home"
-            };
-            let Some(profile_id) = active_profile.lock().ok().and_then(|active| active.clone())
-            else {
-                continue;
-            };
-            let request = Request::new(1_000_000, method, json!({"profile_id": profile_id}));
-            if let Ok(mut writer) = writer.lock()
-                && crate::ipc::write_frame(&mut *writer, &request).is_err()
-            {
-                break;
+                // SAFETY: message came from GetMessageW for this thread's windows.
+                unsafe {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+        if let Some(bar) = bar {
+            // SAFETY: bar belongs to this thread and its user-data box is released in WM_NCDESTROY.
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(bar);
             }
         }
         // SAFETY: release registered hotkeys on thread exit.
@@ -2199,13 +2228,223 @@ fn spawn_desktop_hotkey_thread(
         "session: desktop hotkeys desktop={desktop_label} tid={thread_id} lock={lock_registered} home={home_registered} err={error}"
     ));
     HotkeyThread {
-        thread_id: if lock_registered != 0 || home_registered != 0 {
-            thread_id
-        } else {
-            0
-        },
+        thread_id: if thread_id != 0 { thread_id } else { 0 },
         handle: Some(handle),
     }
+}
+
+#[cfg(windows)]
+struct SandboxBarState {
+    writer: Arc<Mutex<PipeStream>>,
+    active_profile: Arc<Mutex<Option<String>>>,
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn sandbox_bar_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, SetWindowLongPtrW, WM_COMMAND,
+        WM_NCDESTROY, WM_TIMER, WM_WINDOWPOSCHANGING,
+    };
+    match msg {
+        WM_COMMAND => {
+            let id = (wparam & 0xFFFF) as i32;
+            let pointer =
+                unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const SandboxBarState;
+            if !pointer.is_null() {
+                // SAFETY: pointer is owned by this window and cleared in WM_NCDESTROY.
+                let state = unsafe { &*pointer };
+                let method = match id {
+                    1 => Some("hotkey_home"),
+                    2 => Some("bar_terminate"),
+                    _ => None,
+                };
+                if let Some(method) = method
+                    && let Some(profile_id) = state
+                        .active_profile
+                        .lock()
+                        .ok()
+                        .and_then(|active| active.clone())
+                {
+                    let request =
+                        Request::new(1_000_000, method, json!({"profile_id": profile_id}));
+                    if let Ok(mut writer) = state.writer.lock() {
+                        let _ = crate::ipc::write_frame(&mut *writer, &request);
+                    }
+                }
+            }
+            0
+        }
+        WM_TIMER | WM_WINDOWPOSCHANGING => {
+            // Keep the control bar at the top even when a fullscreen app creates/raises its own
+            // topmost window.
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, HWND_TOPMOST, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOSIZE, SetWindowPos,
+            };
+            if msg == WM_TIMER {
+                let height = 36;
+                let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+                // SAFETY: hwnd is a live topmost popup owned by this thread.
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        width,
+                        height,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            0
+        }
+        WM_NCDESTROY => {
+            let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SandboxBarState;
+            if !pointer.is_null() {
+                // SAFETY: pointer was set with Box::into_raw and is released exactly once.
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(pointer));
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(windows)]
+fn create_sandbox_bar_window(
+    writer: Arc<Mutex<PipeStream>>,
+    active_profile: Arc<Mutex<Option<String>>>,
+    profile_name: &str,
+) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Graphics::Gdi::{COLOR_BTNFACE, GetSysColorBrush};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_LEFT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BS_PUSHBUTTON, CreateWindowExW, GWLP_USERDATA, GetSystemMetrics, HWND_TOPMOST,
+        RegisterClassW, SM_CXSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer, SetWindowLongPtrW,
+        SetWindowPos, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    };
+    static CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
+    let registered = *CLASS_REGISTERED.get_or_init(|| {
+        let class_name = crate::wide("HuskSandboxBar");
+        let mut window_class: WNDCLASSW = unsafe { std::mem::zeroed() };
+        window_class.lpfnWndProc = Some(sandbox_bar_wndproc);
+        window_class.hInstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        window_class.hbrBackground = unsafe { GetSysColorBrush(COLOR_BTNFACE) } as _;
+        window_class.lpszClassName = class_name.as_ptr();
+        // SAFETY: class_name is valid for the duration of the call and the wndproc is valid.
+        unsafe { RegisterClassW(&window_class) != 0 }
+    });
+    if !registered {
+        return None;
+    }
+    let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let bar_height = 36;
+    let title = crate::wide(&format!("Husk Sandbox — {profile_name}"));
+    let class_wide = crate::wide("HuskSandboxBar");
+    // SAFETY: class is registered and strings/module handles remain valid during creation.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class_wide.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            screen_width,
+            bar_height,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null(),
+        )
+    };
+    if hwnd.is_null() {
+        return None;
+    }
+    let state = Box::new(SandboxBarState {
+        writer,
+        active_profile,
+    });
+    // SAFETY: state is owned by the live window and released in WM_NCDESTROY.
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+    }
+    let label_text = crate::wide(profile_name);
+    let lock_text = crate::wide("Lock sandbox (Ctrl+Alt+L)");
+    let kill_text = crate::wide("Kill sandbox");
+    // Child coordinates use the bar's full width.
+    let button_height = 28;
+    let lock_x = (screen_width - 320).max(10);
+    let kill_x = (screen_width - 140).max(140);
+    // SAFETY: parent window is live; child controls are created on the same thread.
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        CreateWindowExW(
+            0,
+            crate::wide("STATIC").as_ptr(),
+            label_text.as_ptr(),
+            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
+            10,
+            6,
+            (lock_x - 20).max(40),
+            24,
+            hwnd,
+            std::ptr::null_mut(),
+            module,
+            std::ptr::null(),
+        );
+        CreateWindowExW(
+            0,
+            crate::wide("BUTTON").as_ptr(),
+            lock_text.as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+            lock_x,
+            4,
+            170,
+            button_height,
+            hwnd,
+            std::ptr::without_provenance_mut(1usize),
+            module,
+            std::ptr::null(),
+        );
+        CreateWindowExW(
+            0,
+            crate::wide("BUTTON").as_ptr(),
+            kill_text.as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
+            kill_x,
+            4,
+            120,
+            button_height,
+            hwnd,
+            std::ptr::without_provenance_mut(2usize),
+            module,
+            std::ptr::null(),
+        );
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            screen_width,
+            bar_height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        SetTimer(hwnd, 1, 1000, None);
+    }
+    Some(hwnd)
 }
 
 #[cfg(test)]

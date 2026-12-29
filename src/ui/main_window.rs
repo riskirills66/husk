@@ -1435,17 +1435,20 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, form: ProfileForm) -> Op
     } else {
         ADD_APPLICATION
     };
-    let hwnd = create_dialog(parent, PROFILE_CLASS, title, s(780), s(750), 0).ok()?;
-    label(hwnd, "Application name", s(16), s(12), s(400), s(20));
-    edit(hwnd, PF_NAME, s(16), s(32), s(732), s(24), false, false);
-    label(hwnd, "Executable", s(16), s(64), s(400), s(20));
+    let hwnd = create_dialog(parent, PROFILE_CLASS, title, s(780), s(476), 0).ok()?;
+    label(hwnd, "Application name", s(16), s(10), s(340), s(18));
+    edit(hwnd, PF_NAME, s(16), s(28), s(356), s(22), false, false);
+    label(hwnd, "Application identifier", s(408), s(10), s(340), s(18));
+    edit(hwnd, PF_APP_ID, s(408), s(28), s(356), s(22), false, false);
+
+    label(hwnd, "Executable", s(16), s(56), s(400), s(18));
     edit(
         hwnd,
         PF_EXECUTABLE,
         s(16),
-        s(84),
+        s(74),
         s(632),
-        s(24),
+        s(22),
         false,
         false,
     );
@@ -1454,48 +1457,48 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, form: ProfileForm) -> Op
         "Browse…",
         PF_BROWSE,
         s(656),
-        s(83),
+        s(73),
         s(92),
-        s(26),
+        s(24),
         false,
     );
-    label(hwnd, "Application identifier", s(16), s(116), s(400), s(20));
-    edit(hwnd, PF_APP_ID, s(16), s(136), s(732), s(24), false, false);
+
     label(
         hwnd,
         "Process names (one per line)",
         s(16),
-        s(168),
-        s(400),
-        s(20),
+        s(102),
+        s(356),
+        s(18),
     );
     edit(
         hwnd,
         PF_PROCESS_NAMES,
         s(16),
-        s(188),
-        s(732),
-        s(56),
+        s(121),
+        s(356),
+        s(42),
         false,
         true,
     );
     label(
         hwnd,
         "Helper rules (process name, or name = full path)",
-        s(16),
-        s(252),
-        s(500),
-        s(20),
+        s(408),
+        s(102),
+        s(356),
+        s(18),
     );
-    edit(hwnd, PF_HELPERS, s(16), s(272), s(732), s(48), false, true);
-    label(hwnd, "Launch mode", s(16), s(332), s(120), s(20));
+    edit(hwnd, PF_HELPERS, s(408), s(121), s(356), s(42), false, true);
+
+    label(hwnd, "Launch mode", s(16), s(172), s(100), s(18));
     radio(
         hwnd,
         "Isolated",
         PF_MODE_ISOLATED,
         s(120),
-        s(330),
-        s(130),
+        s(170),
+        s(120),
         s(22),
         true,
     );
@@ -1503,19 +1506,19 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, form: ProfileForm) -> Op
         hwnd,
         LAUNCHER_ONLY,
         PF_MODE_LAUNCHER,
-        s(270),
-        s(330),
-        s(150),
+        s(250),
+        s(170),
+        s(140),
         s(22),
         false,
     );
-    label(hwnd, "Identity mode", s(16), s(360), s(120), s(20));
+    label(hwnd, "Identity mode", s(408), s(172), s(100), s(18));
     radio(
         hwnd,
         "Dedicated user",
         PF_ID_DEDICATED,
-        s(120),
-        s(358),
+        s(512),
+        s(170),
         s(140),
         s(22),
         true,
@@ -1524,72 +1527,76 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, form: ProfileForm) -> Op
         hwnd,
         SHARED_IDENTITY,
         PF_ID_SHARED,
-        s(270),
-        s(358),
-        s(150),
+        s(656),
+        s(170),
+        s(120),
         s(22),
         false,
     );
-    label(hwnd, "Network policy", s(16), s(390), s(120), s(20));
+
+    label(hwnd, "Network policy", s(16), s(200), s(100), s(18));
     combo(
         hwnd,
         PF_NETWORK,
         s(120),
-        s(388),
+        s(198),
         s(160),
         s(200),
         &["Allow", "Block", "Restrict"],
     );
+    checkbox(hwnd, APPLOCK, PF_APPLOCK, s(408), s(198), s(100), s(22));
+    label(hwnd, IDLE_TIMEOUT_MINUTES, s(508), s(200), s(130), s(18));
+    edit(hwnd, PF_TIMEOUT, s(640), s(198), s(68), s(22), false, false);
+
     label(
         hwnd,
         "Permitted directories (one per line, read-only)",
         s(16),
-        s(418),
+        s(230),
         s(500),
-        s(20),
+        s(18),
     );
     edit(
         hwnd,
         PF_PERMITTED,
         s(16),
-        s(438),
+        s(248),
         s(732),
-        s(48),
+        s(40),
         false,
         true,
     );
+
     label(
         hwnd,
         "Network endpoints (protocol,address,port per line)",
         s(16),
-        s(492),
+        s(294),
         s(600),
-        s(20),
+        s(18),
     );
     edit(
         hwnd,
         PF_ENDPOINTS,
         s(16),
-        s(512),
+        s(312),
         s(732),
-        s(48),
+        s(40),
         false,
         true,
     );
-    checkbox(hwnd, APPLOCK, PF_APPLOCK, s(16), s(572), s(110), s(22));
-    label(hwnd, IDLE_TIMEOUT_MINUTES, s(150), s(574), s(180), s(20));
-    edit(hwnd, PF_TIMEOUT, s(340), s(572), s(80), s(24), false, false);
-    label_id(hwnd, "", PF_WARNING, s(16), s(604), s(732), s(42));
-    label_id(hwnd, "", PF_ERROR, s(16), s(650), s(732), s(34));
-    button(hwnd, "Save", DLG_OK, s(546), s(690), s(100), s(28), true);
+
+    label_id(hwnd, "", PF_WARNING, s(16), s(358), s(732), s(32));
+    label_id(hwnd, "", PF_ERROR, s(16), s(394), s(732), s(30));
+    button(hwnd, "Save", DLG_OK, s(546), s(436), s(100), s(26), true);
     button(
         hwnd,
         "Cancel",
         DLG_CANCEL,
         s(656),
-        s(690),
+        s(436),
         s(92),
-        s(28),
+        s(26),
         false,
     );
 

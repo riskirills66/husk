@@ -759,6 +759,7 @@ fn modify_permitted_dacl(
     package_sid: &str,
     revoke: bool,
     inherit: bool,
+    access_mask: u32,
 ) -> Result<(), SandboxError> {
     use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
@@ -767,7 +768,6 @@ fn modify_permitted_dacl(
         TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
     };
     use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
-    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
     let path_wide = crate::wide(&path.to_string_lossy());
     let mut old_dacl: *mut ACL = std::ptr::null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -808,7 +808,7 @@ fn modify_permitted_dacl(
         ptstrName: sid as windows_sys::core::PWSTR,
     };
     let access = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+        grfAccessPermissions: access_mask,
         grfAccessMode: if revoke { REVOKE_ACCESS } else { GRANT_ACCESS },
         grfInheritance: if inherit {
             windows_sys::Win32::Security::SUB_CONTAINERS_AND_OBJECTS_INHERIT
@@ -894,6 +894,7 @@ fn modify_permitted_dacl(
 }
 
 pub fn apply_permitted_read_grant(path: &str, package_sid: &str) -> Result<(), SandboxError> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
     let plan = permitted_read_acl_plan(path, package_sid)?;
     let path_ref = Path::new(&plan.path);
     if !path_ref.is_dir() {
@@ -902,32 +903,68 @@ pub fn apply_permitted_read_grant(path: &str, package_sid: &str) -> Result<(), S
             plan.path.display()
         )));
     }
-    modify_permitted_dacl(path_ref, package_sid, false, true)
+    modify_permitted_dacl(
+        path_ref,
+        package_sid,
+        false,
+        true,
+        FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+    )
 }
 
 pub fn revoke_permitted_read_grant(path: &str, package_sid: &str) -> Result<(), SandboxError> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
     let path_ref = Path::new(path);
     if !path_ref.exists() {
         return Ok(());
     }
-    modify_permitted_dacl(path_ref, package_sid, true, true)
+    modify_permitted_dacl(
+        path_ref,
+        package_sid,
+        true,
+        true,
+        FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+    )
 }
 
-/// Grants an AppContainer read/execute access to one executable and traverse/list access to its
-/// immediate directory without propagating inheritance through large directory trees.
+fn executable_ancestor_directories(executable_path: &Path) -> Vec<PathBuf> {
+    let mut ancestors = Vec::new();
+    let mut current = executable_path.parent().and_then(|parent| parent.parent());
+    while let Some(directory) = current {
+        ancestors.push(directory.to_path_buf());
+        current = directory.parent();
+    }
+    ancestors
+}
+
+/// Grants an AppContainer read/execute access to one executable, traverse/list to its immediate
+/// directory, and traverse to every ancestor up to the drive root without inheriting down trees.
 pub fn apply_executable_read_grant(
     executable: &str,
     package_sid: &str,
 ) -> Result<(), SandboxError> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_TRAVERSE,
+    };
     let executable_path = Path::new(executable);
     if !executable_path.is_file() {
         return Err(SandboxError::invalid(format!(
             "approved executable does not exist: {executable}"
         )));
     }
-    modify_permitted_dacl(executable_path, package_sid, false, false)?;
+    let read_execute = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+    modify_permitted_dacl(executable_path, package_sid, false, false, read_execute)?;
     if let Some(parent) = executable_path.parent() {
-        modify_permitted_dacl(parent, package_sid, false, false)?;
+        modify_permitted_dacl(parent, package_sid, false, false, read_execute)?;
+    }
+    for ancestor in executable_ancestor_directories(executable_path) {
+        modify_permitted_dacl(
+            &ancestor,
+            package_sid,
+            false,
+            false,
+            FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+        )?;
     }
     Ok(())
 }
@@ -940,14 +977,29 @@ pub fn revoke_executable_read_grant(
     executable: &str,
     package_sid: &str,
 ) -> Result<(), SandboxError> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_TRAVERSE,
+    };
     let executable_path = Path::new(executable);
+    let read_execute = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
     if executable_path.is_file() {
-        modify_permitted_dacl(executable_path, package_sid, true, false)?;
+        modify_permitted_dacl(executable_path, package_sid, true, false, read_execute)?;
     }
     if let Some(parent) = executable_path.parent()
         && parent.is_dir()
     {
-        modify_permitted_dacl(parent, package_sid, true, false)?;
+        modify_permitted_dacl(parent, package_sid, true, false, read_execute)?;
+    }
+    for ancestor in executable_ancestor_directories(executable_path) {
+        if ancestor.is_dir() {
+            modify_permitted_dacl(
+                &ancestor,
+                package_sid,
+                true,
+                false,
+                FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+            )?;
+        }
     }
     Ok(())
 }
@@ -2011,6 +2063,17 @@ mod tests {
         let error = validate_no_restricted_grants(&grants, &restricted).unwrap_err();
         assert_eq!(error.code, ErrorCode::PolicyFailed);
         validate_no_restricted_grants(&[allowed_text], &restricted).unwrap();
+    }
+
+    #[test]
+    fn executable_ancestors_cover_drive_root_without_the_immediate_parent() {
+        let ancestors = executable_ancestor_directories(Path::new(r"E:\Rizki\saldo_monitor.exe"));
+        assert_eq!(ancestors, vec![PathBuf::from(r"E:\")]);
+        let ancestors = executable_ancestor_directories(Path::new(r"C:\Apps\Tool\tool.exe"));
+        assert_eq!(
+            ancestors,
+            vec![PathBuf::from(r"C:\Apps"), PathBuf::from(r"C:\")]
+        );
     }
 
     #[test]

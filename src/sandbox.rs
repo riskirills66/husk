@@ -1,6 +1,6 @@
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -307,6 +307,111 @@ pub fn vfs_delete(root: &Path, requested: &str) -> Result<(), SandboxError> {
         fs::remove_dir_all(&path).map_err(|error| SandboxError::internal(error.to_string()))?;
     } else {
         fs::remove_file(&path).map_err(|error| SandboxError::internal(error.to_string()))?;
+    }
+    Ok(())
+}
+
+pub const VFS_EDIT_MAX_BYTES: usize = 1024 * 1024;
+
+fn vfs_text_file_path(root: &Path, requested: &str) -> Result<PathBuf, SandboxError> {
+    let parts = validate_vfs_relative_path(requested)?;
+    if parts.is_empty() {
+        return Err(SandboxError::vfs_denied("a file path is required"));
+    }
+    let path = confine_sandbox_path(root, requested)?;
+    if path.is_dir() {
+        return Err(SandboxError::vfs_denied(
+            "directories cannot be opened as text files",
+        ));
+    }
+    Ok(path)
+}
+
+pub fn vfs_read_text(root: &Path, requested: &str) -> Result<String, SandboxError> {
+    let path = vfs_text_file_path(root, requested)?;
+    let metadata = match fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(SandboxError::not_found("sandbox path not found"));
+        }
+        Err(error) => return Err(SandboxError::internal(error.to_string())),
+    };
+    if metadata.is_dir() {
+        return Err(SandboxError::vfs_denied(
+            "directories cannot be opened as text files",
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(SandboxError::vfs_denied(
+            "sandbox path is not a regular file",
+        ));
+    }
+    if metadata.len() > VFS_EDIT_MAX_BYTES as u64 {
+        return Err(SandboxError::vfs_denied(
+            "file exceeds the maximum editable size",
+        ));
+    }
+    let file = fs::File::open(&path).map_err(|error| SandboxError::internal(error.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(VFS_EDIT_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| SandboxError::internal(error.to_string()))?;
+    if bytes.len() > VFS_EDIT_MAX_BYTES {
+        return Err(SandboxError::vfs_denied(
+            "file exceeds the maximum editable size",
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err(SandboxError::vfs_denied(
+            "file contains NUL bytes and cannot be edited",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| SandboxError::vfs_denied("file is not valid UTF-8 text"))
+}
+
+pub fn vfs_write_text(root: &Path, requested: &str, content: &str) -> Result<(), SandboxError> {
+    if content.len() > VFS_EDIT_MAX_BYTES {
+        return Err(SandboxError::vfs_denied(
+            "content exceeds the maximum editable size",
+        ));
+    }
+    if content.contains('\0') {
+        return Err(SandboxError::vfs_denied("content contains NUL bytes"));
+    }
+    let path = vfs_text_file_path(root, requested)?;
+    if path.exists() && !path.is_file() {
+        return Err(SandboxError::vfs_denied(
+            "only regular files can be saved",
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| SandboxError::vfs_denied("a file path is required"))?;
+    if !parent.is_dir() {
+        return Err(SandboxError::not_found("parent directory not found"));
+    }
+    static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp = parent.join(format!(
+        ".husk-tmp-{}-{}",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let write_result = (|| -> io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp);
+        return Err(SandboxError::internal(error.to_string()));
+    }
+    if let Err(error) = fs::rename(&temp, &path) {
+        let _ = fs::remove_file(&temp);
+        return Err(SandboxError::internal(error.to_string()));
     }
     Ok(())
 }
@@ -2109,6 +2214,104 @@ mod tests {
         assert!(!root.join("docs").join("hello.txt").exists());
         assert!(vfs_delete(&root, "docs/hello.txt").is_err());
         assert!(outside.exists());
+    }
+
+    #[test]
+    fn vfs_text_read_write_and_validation() {
+        let temp = TempDir::new("vfs-text");
+        let root = temp.0.join("sandbox");
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(root.join("docs").join("old.txt"), b"old content").unwrap();
+
+        // UTF-8 read/write round trip.
+        vfs_write_text(&root, "docs/notes.txt", "héllo\r\nworld").unwrap();
+        assert_eq!(
+            vfs_read_text(&root, "docs/notes.txt").unwrap(),
+            "héllo\r\nworld"
+        );
+
+        // Empty, directory, traversal, root, and outside targets are rejected.
+        for bad in ["", "   ", "docs", ".", "..", "../outside.txt", r"C:\x.txt"] {
+            assert_eq!(
+                vfs_read_text(&root, bad).unwrap_err().code,
+                ErrorCode::VfsDenied,
+                "read {bad}"
+            );
+            assert_eq!(
+                vfs_write_text(&root, bad, "x").unwrap_err().code,
+                ErrorCode::VfsDenied,
+                "write {bad}"
+            );
+        }
+        vfs_write_text(&root, "docs/new.txt", "new").unwrap();
+        assert_eq!(vfs_read_text(&root, "docs/new.txt").unwrap(), "new");
+
+        // Missing parent directory is not created.
+        let error = vfs_write_text(&root, "missing/file.txt", "x").unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert!(!root.join("missing").exists());
+
+        // Oversized, NUL, and invalid UTF-8 content are rejected.
+        let big = "a".repeat(VFS_EDIT_MAX_BYTES + 1);
+        assert_eq!(
+            vfs_write_text(&root, "docs/big.txt", &big)
+                .unwrap_err()
+                .code,
+            ErrorCode::VfsDenied
+        );
+        assert!(!root.join("docs").join("big.txt").exists());
+        assert_eq!(
+            vfs_write_text(&root, "docs/nul.txt", "a\0b")
+                .unwrap_err()
+                .code,
+            ErrorCode::VfsDenied
+        );
+        fs::write(root.join("docs").join("nul.bin"), b"a\0b").unwrap();
+        assert_eq!(
+            vfs_read_text(&root, "docs/nul.bin").unwrap_err().code,
+            ErrorCode::VfsDenied
+        );
+        fs::write(root.join("docs").join("bad.bin"), [0xff, 0xfe]).unwrap();
+        assert_eq!(
+            vfs_read_text(&root, "docs/bad.bin").unwrap_err().code,
+            ErrorCode::VfsDenied
+        );
+        fs::write(root.join("docs").join("big.txt"), vec![b'a'; VFS_EDIT_MAX_BYTES + 1]).unwrap();
+        assert_eq!(
+            vfs_read_text(&root, "docs/big.txt").unwrap_err().code,
+            ErrorCode::VfsDenied
+        );
+        // A file at the limit is still readable.
+        let max = "b".repeat(VFS_EDIT_MAX_BYTES);
+        vfs_write_text(&root, "docs/max.txt", &max).unwrap();
+        assert_eq!(vfs_read_text(&root, "docs/max.txt").unwrap().len(), VFS_EDIT_MAX_BYTES);
+    }
+
+    #[test]
+    fn vfs_text_failed_save_keeps_original_and_cleans_temp() {
+        let temp = TempDir::new("vfs-text-atomic");
+        let root = temp.0.join("sandbox");
+        fs::create_dir_all(&root).unwrap();
+        vfs_write_text(&root, "config.json", "original").unwrap();
+        let destination = root.join("config.json");
+        let mut permissions = fs::metadata(&destination).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&destination, permissions).unwrap();
+
+        // Replacing a read-only file fails, leaving the original and no temp file behind.
+        let error = vfs_write_text(&root, "config.json", "changed").unwrap_err();
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "original");
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".husk-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
+
+        let mut permissions = fs::metadata(&destination).unwrap().permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(&destination, permissions).unwrap();
     }
 
     #[test]

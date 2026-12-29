@@ -907,6 +907,8 @@ impl ServiceCore {
             "switch" => self.handle_switch(connection_id, request),
             "minimize" => self.handle_minimize(connection_id, request),
             "vfs_list" => self.handle_vfs_list(connection_id, request, now_ms),
+            "vfs_read" => self.handle_vfs_read(connection_id, request, now_ms),
+            "vfs_write" => self.handle_vfs_write(connection_id, request, now_ms),
             "vfs_import" => self.handle_vfs_import(connection_id, request, now_ms),
             "vfs_delete" => self.handle_vfs_delete(connection_id, request, now_ms),
             "reset_sandbox" => {
@@ -2601,7 +2603,10 @@ impl ServiceCore {
         let metadata = sandbox::read_sandbox_metadata(&self.store, &profile_guid)
             .map_err(|error| ServiceError::new(error.code, error.message))?
             .ok_or_else(|| {
-                ServiceError::new(ErrorCode::NotFound, "sandbox storage is not initialized")
+                ServiceError::new(
+                    ErrorCode::NotFound,
+                    "sandbox storage is not initialized; launch the application once first",
+                )
             })?;
         Ok(std::path::PathBuf::from(metadata.package_root))
     }
@@ -2639,6 +2644,80 @@ impl ServiceCore {
             }
             Err(error) => Response::error(request.id, error.code, error.message),
         }
+    }
+
+    fn handle_vfs_read(&mut self, connection_id: u64, request: &Request, now_ms: u64) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let Some(path) = request.params.get("path").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "path is required");
+        };
+        let Some(profile) = self.config.find_profile(profile_id).cloned() else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
+        };
+        if !profile.is_isolated() {
+            return Response::error(
+                request.id,
+                ErrorCode::PolicyFailed,
+                "virtual filesystem is only available for isolated profiles",
+            );
+        }
+        let root = match self.sandbox_root(&profile) {
+            Ok(root) => root,
+            Err(error) => return Self::error_response(request.id, error),
+        };
+        match sandbox::vfs_read_text(&root, path) {
+            Ok(content) => Response::ok(request.id, json!({"content": content})),
+            Err(error) => Response::error(request.id, error.code, error.message),
+        }
+    }
+
+    fn handle_vfs_write(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let Some(path) = request.params.get("path").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "path is required");
+        };
+        let Some(content) = request.params.get("content").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "content is required");
+        };
+        let Some(profile) = self.config.find_profile(profile_id).cloned() else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
+        };
+        if !profile.is_isolated() {
+            return Response::error(
+                request.id,
+                ErrorCode::PolicyFailed,
+                "virtual filesystem is only available for isolated profiles",
+            );
+        }
+        let root = match self.sandbox_root(&profile) {
+            Ok(root) => root,
+            Err(error) => return Self::error_response(request.id, error),
+        };
+        if let Err(error) = sandbox::vfs_write_text(&root, path, content) {
+            return Response::error(request.id, error.code, error.message);
+        }
+        let event = AuditEvent::new(AuditEventKind::ProfileChange, self.owner_sid.clone(), "ok")
+            .profile(profile_id)
+            .detail(format!("virtual filesystem file saved: {path}"));
+        if let Err(error) = self.record_audit(event) {
+            return Self::error_response(request.id, error);
+        }
+        Response::ok(request.id, json!({"ok": true}))
     }
 
     fn handle_vfs_import(
@@ -4069,6 +4148,47 @@ mod tests {
         }
     }
 
+    fn isolated_profile(id: &str, guid: &str, mode: IdentityMode) -> Profile {
+        Profile {
+            id: id.into(),
+            name: "App".into(),
+            executable: r"C:\App\app.exe".into(),
+            app_id: "app".into(),
+            process_names: vec!["app.exe".into()],
+            helper_rules: vec![],
+            launch_mode: crate::model::LaunchMode::Isolated,
+            identity_mode: Some(mode),
+            permitted_paths: vec![],
+            network_policy: crate::model::NetworkPolicy::Allow,
+            network_endpoints: vec![],
+            applock: crate::model::AppLockConfig::default(),
+            sandbox_guid: Some(guid.into()),
+            dedicated_user_name: None,
+            dedicated_user_sid: None,
+            cleanup_required: false,
+        }
+    }
+
+    fn write_profile_storage(
+        store: &Store,
+        profile: &Profile,
+        root: &std::path::Path,
+        content: &str,
+    ) {
+        fs::create_dir_all(root).unwrap();
+        fs::write(root.join("config.txt"), content).unwrap();
+        let metadata = sandbox::SandboxMetadata {
+            schema_version: 1,
+            appcontainer_name: sandbox::appcontainer_profile_name(&sandbox::normalize_profile_guid(profile)),
+            package_sid: "S-1-15-2-1".into(),
+            package_root: root.to_string_lossy().into_owned(),
+            granted_paths: vec![],
+            executable_grants: vec![],
+        };
+        sandbox::write_sandbox_metadata(store, &sandbox::normalize_profile_guid(profile), &metadata)
+            .unwrap();
+    }
+
     #[test]
     fn owner_sid_check_and_image_check() {
         let temp = TempDir::new("ui-image");
@@ -4359,5 +4479,173 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(active_dir.is_dir());
         assert!(!orphan_dir.exists());
+    }
+
+    #[test]
+    fn vfs_service_requires_grant_and_reads_writes_audits() {
+        let temp = TempDir::new("vfs-service");
+        let store = Store::new(&temp.0);
+        let mut core = ServiceCore::new(OWNER.to_string(), store.clone()).unwrap();
+        let now = 7_000_000u64;
+
+        let existing = isolated_profile("existing", "guid-existing", IdentityMode::ExistingUser);
+        let mut dedicated =
+            isolated_profile("dedicated", "guid-dedicated", IdentityMode::DedicatedUser);
+        dedicated.dedicated_user_name = Some("HuskDedicated".into());
+        dedicated.dedicated_user_sid = Some("S-1-5-21-9".into());
+        let existing_root = temp.0.join("package-existing");
+        let dedicated_root = temp.0.join("package-dedicated");
+        write_profile_storage(&store, &existing, &existing_root, "original existing");
+        write_profile_storage(&store, &dedicated, &dedicated_root, "original dedicated");
+        core.config.profiles.push(existing);
+        core.config.profiles.push(dedicated);
+        core.config.profiles.push(isolated_profile(
+            "uninitialized",
+            "guid-uninitialized",
+            IdentityMode::ExistingUser,
+        ));
+
+        // Without a management grant every VFS method is refused and nothing changes.
+        for (id, method, params) in [
+            (
+                1,
+                "vfs_list",
+                json!({"profile_id": "existing", "path": ""}),
+            ),
+            (
+                2,
+                "vfs_read",
+                json!({"profile_id": "existing", "path": "config.txt"}),
+            ),
+            (
+                3,
+                "vfs_write",
+                json!({"profile_id": "existing", "path": "config.txt", "content": "refused"}),
+            ),
+        ] {
+            let response = core.handle_request(9, &Request::new(id, method, params), now);
+            assert_eq!(
+                response.error.unwrap().code,
+                ErrorCode::AuthRequired,
+                "{method}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(existing_root.join("config.txt")).unwrap(),
+            "original existing"
+        );
+
+        let setup = Request::new(
+            4,
+            "setup_password",
+            json!({"password": "correct horse battery"}),
+        );
+        assert!(core.handle_request(1, &setup, now).ok);
+        let auth = Request::new(
+            5,
+            "authenticate",
+            json!({"password": "correct horse battery"}),
+        );
+        assert!(core.handle_request(1, &auth, now + 1).ok);
+
+        for (profile_id, root, original) in [
+            ("existing", &existing_root, "original existing"),
+            ("dedicated", &dedicated_root, "original dedicated"),
+        ] {
+            let response = core.handle_request(
+                1,
+                &Request::new(
+                    10,
+                    "vfs_list",
+                    json!({"profile_id": profile_id, "path": ""}),
+                ),
+                now + 2,
+            );
+            assert!(response.ok, "list {profile_id}");
+            let entries = response.result.unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .clone();
+            assert!(entries.iter().any(|entry| entry["name"] == "config.txt"));
+
+            let response = core.handle_request(
+                1,
+                &Request::new(
+                    11,
+                    "vfs_read",
+                    json!({"profile_id": profile_id, "path": "config.txt"}),
+                ),
+                now + 3,
+            );
+            assert!(response.ok, "read {profile_id}");
+            assert_eq!(response.result.unwrap()["content"], original);
+
+            let edited = format!("edited-{profile_id}-not-in-audit");
+            let response = core.handle_request(
+                1,
+                &Request::new(
+                    12,
+                    "vfs_write",
+                    json!({"profile_id": profile_id, "path": "config.txt", "content": edited}),
+                ),
+                now + 4,
+            );
+            assert!(response.ok, "write {profile_id}");
+            assert_eq!(response.result.unwrap()["ok"], true);
+            assert_eq!(
+                fs::read_to_string(root.join("config.txt")).unwrap(),
+                edited
+            );
+        }
+
+        // Uninitialized storage reports the launch guidance and creates nothing.
+        let response = core.handle_request(
+            1,
+            &Request::new(
+                13,
+                "vfs_list",
+                json!({"profile_id": "uninitialized", "path": ""}),
+            ),
+            now + 5,
+        );
+        let error = response.error.unwrap();
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert_eq!(
+            error.message,
+            "sandbox storage is not initialized; launch the application once first"
+        );
+        assert!(!store.sandbox_dir("guid-uninitialized").exists());
+
+        // A failed save leaves the original file untouched and audits nothing for it.
+        let locked = existing_root.join("locked.txt");
+        fs::write(&locked, "keep original").unwrap();
+        let mut permissions = fs::metadata(&locked).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&locked, permissions).unwrap();
+        let response = core.handle_request(
+            1,
+            &Request::new(
+                14,
+                "vfs_write",
+                json!({"profile_id": "existing", "path": "locked.txt", "content": "must not apply"}),
+            ),
+            now + 6,
+        );
+        assert_eq!(response.error.unwrap().code, ErrorCode::Internal);
+        assert_eq!(fs::read_to_string(&locked).unwrap(), "keep original");
+        let mut permissions = fs::metadata(&locked).unwrap().permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(&locked, permissions).unwrap();
+
+        // Successful saves are audited with profile ID and relative path, never content.
+        let log = fs::read_to_string(core.store.audit_path()).unwrap();
+        assert!(log.contains("\"event\":\"profile_change\""));
+        assert!(log.contains("\"profile_id\":\"existing\""));
+        assert!(log.contains("\"profile_id\":\"dedicated\""));
+        assert!(log.contains("\"result\":\"ok\""));
+        assert!(log.contains("virtual filesystem file saved: config.txt"));
+        assert!(!log.contains("edited-existing-not-in-audit"));
+        assert!(!log.contains("edited-dedicated-not-in-audit"));
+        assert!(!log.contains("must not apply"));
     }
 }

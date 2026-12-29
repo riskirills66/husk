@@ -2216,22 +2216,25 @@ impl ServiceCore {
         let launch_result = {
             let core_cell = std::cell::RefCell::new(&mut *self);
             let profile_for_desktop = profile.id.clone();
-            let mut on_desktop =
-                |desktop: &str, package_sid: &str| -> Result<(), launcher::LaunchError> {
-                    core_cell
-                        .borrow_mut()
-                        .send_session_command(
-                            session_id,
-                            "create_desktop",
-                            json!({
-                                "name": desktop,
-                                "package_sid": package_sid,
-                                "profile_id": profile_for_desktop,
-                            }),
-                        )
-                        .map(|_| ())
-                        .map_err(|error| launcher::LaunchError::new(error.code, error.message))
-                };
+            let mut on_desktop = |desktop: &str,
+                                  package_sid: &str,
+                                  logon_sid: &str|
+             -> Result<(), launcher::LaunchError> {
+                core_cell
+                    .borrow_mut()
+                    .send_session_command(
+                        session_id,
+                        "create_desktop",
+                        json!({
+                            "name": desktop,
+                            "package_sid": package_sid,
+                            "logon_sid": logon_sid,
+                            "profile_id": profile_for_desktop,
+                        }),
+                    )
+                    .map(|_| ())
+                    .map_err(|error| launcher::LaunchError::new(error.code, error.message))
+            };
             let profile_for_broker = profile.id.clone();
             let mut before_resume = |pid: u32| -> Result<(), launcher::LaunchError> {
                 core_cell

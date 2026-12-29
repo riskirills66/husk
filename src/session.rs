@@ -468,12 +468,15 @@ pub fn validate_package_sid_text(package_sid: &str) -> bool {
 
 /// Minimal desktop DACL: the package can create/enumerate windows and receive input,
 /// but cannot switch the desktop or take ownership; SYSTEM keeps switch rights for the host.
-pub fn sandbox_desktop_sddl(package_sid: &str) -> Result<String, String> {
+pub fn sandbox_desktop_sddl(package_sid: &str, logon_sid: &str) -> Result<String, String> {
     if !validate_package_sid_text(package_sid) {
         return Err("invalid package SID for desktop ACL".into());
     }
+    if !validate_package_sid_text(logon_sid) {
+        return Err("invalid logon SID for desktop ACL".into());
+    }
     Ok(format!(
-        "D:PAI(A;;0x001F01FF;;;S-1-5-18)(A;;0x000F00FF;;;{package_sid})"
+        "D:PAI(A;;0x001F01FF;;;S-1-5-18)(A;;0x000F00FF;;;{package_sid})(A;;0x000F00FF;;;{logon_sid})"
     ))
 }
 
@@ -645,6 +648,7 @@ fn modify_window_station_ace(package_sid: &str, grant: bool) -> Result<(), Strin
 fn create_desktop_with_acl(
     name: &str,
     package_sid: &str,
+    logon_sid: &str,
 ) -> Result<windows_sys::Win32::System::StationsAndDesktops::HDESK, String> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{
@@ -654,7 +658,7 @@ fn create_desktop_with_acl(
     use windows_sys::Win32::System::StationsAndDesktops::{CreateDesktopW, OpenDesktopW};
     let bare =
         normalize_desktop_name(name).ok_or_else(|| "invalid sandbox desktop name".to_string())?;
-    let sddl = sandbox_desktop_sddl(package_sid)?;
+    let sddl = sandbox_desktop_sddl(package_sid, logon_sid)?;
     let name_wide = crate::wide(&bare);
     // SAFETY: name_wide is NUL-terminated; open an existing desktop if already created.
     let existing = unsafe { OpenDesktopW(name_wide.as_ptr(), 0, 0, SANDBOX_DESKTOP_ACCESS) };
@@ -859,10 +863,13 @@ impl SessionRuntime {
         let Some(package_sid) = request.params.get("package_sid").and_then(Value::as_str) else {
             return Response::error(request.id, ErrorCode::Invalid, "package_sid is required");
         };
+        let Some(logon_sid) = request.params.get("logon_sid").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "logon_sid is required");
+        };
         let Some(name) = normalize_desktop_name(raw_name) else {
             return Response::error(request.id, ErrorCode::Invalid, "invalid desktop name");
         };
-        match create_desktop_with_acl(&name, package_sid) {
+        match create_desktop_with_acl(&name, package_sid, logon_sid) {
             Ok(handle) => {
                 if let Err(message) = modify_window_station_ace(package_sid, true) {
                     // SAFETY: handle was created above.

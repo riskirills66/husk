@@ -436,8 +436,8 @@ fn acceptance_desktop_acl_and_switch_rules() {
         husk::session::normalize_desktop_name("HuskSandbox-guid-1"),
         Some("HuskSandbox-guid-1".into())
     );
-    let sddl_a = husk::session::sandbox_desktop_sddl("S-1-15-2-1").unwrap();
-    let sddl_b = husk::session::sandbox_desktop_sddl("S-1-15-2-2").unwrap();
+    let sddl_a = husk::session::sandbox_desktop_sddl("S-1-15-2-1", "S-1-5-5-0-1458560").unwrap();
+    let sddl_b = husk::session::sandbox_desktop_sddl("S-1-15-2-2", "S-1-5-5-0-1458560").unwrap();
     assert_ne!(
         sddl_a, sddl_b,
         "sibling package SIDs must have distinct desktop DACLs"

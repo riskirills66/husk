@@ -654,6 +654,57 @@ pub fn launch_launcher_only(plan: &LaunchPlan) -> Result<LaunchedProcess, Launch
     result
 }
 
+fn token_logon_sid(token: HANDLE) -> Result<String, LaunchError> {
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, SID_AND_ATTRIBUTES, TOKEN_GROUPS, TokenGroups,
+    };
+    use windows_sys::Win32::System::SystemServices::SE_GROUP_LOGON_ID;
+    let mut needed: u32 = 0;
+    // SAFETY: sizing call with a null buffer is documented.
+    unsafe {
+        GetTokenInformation(token, TokenGroups, std::ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        return Err(LaunchError::identity(
+            "cannot size the identity token group list",
+        ));
+    }
+    let mut buffer = vec![0u8; needed as usize];
+    // SAFETY: buffer is writable for needed bytes.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenGroups,
+            buffer.as_mut_ptr() as *mut core::ffi::c_void,
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(LaunchError::identity(
+            "cannot read the identity token group list",
+        ));
+    }
+    // SAFETY: buffer holds a TOKEN_GROUPS header followed by GroupCount entries.
+    let groups = unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const TOKEN_GROUPS) };
+    let first = unsafe {
+        buffer
+            .as_ptr()
+            .add(std::mem::offset_of!(TOKEN_GROUPS, Groups)) as *const SID_AND_ATTRIBUTES
+    };
+    for index in 0..groups.GroupCount as usize {
+        // SAFETY: TOKEN_GROUPS offset points to GroupCount SID_AND_ATTRIBUTES entries.
+        let group = unsafe { &*first.add(index) };
+        if group.Attributes & (SE_GROUP_LOGON_ID as u32) != 0 {
+            return crate::sandbox::sid_to_string_for_check(group.Sid)
+                .map_err(|error| LaunchError::identity(error.message));
+        }
+    }
+    Err(LaunchError::identity(
+        "identity token has no interactive logon SID",
+    ))
+}
+
 /// Launches an isolated plan using the resolved profile identity and overridden environment.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_isolated(
@@ -661,7 +712,7 @@ pub fn launch_isolated(
     profile: &Profile,
     context: &LaunchContext,
     store: &crate::config::Store,
-    on_desktop: &mut dyn FnMut(&str, &str) -> Result<(), LaunchError>,
+    on_desktop: &mut dyn FnMut(&str, &str, &str) -> Result<(), LaunchError>,
     before_resume: &mut dyn FnMut(u32) -> Result<(), LaunchError>,
 ) -> Result<LaunchedProcess, LaunchError> {
     if plan.launch_mode != LaunchMode::Isolated {
@@ -784,7 +835,8 @@ pub fn launch_isolated(
         return Err(LaunchError::new(error.code, error.message));
     }
     crate::debug_log("launch_isolated: creating desktop");
-    if let Err(error) = on_desktop(&effective_plan.desktop_name, &package_sid) {
+    let logon_sid = token_logon_sid(identity.token.raw())?;
+    if let Err(error) = on_desktop(&effective_plan.desktop_name, &package_sid, &logon_sid) {
         crate::network::remove_profile_filters(&wfp_filter_ids);
         revoke_launch_grants(&granted_paths, executable_grant.as_deref(), &package_sid);
         return Err(error);

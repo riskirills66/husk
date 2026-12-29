@@ -958,6 +958,42 @@ pub fn merge_environment_block(
     }
 }
 
+type CreateAppContainerTokenFn = unsafe extern "system" fn(
+    token: HANDLE,
+    capabilities: *const windows_sys::Win32::Security::SECURITY_CAPABILITIES,
+    appcontainer_token: *mut HANDLE,
+) -> i32;
+
+/// Builds the AppContainer primary token explicitly; CreateProcessAsUser's attribute path
+/// resolves the per-user AppContainer profile in the caller's context and fails under SYSTEM.
+fn create_app_container_token(
+    token: HANDLE,
+    capabilities: &windows_sys::Win32::Security::SECURITY_CAPABILITIES,
+) -> Result<HANDLE, io::Error> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    let module_name = crate::wide("kernelbase.dll");
+    // SAFETY: module_name is NUL-terminated UTF-16.
+    let module = unsafe { GetModuleHandleW(module_name.as_ptr()) };
+    if module.is_null() {
+        return Err(io::Error::from_raw_os_error(127));
+    }
+    // SAFETY: the proc name is NUL-terminated and module is loaded.
+    let procedure =
+        unsafe { GetProcAddress(module, c"CreateAppContainerToken".as_ptr() as *const u8) };
+    let Some(procedure) = procedure else {
+        return Err(io::Error::from_raw_os_error(127));
+    };
+    // SAFETY: CreateAppContainerToken has this documented signature on supported Windows.
+    let function: CreateAppContainerTokenFn = unsafe { std::mem::transmute(procedure) };
+    let mut appcontainer_token: HANDLE = std::ptr::null_mut();
+    // SAFETY: token is an open primary token and capabilities references live SIDs.
+    let ok = unsafe { function(token, capabilities, &mut appcontainer_token) };
+    if ok == 0 || appcontainer_token.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(appcontainer_token)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_process_in_job(
     token: HANDLE,
@@ -994,25 +1030,8 @@ fn spawn_process_in_job(
     // UpdateProcThreadAttribute stores lpValue pointers until DeleteProcThreadAttributeList.
     let mut security_holder: Option<(Vec<SID_AND_ATTRIBUTES>, Box<SECURITY_CAPABILITIES>)> = None;
     let mut creation_flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+    let mut appcontainer_token: HANDLE = std::ptr::null_mut();
     if let Some(package_sid) = package_sid {
-        startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-        let mut size: usize = 0;
-        // SAFETY: sizing call with null list is documented.
-        unsafe {
-            InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
-        }
-        if size == 0 {
-            return Err(LaunchError::internal("cannot size process attribute list"));
-        }
-        attribute_buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
-        attribute_list = attribute_buffer.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
-        // SAFETY: attribute_buffer is suitably sized for one attribute.
-        if unsafe { InitializeProcThreadAttributeList(attribute_list, 1, 0, &mut size) } == 0 {
-            return Err(LaunchError::internal(format!(
-                "cannot initialize process attribute list: {}",
-                io::Error::last_os_error()
-            )));
-        }
         package_psid = crate::sandbox::string_sid_to_psid(package_sid)
             .map_err(|error| LaunchError::new(error.code, error.message))?;
         capability_sids =
@@ -1035,35 +1054,70 @@ fn spawn_process_in_job(
             CapabilityCount: entries.len() as u32,
             Reserved: 0,
         });
-        // SAFETY: Box keeps the SECURITY_CAPABILITIES address stable until the list is destroyed.
-        let updated = unsafe {
-            UpdateProcThreadAttribute(
-                attribute_list,
-                0,
-                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
-                &*capabilities as *const SECURITY_CAPABILITIES as *const core::ffi::c_void,
-                std::mem::size_of::<SECURITY_CAPABILITIES>(),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        };
-        if updated == 0 {
-            let error = io::Error::last_os_error();
-            // SAFETY: attribute_list was initialized above.
-            unsafe {
-                DeleteProcThreadAttributeList(attribute_list);
-                LocalFree(package_psid);
-                for sid in &capability_sids {
-                    LocalFree(*sid);
-                }
+        match create_app_container_token(token, &capabilities) {
+            Ok(app_token) => {
+                appcontainer_token = app_token;
+                startup.StartupInfo.cb = std::mem::size_of::<
+                    windows_sys::Win32::System::Threading::STARTUPINFOW,
+                >() as u32;
+                security_holder = Some((entries, capabilities));
+                crate::debug_log("spawn: using explicit AppContainer token");
             }
-            return Err(LaunchError::policy(format!(
-                "cannot configure AppContainer process attributes: {error}"
-            )));
+            Err(error) => {
+                crate::debug_log(&format!(
+                    "spawn: CreateAppContainerToken failed: {error}; using attribute list"
+                ));
+                startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+                let mut size: usize = 0;
+                // SAFETY: sizing call with null list is documented.
+                unsafe {
+                    InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+                }
+                if size == 0 {
+                    return Err(LaunchError::internal("cannot size process attribute list"));
+                }
+                attribute_buffer = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];
+                attribute_list = attribute_buffer.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+                // SAFETY: attribute_buffer is suitably sized for one attribute.
+                if unsafe { InitializeProcThreadAttributeList(attribute_list, 1, 0, &mut size) }
+                    == 0
+                {
+                    return Err(LaunchError::internal(format!(
+                        "cannot initialize process attribute list: {}",
+                        io::Error::last_os_error()
+                    )));
+                }
+                // SAFETY: Box keeps the SECURITY_CAPABILITIES address stable until the list is deleted.
+                let updated = unsafe {
+                    UpdateProcThreadAttribute(
+                        attribute_list,
+                        0,
+                        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                        &*capabilities as *const SECURITY_CAPABILITIES as *const core::ffi::c_void,
+                        std::mem::size_of::<SECURITY_CAPABILITIES>(),
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                    )
+                };
+                if updated == 0 {
+                    let error = io::Error::last_os_error();
+                    // SAFETY: attribute_list was initialized above.
+                    unsafe {
+                        DeleteProcThreadAttributeList(attribute_list);
+                        LocalFree(package_psid);
+                        for sid in &capability_sids {
+                            LocalFree(*sid);
+                        }
+                    }
+                    return Err(LaunchError::policy(format!(
+                        "cannot configure AppContainer process attributes: {error}"
+                    )));
+                }
+                security_holder = Some((entries, capabilities));
+                startup.lpAttributeList = attribute_list;
+                creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
+            }
         }
-        security_holder = Some((entries, capabilities));
-        startup.lpAttributeList = attribute_list;
-        creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
     } else {
         startup.StartupInfo.cb =
             std::mem::size_of::<windows_sys::Win32::System::Threading::STARTUPINFOW>() as u32;
@@ -1081,10 +1135,15 @@ fn spawn_process_in_job(
         plan.desktop_name
     ));
     let original_command_line = command_line.clone();
+    let launch_token = if appcontainer_token.is_null() {
+        token
+    } else {
+        appcontainer_token
+    };
     // SAFETY: token, strings, environment block, and out structure are valid for the call.
-    let mut created = unsafe {
+    let created = unsafe {
         CreateProcessAsUserW(
-            token,
+            launch_token,
             executable_wide.as_ptr(),
             command_line.as_mut_ptr(),
             std::ptr::null(),
@@ -1097,51 +1156,18 @@ fn spawn_process_in_job(
             &mut process_info,
         )
     };
-    let mut create_error = io::Error::last_os_error();
-    let mut impersonated = false;
-    if created == 0 && create_error.raw_os_error() == Some(2) {
-        // AppContainer profiles are registered per user in HKCU; retry under the target
-        // token so Windows resolves the profile under that user instead of SYSTEM.
-        // SAFETY: token is an open access token.
-        impersonated = unsafe { windows_sys::Win32::Security::ImpersonateLoggedOnUser(token) } != 0;
-        if impersonated {
-            let mut retry_command = original_command_line.clone();
-            let mut retry_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-            // SAFETY: same inputs as above; impersonation only changes the profile lookup context.
-            let retry = unsafe {
-                CreateProcessAsUserW(
-                    token,
-                    executable_wide.as_ptr(),
-                    retry_command.as_mut_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    0,
-                    creation_flags,
-                    environment,
-                    working_directory_wide.as_ptr(),
-                    &startup.StartupInfo,
-                    &mut retry_info,
-                )
-            };
-            let retry_error = io::Error::last_os_error();
-            // SAFETY: restores this thread to the service token.
-            unsafe {
-                windows_sys::Win32::Security::RevertToSelf();
-            }
-            crate::debug_log(&format!(
-                "spawn: impersonated CreateProcessAsUser returned {retry} err={retry_error}"
-            ));
-            if retry != 0 {
-                created = retry;
-                process_info = retry_info;
-                create_error = retry_error;
-            }
+    let create_error = io::Error::last_os_error();
+    if !appcontainer_token.is_null() {
+        // SAFETY: handle came from CreateAppContainerToken and the process holds its own reference.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(appcontainer_token);
         }
     }
     crate::debug_log(&format!(
-        "spawn: CreateProcessAsUser returned {created} err={create_error} impersonated={impersonated}"
+        "spawn: CreateProcessAsUser returned {created} err={create_error} explicit_appcontainer={}",
+        !appcontainer_token.is_null()
     ));
-    if created == 0 && create_error.raw_os_error() == Some(2) {
+    if created == 0 && create_error.raw_os_error() == Some(2) && !attribute_list.is_null() {
         let mut probe_startup = startup;
         probe_startup.StartupInfo.lpDesktop = std::ptr::null_mut();
         let mut probe_command_line = original_command_line.clone();

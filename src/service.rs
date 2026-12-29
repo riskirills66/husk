@@ -261,49 +261,108 @@ impl PipeStream {
 #[cfg(windows)]
 impl Read for PipeStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING};
         use windows_sys::Win32::Storage::FileSystem::ReadFile;
+        use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        // SAFETY: null security/name selects an unnamed manual-reset event.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        overlapped.hEvent = event;
         let mut read: u32 = 0;
-        // SAFETY: buf is valid for buf.len() bytes and read points to a valid u32.
-        let ok = unsafe {
+        // SAFETY: pipe handle is overlapped; buf/overlapped/read are valid for the call.
+        let mut ok = unsafe {
             ReadFile(
                 self.handle,
                 buf.as_mut_ptr(),
                 buf.len() as u32,
                 &mut read,
-                std::ptr::null_mut(),
+                &mut overlapped,
             )
         };
-        if ok == 0 {
+        let result = if ok != 0 {
+            Ok(read as usize)
+        } else {
             let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
-                return Ok(0);
+            if error.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
+                // SAFETY: overlapped is registered with the pending ReadFile above.
+                ok = unsafe { GetOverlappedResult(self.handle, &overlapped, &mut read, 1) };
+                if ok != 0 {
+                    Ok(read as usize)
+                } else {
+                    let status = io::Error::last_os_error();
+                    if status.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+                        Ok(0)
+                    } else {
+                        Err(status)
+                    }
+                }
+            } else if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+                Ok(0)
+            } else {
+                Err(error)
             }
-            return Err(error);
+        };
+        // SAFETY: event was created above and the I/O has completed.
+        unsafe {
+            CloseHandle(event);
         }
-        Ok(read as usize)
+        result
     }
 }
 
 #[cfg(windows)]
 impl Write for PipeStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING};
         use windows_sys::Win32::Storage::FileSystem::WriteFile;
+        use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        // SAFETY: null security/name selects an unnamed manual-reset event.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        overlapped.hEvent = event;
         let mut written: u32 = 0;
-        // SAFETY: buf is valid for buf.len() bytes and written points to a valid u32.
+        // SAFETY: pipe handle is overlapped; buf/overlapped/written are valid for the call.
         let ok = unsafe {
             WriteFile(
                 self.handle,
                 buf.as_ptr(),
                 buf.len() as u32,
                 &mut written,
-                std::ptr::null_mut(),
+                &mut overlapped,
             )
         };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
+        let result = if ok != 0 {
+            Ok(written as usize)
+        } else {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
+                // SAFETY: overlapped is registered with the pending WriteFile above.
+                let finished =
+                    unsafe { GetOverlappedResult(self.handle, &overlapped, &mut written, 1) };
+                if finished != 0 {
+                    Ok(written as usize)
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            } else {
+                Err(error)
+            }
+        };
+        // SAFETY: event was created above and the I/O has completed.
+        unsafe {
+            CloseHandle(event);
         }
-        Ok(written as usize)
+        result
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -329,7 +388,7 @@ pub(crate) fn create_pipe_with_sddl(name: &str, sddl: &str) -> io::Result<PipeSt
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
     use windows_sys::Win32::System::Pipes::{
         CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
         PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
@@ -356,7 +415,7 @@ pub(crate) fn create_pipe_with_sddl(name: &str, sddl: &str) -> io::Result<PipeSt
     let handle = unsafe {
         CreateNamedPipeW(
             crate::wide(name).as_ptr(),
-            PIPE_ACCESS_DUPLEX,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             65_536,
@@ -377,19 +436,45 @@ pub(crate) fn create_pipe_with_sddl(name: &str, sddl: &str) -> io::Result<PipeSt
 
 #[cfg(windows)]
 pub fn accept_pipe(pipe: &PipeStream) -> io::Result<()> {
-    use windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED};
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::ConnectNamedPipe;
-    // SAFETY: the handle is an open pipe instance; blocking connect uses no OVERLAPPED.
-    let ok = unsafe { ConnectNamedPipe(pipe.handle, std::ptr::null_mut()) };
-    if ok != 0 {
-        return Ok(());
+    use windows_sys::Win32::System::Threading::CreateEventW;
+
+    // SAFETY: null security/name selects an unnamed manual-reset event.
+    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if event.is_null() {
+        return Err(io::Error::last_os_error());
     }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32) {
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    overlapped.hEvent = event;
+    // SAFETY: pipe is an open overlapped pipe handle.
+    let ok = unsafe { ConnectNamedPipe(pipe.handle, &mut overlapped) };
+    let result = if ok != 0 {
         Ok(())
     } else {
-        Err(error)
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32) {
+            Ok(())
+        } else if error.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
+            let mut transferred: u32 = 0;
+            // SAFETY: overlapped is registered with ConnectNamedPipe above.
+            let finished =
+                unsafe { GetOverlappedResult(pipe.handle, &overlapped, &mut transferred, 1) };
+            if finished != 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        } else {
+            Err(error)
+        }
+    };
+    // SAFETY: event was created above and the connect operation has completed.
+    unsafe {
+        CloseHandle(event);
     }
+    result
 }
 
 #[cfg(windows)]
@@ -397,7 +482,9 @@ pub fn connect_pipe(name: &str) -> io::Result<PipeStream> {
     use windows_sys::Win32::Foundation::{
         ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
     };
-    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+    };
     use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
     let wide_name = crate::wide(name);
     for _ in 0..50 {
@@ -409,7 +496,7 @@ pub fn connect_pipe(name: &str) -> io::Result<PipeStream> {
                 0,
                 std::ptr::null(),
                 OPEN_EXISTING,
-                0,
+                FILE_FLAG_OVERLAPPED,
                 std::ptr::null_mut(),
             )
         };
@@ -3766,6 +3853,48 @@ mod tests {
         let error = authorize_client(OWNER, &app).unwrap_err();
         assert_eq!(error.code, ErrorCode::PolicyFailed);
         assert!(error.message.contains("AppContainer"));
+    }
+
+    #[test]
+    fn overlapped_pipe_allows_concurrent_read_and_write() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let name = format!(
+            r"\\.\pipe\husk-duplex-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        );
+        let pipe = create_pipe_with_sddl(&name, "D:(A;;GA;;;AU)").unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            accept_pipe(&pipe).unwrap();
+            let mut writer = pipe.try_clone().unwrap();
+            let mut reader = pipe;
+            let reader_thread = std::thread::spawn(move || {
+                let _: Option<Request> = crate::ipc::read_frame(&mut reader).unwrap();
+            });
+            // Let the reader block in ReadFile before writing on the duplicate handle.
+            std::thread::sleep(Duration::from_millis(100));
+            crate::ipc::write_frame(&mut writer, &Response::ok(7, json!({"ok": true}))).unwrap();
+            reader_thread.join().unwrap();
+        });
+        ready_rx.recv().unwrap();
+        let mut client = connect_pipe(&name).unwrap();
+        let (response_tx, response_rx) = mpsc::channel();
+        let client_thread = std::thread::spawn(move || {
+            let response: Response = crate::ipc::read_frame(&mut client).unwrap().unwrap();
+            let _ = response_tx.send(response);
+        });
+        let response = response_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("writer blocked behind the pending reader");
+        assert!(response.ok);
+        client_thread.join().unwrap();
+        server.join().unwrap();
     }
 
     #[test]

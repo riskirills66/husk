@@ -14,16 +14,18 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
-    BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST,
-    CW_USEDEFAULT, CreateWindowExW, DestroyWindow, DispatchMessageW, EN_CHANGE, ES_AUTOVSCROLL,
-    ES_MULTILINE, ES_PASSWORD, ES_WANTRETURN, GetMessageW, IDYES, IsDialogMessageW, KillTimer,
-    LB_ADDSTRING, LB_RESETCONTENT, LBS_NOINTEGRALHEIGHT, MB_ICONERROR, MB_ICONWARNING, MB_OK,
-    MB_YESNO, MessageBoxW, PostQuitMessage, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SendMessageW, SetTimer, SetWindowPos, TranslateMessage, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_SIZE, WM_TIMER, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_GROUP,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    AppendMenuW, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON,
+    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE,
+    CBS_DROPDOWNLIST, CW_USEDEFAULT, CreateMenu, CreatePopupMenu, CreateWindowExW, DestroyWindow,
+    DispatchMessageW, DrawMenuBar, EN_CHANGE, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD,
+    ES_WANTRETURN, EnableMenuItem, GetMenu, GetMessageW, GetSubMenu, IDYES, IsDialogMessageW,
+    KillTimer, LB_ADDSTRING, LB_RESETCONTENT, LBS_NOINTEGRALHEIGHT, MB_ICONERROR, MB_ICONWARNING,
+    MB_OK, MB_YESNO, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MessageBoxW, PostQuitMessage, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+    SetMenu, SetTimer, SetWindowPos, TranslateMessage, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_DPICHANGED, WM_SIZE, WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_GROUP, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::applock::{self, LockScreenSelection, LockedSandbox};
@@ -33,7 +35,7 @@ use crate::ui::win;
 use crate::ui::{
     ADD_APPLICATION, APPLOCK, BEST_EFFORT_DISCLAIMER, CHANGE_IDENTITY_MODE, CURRENT_PASSWORD,
     DELETE_SANDBOX_DATA, DELETE_WINDOWS_USER, IDLE_TIMEOUT_MINUTES, LAUNCHER_ONLY,
-    LOADING_APPLICATIONS, LOCK, NEW_PASSWORD, NO_APPLICATIONS, ProfileForm, RESET_SANDBOX_DATA,
+    LOADING_APPLICATIONS, NEW_PASSWORD, NO_APPLICATIONS, ProfileForm, RESET_SANDBOX_DATA,
     SET_ADMIN_PASSWORD, SHARED_IDENTITY, UiClient, VIRTUAL_FILESYSTEM, error_message,
     profile_identity_badge, profile_mode_badge,
 };
@@ -250,33 +252,44 @@ fn create_main_controls(hwnd: HWND) {
         10,
         10,
     );
-    let buttons = [
-        (IDC_ADD, ADD_APPLICATION),
-        (IDC_EDIT, "Edit"),
-        (IDC_REMOVE, "Remove"),
-        (IDC_VFS, VIRTUAL_FILESYSTEM),
-        (IDC_CHANGE_IDENTITY, CHANGE_IDENTITY_MODE),
-        (IDC_CHANGE_PASSWORD, "Change password"),
-        (IDC_RESET, RESET_SANDBOX_DATA),
-        (IDC_DELETE, DELETE_SANDBOX_DATA),
-        (IDC_LAUNCH, "Launch"),
-        (IDC_TERMINATE, "Terminate"),
-        (IDC_SWITCH, "Switch"),
-        (IDC_LOCK, LOCK),
-    ];
-    for (id, text) in buttons {
-        win::child(
-            hwnd,
-            "BUTTON",
-            text,
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
-            0,
-            id,
-            0,
-            0,
-            10,
-            10,
-        );
+    let applications = menu_popup(&[
+        (MF_STRING, IDC_ADD, "&Add application..."),
+        (MF_STRING, IDC_EDIT, "&Edit..."),
+        (MF_STRING, IDC_REMOVE, "&Remove..."),
+        (MF_SEPARATOR, 0, ""),
+        (MF_STRING, IDC_LAUNCH, "&Launch"),
+        (MF_STRING, IDC_TERMINATE, "&Terminate"),
+        (MF_STRING, IDC_SWITCH, "Swi&tch"),
+        (MF_STRING, IDC_LOCK, "&Lock"),
+    ]);
+    let sandbox = menu_popup(&[
+        (MF_STRING, IDC_VFS, "&Virtual filesystem..."),
+        (MF_STRING, IDC_CHANGE_IDENTITY, "Change &identity mode..."),
+        (MF_SEPARATOR, 0, ""),
+        (MF_STRING, IDC_RESET, "&Reset sandbox data..."),
+        (MF_STRING, IDC_DELETE, "&Delete sandbox data..."),
+        (MF_SEPARATOR, 0, ""),
+        (
+            MF_STRING,
+            IDC_CHANGE_PASSWORD,
+            "Sandbox &administrator password...",
+        ),
+    ]);
+    let menu = unsafe { CreateMenu() };
+    if !menu.is_null() {
+        let applications_wide = crate::wide("&Applications");
+        let sandbox_wide = crate::wide("&Sandbox");
+        // SAFETY: menu handles and strings are valid for the duration of the call.
+        unsafe {
+            AppendMenuW(
+                menu,
+                MF_POPUP,
+                applications as usize,
+                applications_wide.as_ptr(),
+            );
+            AppendMenuW(menu, MF_POPUP, sandbox as usize, sandbox_wide.as_ptr());
+            SetMenu(hwnd, menu);
+        }
     }
     win::child(
         hwnd,
@@ -292,6 +305,30 @@ fn create_main_controls(hwnd: HWND) {
     );
 }
 
+fn menu_popup(items: &[(u32, i32, &str)]) -> *mut core::ffi::c_void {
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() {
+        return menu;
+    }
+    for (flags, id, label) in items {
+        let label_wide = crate::wide(label);
+        // SAFETY: popup menu is live and label is a temporary live CSS string.
+        unsafe {
+            AppendMenuW(
+                menu,
+                *flags,
+                *id as usize,
+                if *flags == MF_SEPARATOR {
+                    std::ptr::null()
+                } else {
+                    label_wide.as_ptr()
+                },
+            );
+        }
+    }
+    menu
+}
+
 fn layout_main(hwnd: HWND) {
     let (cw, ch) = win::client_size(hwnd);
     if cw <= 0 || ch <= 0 {
@@ -301,7 +338,6 @@ fn layout_main(hwnd: HWND) {
     let margin = s(12);
     let gap = s(8);
     let status_h = s(24);
-    let button_h = s(28);
     let disclaimer_h = s(34);
 
     let disclaimer = win::hwnd_from_id(hwnd, IDC_DISCLAIMER);
@@ -312,46 +348,6 @@ fn layout_main(hwnd: HWND) {
         cw - 2 * margin,
         disclaimer_h,
     );
-    let row2_y = ch - margin - disclaimer_h - gap - button_h;
-    let row1_y = row2_y - gap - button_h;
-    let button_width = (cw - 2 * margin - 5 * gap) / 6;
-
-    let row1 = [
-        IDC_ADD,
-        IDC_EDIT,
-        IDC_REMOVE,
-        IDC_VFS,
-        IDC_CHANGE_IDENTITY,
-        IDC_CHANGE_PASSWORD,
-    ];
-    for (index, id) in row1.iter().enumerate() {
-        let hwnd_control = win::hwnd_from_id(hwnd, *id);
-        win::place(
-            hwnd_control,
-            margin + (index as i32) * (button_width + gap),
-            row1_y,
-            button_width,
-            button_h,
-        );
-    }
-    let row2 = [
-        IDC_RESET,
-        IDC_DELETE,
-        IDC_LAUNCH,
-        IDC_TERMINATE,
-        IDC_SWITCH,
-        IDC_LOCK,
-    ];
-    for (index, id) in row2.iter().enumerate() {
-        let hwnd_control = win::hwnd_from_id(hwnd, *id);
-        win::place(
-            hwnd_control,
-            margin + (index as i32) * (button_width + gap),
-            row2_y,
-            button_width,
-            button_h,
-        );
-    }
 
     let retry = win::hwnd_from_id(hwnd, IDC_RETRY);
     let retry_width = s(80);
@@ -367,7 +363,8 @@ fn layout_main(hwnd: HWND) {
     );
     let list = win::hwnd_from_id(hwnd, IDC_LIST);
     let list_y = margin + status_h + gap;
-    let list_height = (row1_y - gap - list_y).max(s(80));
+    let list_bottom = ch - margin - disclaimer_h - gap;
+    let list_height = (list_bottom - list_y).max(s(80));
     win::place(list, margin, list_y, cw - 2 * margin, list_height);
 }
 
@@ -652,30 +649,31 @@ fn apply_list(hwnd: HWND, app: &mut AppState) {
         IDC_RESET,
         IDC_DELETE,
     ] {
-        win::enable(win::hwnd_from_id(hwnd, id), connected);
+        enable_menu_item(hwnd, id, connected);
     }
-    win::enable(
-        win::hwnd_from_id(hwnd, IDC_LAUNCH),
-        connected && !app.profiles.is_empty(),
-    );
-    win::enable(
-        win::hwnd_from_id(hwnd, IDC_TERMINATE),
-        connected && !app.instances.is_empty(),
-    );
-    for id in [IDC_SWITCH, IDC_LOCK] {
-        win::enable(
-            win::hwnd_from_id(hwnd, id),
-            connected && !app.instances.is_empty(),
-        );
+    enable_menu_item(hwnd, IDC_LAUNCH, connected && !app.profiles.is_empty());
+    for id in [IDC_TERMINATE, IDC_SWITCH, IDC_LOCK] {
+        enable_menu_item(hwnd, id, connected && !app.instances.is_empty());
     }
-    win::set_text(
-        win::hwnd_from_id(hwnd, IDC_CHANGE_PASSWORD),
-        if app.has_password {
-            "Change password"
-        } else {
-            SET_ADMIN_PASSWORD
-        },
-    );
+}
+
+fn enable_menu_item(hwnd: HWND, id: i32, enabled: bool) {
+    let menu = unsafe { GetMenu(hwnd) };
+    if menu.is_null() {
+        return;
+    }
+    let flags = MF_BYCOMMAND | if enabled { MF_ENABLED } else { MF_GRAYED };
+    for index in 0..2 {
+        let submenu = unsafe { GetSubMenu(menu, index) };
+        if !submenu.is_null() {
+            unsafe {
+                EnableMenuItem(submenu, id as u32, flags);
+            }
+        }
+    }
+    unsafe {
+        DrawMenuBar(hwnd);
+    }
 }
 
 fn show_window(hwnd: HWND, visible: bool) {
@@ -736,7 +734,7 @@ unsafe extern "system" fn main_wndproc(
         WM_COMMAND => {
             let id = win::lo_word(wparam) as i32;
             let notification = win::hi_word(wparam);
-            if notification == BN_CLICKED {
+            if notification == BN_CLICKED || notification == 0 {
                 let app = unsafe { &mut *pointer };
                 handle_command(hwnd, app, id);
             }

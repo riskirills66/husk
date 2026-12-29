@@ -113,6 +113,25 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   500 ms Toolhelp poll is a deliberate shortcut: replace it with WMI `Win32_ProcessStartTrace`
   only when detection latency is a requirement.
 
+- **Decision — Named pipes use overlapped I/O on both server and client handles**
+  (`src/service.rs`). `PipeStream::read`/`write` pass per-call `OVERLAPPED` + event and wait with
+  `GetOverlappedResult`; `accept_pipe` uses an overlapped `ConnectNamedPipe`; pipe creation and
+  client open set `FILE_FLAG_OVERLAPPED`. **Why — synchronous named-pipe handles serialize I/O on
+  the shared file object: a reader thread blocked in `ReadFile` prevents the writer thread from
+  sending a response on a duplicate handle, so the UI hangs at "Loading applications…" and
+  session-host commands deadlock too. **Trap — Do not remove `FILE_FLAG_OVERLAPPED` or pass null
+  `OVERLAPPED` on read/write/connect while reader and writer threads share one pipe; keep
+  `overlapped_pipe_allows_concurrent_read_and_write` green.
+
+- **Decision — The main window uses a native Alt-accessible menu bar, not a button grid**
+  (`src/ui/main_window.rs`). **Applications** holds add/edit/remove/launch/terminate/switch/lock;
+  **Sandbox** holds virtual filesystem, identity mode, reset/delete data, and administrator
+  password. Menu items carry the existing command IDs and enable/disable with the same connected,
+  profile, and instance rules. **Why — the dense two-row button grid consumed the lower third of
+  the window and was unreadable; native menus are keyboard-accessible, scale with DPI, and leave
+  the list as the primary surface. **Trap — Keep menu commands backed by the same gated service
+  calls and keep the retry path; do not reintroduce a parallel button bar.
+
 - **Decision — One double-click desktop installer bundles the runtime as a single GUI
   `HuskSetup.exe`** (`installer/src/main.rs`, `scripts/build-installer.sh`). The installer embeds
   the four runtime files, self-elevates through UAC, resolves the active interactive user from

@@ -185,8 +185,11 @@ and high-contrast system colors. No image assets, no webview, no custom theme. S
 - **Error:** modal or inline error box with the service message; state is not changed; retry
   button. Failed auth shows remaining cooldown from `rate_limited`.
 - **Profile list:** name, executable, mode badge, identity badge (isolated only), state badge
-  (Stopped / Running / Locked / Terminated as unauthorized), Launch, Terminate, Switch, Lock, Edit,
-  Remove. Management buttons open the password dialog when no valid admin grant exists.
+  (Stopped / Running / Locked / Terminated as unauthorized). A native menu bar (Alt-accessible)
+  carries the commands: **Applications** (Add, Edit, Remove, Launch, Terminate, Switch, Lock) and
+  **Sandbox** (Virtual filesystem, Change identity mode, Reset/Delete sandbox data, Sandbox
+  administrator password). Management commands open the password dialog when no valid admin grant
+  exists. Menus replace the earlier button-grid layout; menu items disable when unavailable.
 - **Add/Edit:** executable picker, application identifier, process names, helper rules, launch
   mode radio (Isolated / Launcher-only), identity radio (Dedicated user / Shared identity) only for
   Isolated, network policy, permitted read-only directories, AppLock enabled + idle timeout in

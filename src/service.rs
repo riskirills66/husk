@@ -1187,7 +1187,22 @@ impl ServiceCore {
             crate::sandbox::revoke_permitted_read_grant(path, &metadata.package_sid)
                 .map_err(|error| ServiceError::new(error.code, error.message))?;
         }
-        if !stale.is_empty() {
+        let stale_executables: Vec<String> = metadata
+            .executable_grants
+            .iter()
+            .filter(|executable| !executable.eq_ignore_ascii_case(&profile.executable))
+            .cloned()
+            .collect();
+        for executable in &stale_executables {
+            crate::sandbox::revoke_executable_read_grant(executable, &metadata.package_sid)
+                .map_err(|error| ServiceError::new(error.code, error.message))?;
+        }
+        if !stale_executables.is_empty() {
+            metadata
+                .executable_grants
+                .retain(|executable| executable.eq_ignore_ascii_case(&profile.executable));
+        }
+        if !stale.is_empty() || !stale_executables.is_empty() {
             metadata.granted_paths.retain(|granted| {
                 keep_paths
                     .iter()
@@ -2186,6 +2201,11 @@ impl ServiceCore {
                 return Response::error(request.id, error.code, error.message);
             }
         };
+        crate::debug_log(&format!(
+            "handle_launch: profile={} isolated={}",
+            profile.id,
+            profile.is_isolated()
+        ));
         let store = self.store.clone();
         let isolated = profile.is_isolated();
         let launch_result = {
@@ -2232,9 +2252,11 @@ impl ServiceCore {
                 launcher::launch_launcher_only(&plan)
             }
         };
+        crate::debug_log("handle_launch: launcher returned");
         let launched = match launch_result {
             Ok(launched) => launched,
             Err(error) => {
+                crate::debug_log(&format!("handle_launch: launcher error {}", error.message));
                 if isolated {
                     let _ = self.send_session_command(
                         session_id,
@@ -2634,6 +2656,10 @@ impl ServiceCore {
                     }
                     for path in paths {
                         sandbox::revoke_permitted_read_grant(&path, &metadata.package_sid)
+                            .map_err(|error| error.message)?;
+                    }
+                    for executable in &metadata.executable_grants {
+                        sandbox::revoke_executable_read_grant(executable, &metadata.package_sid)
                             .map_err(|error| error.message)?;
                     }
                 }

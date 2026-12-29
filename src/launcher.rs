@@ -675,6 +675,7 @@ pub fn launch_launcher_only(plan: &LaunchPlan) -> Result<LaunchedProcess, Launch
             return Err(error);
         }
     };
+    crate::debug_log("launch_isolated: spawning process");
     let result = spawn_process_in_job(
         token.raw(),
         plan,
@@ -716,21 +717,27 @@ pub fn launch_isolated(
             "the configured executable does not exist",
         ));
     }
+    crate::debug_log("launch_isolated: resolving identity");
     let identity = crate::identity::resolve_identity(store, profile, context)
         .map_err(|error| LaunchError::new(error.code, error.message))?;
+    crate::debug_log("launch_isolated: identity resolved");
     let user_profile = context.user_profile.clone().unwrap_or_default();
     let restricted = crate::sandbox::default_restricted_roots(&user_profile, r"C:\Users");
     crate::sandbox::validate_no_restricted_grants(&profile.permitted_paths, &restricted)
         .map_err(|error| LaunchError::new(error.code, error.message))?;
     let capabilities = crate::network::appcontainer_capabilities();
+    crate::debug_log("launch_isolated: preparing sandbox");
     let storage =
         crate::sandbox::prepare_sandbox(store, profile, identity.token.raw(), &capabilities)
             .map_err(|error| LaunchError::new(error.code, error.message))?;
+    crate::debug_log("launch_isolated: sandbox prepared");
     let package_sid = storage.appcontainer.package_sid.clone();
+    crate::debug_log("launch_isolated: applying network policy");
     let wfp_filter_ids = match crate::network::apply_profile_network_policy(profile, &package_sid) {
         Ok(ids) => ids,
         Err(error) => return Err(LaunchError::new(error.code, error.message)),
     };
+    crate::debug_log("launch_isolated: network policy applied");
     let mut effective_plan = plan.clone();
     let environment_paths =
         crate::sandbox::environment_paths_for_package_root(&storage.paths.package_root);
@@ -745,7 +752,6 @@ pub fn launch_isolated(
 
     let mut grant_directories: Vec<String> = Vec::new();
     let push_grant = |path: &str,
-                      executable: bool,
                       grants: &mut Vec<String>,
                       granted: &mut Vec<String>|
      -> Result<(), LaunchError> {
@@ -755,12 +761,8 @@ pub fn launch_isolated(
         {
             return Ok(());
         }
-        if executable {
-            crate::sandbox::validate_executable_directory(path, &restricted, &user_profile)
-        } else {
-            crate::sandbox::validate_permitted_path(path, &restricted)
-        }
-        .map_err(|error| LaunchError::new(error.code, error.message))?;
+        crate::sandbox::validate_permitted_path(path, &restricted)
+            .map_err(|error| LaunchError::new(error.code, error.message))?;
         crate::sandbox::apply_permitted_read_grant(path, &package_sid)
             .map_err(|error| LaunchError::new(error.code, error.message))?;
         grants.push(path.to_string());
@@ -768,28 +770,32 @@ pub fn launch_isolated(
         Ok(())
     };
     let mut granted_paths: Vec<String> = Vec::new();
+    let mut executable_grant: Option<String> = None;
     if let Some(executable_dir) = Path::new(&profile.executable)
         .parent()
         .map(|parent| parent.to_string_lossy().into_owned())
-        && let Err(error) = push_grant(
-            &executable_dir,
-            true,
-            &mut grant_directories,
-            &mut granted_paths,
-        )
     {
-        crate::network::remove_profile_filters(&wfp_filter_ids);
-        for granted in &granted_paths {
-            let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
+        if let Err(error) = crate::sandbox::validate_executable_directory(
+            &executable_dir,
+            &restricted,
+            &user_profile,
+        ) {
+            crate::network::remove_profile_filters(&wfp_filter_ids);
+            return Err(LaunchError::new(error.code, error.message));
         }
-        return Err(error);
+        if let Err(error) =
+            crate::sandbox::apply_executable_read_grant(&profile.executable, &package_sid)
+        {
+            crate::sandbox::apply_executable_read_grant_cleanup(&profile.executable, &package_sid);
+            crate::network::remove_profile_filters(&wfp_filter_ids);
+            return Err(LaunchError::new(error.code, error.message));
+        }
+        executable_grant = Some(profile.executable.clone());
     }
     for path in &profile.permitted_paths {
-        if let Err(error) = push_grant(path, false, &mut grant_directories, &mut granted_paths) {
+        if let Err(error) = push_grant(path, &mut grant_directories, &mut granted_paths) {
             crate::network::remove_profile_filters(&wfp_filter_ids);
-            for granted in &granted_paths {
-                let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
-            }
+            revoke_launch_grants(&granted_paths, executable_grant.as_deref(), &package_sid);
             return Err(error);
         }
     }
@@ -802,33 +808,31 @@ pub fn launch_isolated(
     {
         let mut metadata = metadata;
         metadata.granted_paths = granted_paths.clone();
+        metadata.executable_grants = executable_grant.clone().into_iter().collect();
         let _ = crate::sandbox::write_sandbox_metadata(
             store,
             &crate::sandbox::normalize_profile_guid(profile),
             &metadata,
         );
     }
+    crate::debug_log("launch_isolated: applying low integrity");
     if let Err(error) = crate::sandbox::apply_low_integrity(identity.token.raw()) {
         crate::network::remove_profile_filters(&wfp_filter_ids);
-        for granted in &granted_paths {
-            let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
-        }
+        revoke_launch_grants(&granted_paths, executable_grant.as_deref(), &package_sid);
         return Err(LaunchError::new(error.code, error.message));
     }
+    crate::debug_log("launch_isolated: creating desktop");
     if let Err(error) = on_desktop(&effective_plan.desktop_name, &package_sid) {
         crate::network::remove_profile_filters(&wfp_filter_ids);
-        for granted in &granted_paths {
-            let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
-        }
+        revoke_launch_grants(&granted_paths, executable_grant.as_deref(), &package_sid);
         return Err(error);
     }
+    crate::debug_log("launch_isolated: building environment");
     let raw_environment = match token_environment_block(identity.token.raw()) {
         Ok(block) => block,
         Err(error) => {
             crate::network::remove_profile_filters(&wfp_filter_ids);
-            for granted in &granted_paths {
-                let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
-            }
+            revoke_launch_grants(&granted_paths, executable_grant.as_deref(), &package_sid);
             return Err(error);
         }
     };
@@ -841,19 +845,16 @@ pub fn launch_isolated(
         Ok(block) => block,
         Err(error) => {
             crate::network::remove_profile_filters(&wfp_filter_ids);
-            for granted in &granted_paths {
-                let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
-            }
+            revoke_launch_grants(&granted_paths, executable_grant.as_deref(), &package_sid);
             return Err(error);
         }
     };
+    crate::debug_log("launch_isolated: creating job");
     let job = match create_job(&effective_plan.job) {
         Ok(job) => job,
         Err(error) => {
             crate::network::remove_profile_filters(&wfp_filter_ids);
-            for granted in &granted_paths {
-                let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
-            }
+            revoke_launch_grants(&granted_paths, executable_grant.as_deref(), &package_sid);
             return Err(error);
         }
     };
@@ -874,12 +875,19 @@ pub fn launch_isolated(
             Ok(launched)
         }
         Err(error) => {
-            for granted in &granted_paths {
-                let _ = crate::sandbox::revoke_permitted_read_grant(granted, &package_sid);
-            }
+            revoke_launch_grants(&granted_paths, executable_grant.as_deref(), &package_sid);
             crate::network::remove_profile_filters(&wfp_filter_ids);
             Err(error)
         }
+    }
+}
+
+fn revoke_launch_grants(permitted: &[String], executable: Option<&str>, package_sid: &str) {
+    for granted in permitted {
+        let _ = crate::sandbox::revoke_permitted_read_grant(granted, package_sid);
+    }
+    if let Some(executable) = executable {
+        let _ = crate::sandbox::revoke_executable_read_grant(executable, package_sid);
     }
 }
 
@@ -1063,6 +1071,7 @@ fn spawn_process_in_job(
         crate::privilege::enable(windows_sys::Win32::Security::SE_ASSIGNPRIMARYTOKEN_NAME).ok();
     let _increase_quota =
         crate::privilege::enable(windows_sys::Win32::Security::SE_INCREASE_QUOTA_NAME).ok();
+    crate::debug_log("spawn: CreateProcessAsUser");
     // SAFETY: token, strings, environment block, and out structure are valid for the call.
     let created = unsafe {
         CreateProcessAsUserW(
@@ -1100,15 +1109,18 @@ fn spawn_process_in_job(
         }
     }
     if created == 0 {
+        crate::debug_log("spawn: CreateProcessAsUser failed");
         return Err(LaunchError::identity(format!(
             "cannot start the application: {create_error}"
         )));
     }
+    crate::debug_log("spawn: process created");
     let Some(process) = (unsafe { OwnedHandle::from_raw(process_info.hProcess) }) else {
         return Err(LaunchError::internal("created process handle is invalid"));
     };
     let thread = unsafe { OwnedHandle::from_raw(process_info.hThread) };
     // SAFETY: both handles are valid; process is suspended and not yet assigned to the job.
+    crate::debug_log("spawn: assigning job");
     if unsafe { AssignProcessToJobObject(job.raw(), process.raw()) } == 0 {
         let error = io::Error::last_os_error();
         // SAFETY: terminating the suspended process leaves the host unchanged.
@@ -1119,6 +1131,7 @@ fn spawn_process_in_job(
             "cannot assign process to job: {error}"
         )));
     }
+    crate::debug_log("spawn: verifying token");
     if let Err(error) = verify_process_token(
         process.raw(),
         process_info.dwProcessId,
@@ -1132,6 +1145,7 @@ fn spawn_process_in_job(
         }
         return Err(error);
     }
+    crate::debug_log("spawn: injecting registry shim");
     if package_sid.is_some()
         && let Err(error) = inject_registry_shim(process.raw())
     {
@@ -1141,6 +1155,7 @@ fn spawn_process_in_job(
         }
         return Err(error);
     }
+    crate::debug_log("spawn: before_resume callback");
     if let Err(error) = before_resume(process_info.dwProcessId) {
         // SAFETY: process is still suspended in the job.
         unsafe {
@@ -1156,6 +1171,7 @@ fn spawn_process_in_job(
         return Err(LaunchError::internal("created thread handle is invalid"));
     };
     // SAFETY: thread handle is valid and the process is assigned to the job.
+    crate::debug_log("spawn: resuming");
     let resumed = unsafe { ResumeThread(thread.raw()) };
     if resumed == u32::MAX {
         let error = io::Error::last_os_error();
@@ -1168,6 +1184,7 @@ fn spawn_process_in_job(
         )));
     }
     drop(thread);
+    crate::debug_log("spawn: resumed");
     Ok(LaunchedProcess {
         pid: process_info.dwProcessId,
         job,

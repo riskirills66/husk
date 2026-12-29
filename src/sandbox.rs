@@ -754,7 +754,12 @@ fn apply_sddl_plan(plan: &AclPlan) -> Result<(), SandboxError> {
     result
 }
 
-fn modify_permitted_dacl(path: &Path, package_sid: &str, revoke: bool) -> Result<(), SandboxError> {
+fn modify_permitted_dacl(
+    path: &Path,
+    package_sid: &str,
+    revoke: bool,
+    inherit: bool,
+) -> Result<(), SandboxError> {
     use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
@@ -805,7 +810,11 @@ fn modify_permitted_dacl(path: &Path, package_sid: &str, revoke: bool) -> Result
     let access = EXPLICIT_ACCESS_W {
         grfAccessPermissions: FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
         grfAccessMode: if revoke { REVOKE_ACCESS } else { GRANT_ACCESS },
-        grfInheritance: windows_sys::Win32::Security::SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        grfInheritance: if inherit {
+            windows_sys::Win32::Security::SUB_CONTAINERS_AND_OBJECTS_INHERIT
+        } else {
+            windows_sys::Win32::Security::NO_INHERITANCE
+        },
         Trustee: trustee,
     };
     let mut new_dacl: *mut ACL = std::ptr::null_mut();
@@ -817,7 +826,7 @@ fn modify_permitted_dacl(path: &Path, package_sid: &str, revoke: bool) -> Result
             "cannot build ACL for {}: status {status}",
             path.display()
         )));
-    } else {
+    } else if inherit {
         // SAFETY: new_dacl is valid and path_wide is NUL-terminated UTF-16.
         let status = unsafe {
             SetNamedSecurityInfoW(
@@ -834,6 +843,42 @@ fn modify_permitted_dacl(path: &Path, package_sid: &str, revoke: bool) -> Result
             result = Err(SandboxError::internal(format!(
                 "cannot update ACL of {}: status {status}",
                 path.display()
+            )));
+        }
+    } else {
+        use windows_sys::Win32::Security::{
+            InitializeSecurityDescriptor, SECURITY_DESCRIPTOR, SetFileSecurityW,
+            SetSecurityDescriptorDacl,
+        };
+        let mut descriptor = unsafe { std::mem::zeroed::<SECURITY_DESCRIPTOR>() };
+        // SAFETY: descriptor is writable and new_dacl is a valid ACL.
+        let ok = unsafe {
+            InitializeSecurityDescriptor(
+                &mut descriptor as *mut SECURITY_DESCRIPTOR as *mut core::ffi::c_void,
+                windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION,
+            )
+        };
+        let ok = ok != 0
+            && unsafe {
+                SetSecurityDescriptorDacl(
+                    &mut descriptor as *mut SECURITY_DESCRIPTOR as *mut core::ffi::c_void,
+                    1,
+                    new_dacl,
+                    0,
+                )
+            } != 0
+            && unsafe {
+                SetFileSecurityW(
+                    path_wide.as_ptr(),
+                    DACL_SECURITY_INFORMATION,
+                    &mut descriptor as *mut SECURITY_DESCRIPTOR as *mut core::ffi::c_void,
+                )
+            } != 0;
+        if !ok {
+            result = Err(SandboxError::internal(format!(
+                "cannot update ACL of {}: status {}",
+                path.display(),
+                io::Error::last_os_error()
             )));
         }
     }
@@ -857,7 +902,7 @@ pub fn apply_permitted_read_grant(path: &str, package_sid: &str) -> Result<(), S
             plan.path.display()
         )));
     }
-    modify_permitted_dacl(path_ref, package_sid, false)
+    modify_permitted_dacl(path_ref, package_sid, false, true)
 }
 
 pub fn revoke_permitted_read_grant(path: &str, package_sid: &str) -> Result<(), SandboxError> {
@@ -865,7 +910,46 @@ pub fn revoke_permitted_read_grant(path: &str, package_sid: &str) -> Result<(), 
     if !path_ref.exists() {
         return Ok(());
     }
-    modify_permitted_dacl(path_ref, package_sid, true)
+    modify_permitted_dacl(path_ref, package_sid, true, true)
+}
+
+/// Grants an AppContainer read/execute access to one executable and traverse/list access to its
+/// immediate directory without propagating inheritance through large directory trees.
+pub fn apply_executable_read_grant(
+    executable: &str,
+    package_sid: &str,
+) -> Result<(), SandboxError> {
+    let executable_path = Path::new(executable);
+    if !executable_path.is_file() {
+        return Err(SandboxError::invalid(format!(
+            "approved executable does not exist: {executable}"
+        )));
+    }
+    modify_permitted_dacl(executable_path, package_sid, false, false)?;
+    if let Some(parent) = executable_path.parent() {
+        modify_permitted_dacl(parent, package_sid, false, false)?;
+    }
+    Ok(())
+}
+
+pub fn apply_executable_read_grant_cleanup(executable: &str, package_sid: &str) {
+    let _ = revoke_executable_read_grant(executable, package_sid);
+}
+
+pub fn revoke_executable_read_grant(
+    executable: &str,
+    package_sid: &str,
+) -> Result<(), SandboxError> {
+    let executable_path = Path::new(executable);
+    if executable_path.is_file() {
+        modify_permitted_dacl(executable_path, package_sid, true, false)?;
+    }
+    if let Some(parent) = executable_path.parent()
+        && parent.is_dir()
+    {
+        modify_permitted_dacl(parent, package_sid, true, false)?;
+    }
+    Ok(())
 }
 
 pub fn store_acl_plan(path: &Path) -> AclPlan {
@@ -1464,6 +1548,8 @@ pub struct SandboxMetadata {
     pub package_root: String,
     #[serde(default)]
     pub granted_paths: Vec<String>,
+    #[serde(default)]
+    pub executable_grants: Vec<String>,
 }
 
 pub fn write_sandbox_metadata(
@@ -1534,6 +1620,7 @@ pub fn prepare_sandbox(
         package_sid: appcontainer.package_sid.clone(),
         package_root: appcontainer.folder.to_string_lossy().into_owned(),
         granted_paths: Vec::new(),
+        executable_grants: Vec::new(),
     };
     write_sandbox_metadata(store, &profile_guid, &metadata)?;
     Ok(SandboxStorage {

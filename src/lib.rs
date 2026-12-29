@@ -23,6 +23,24 @@ pub fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+pub(crate) fn debug_log(message: &str) {
+    use std::io::Write;
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("launch-debug.log"))
+    else {
+        return;
+    };
+    let _ = writeln!(file, "{message}");
+}
+
 pub fn show_error_dialog(message: &str) {
     #[cfg(windows)]
     unsafe {

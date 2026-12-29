@@ -2453,7 +2453,7 @@ fn ensure_sandbox_app(state: &mut SandboxBarState) -> Option<windows_sys::Win32:
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_STYLE, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsWindow, SM_CXSCREEN,
-        SM_CYSCREEN, SetWindowLongPtrW, WS_THICKFRAME,
+        SM_CYSCREEN, SetWindowLongPtrW, WS_MINIMIZEBOX, WS_THICKFRAME,
     };
     if !state.app_hwnd.is_null() && unsafe { IsWindow(state.app_hwnd) } == 0 {
         state.app_hwnd = std::ptr::null_mut();
@@ -2465,10 +2465,11 @@ fn ensure_sandbox_app(state: &mut SandboxBarState) -> Option<windows_sys::Win32:
         }
         let app = state.app_hwnd;
         let style = unsafe { GetWindowLongPtrW(app, GWL_STYLE) };
-        if (style as u32 & WS_THICKFRAME) == 0 {
+        let wanted = (style as u32 | WS_THICKFRAME) & !WS_MINIMIZEBOX;
+        if wanted != style as u32 {
             // SAFETY: app is a live top-level window on this desktop.
             unsafe {
-                SetWindowLongPtrW(app, GWL_STYLE, style | WS_THICKFRAME as isize);
+                SetWindowLongPtrW(app, GWL_STYLE, wanted as isize);
             }
             apply_app_rect(
                 app,
@@ -2526,6 +2527,15 @@ fn bar_timer(hwnd: windows_sys::Win32::Foundation::HWND) {
         return;
     };
     if let Some(app) = ensure_sandbox_app(state) {
+        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(app) } != 0 {
+            // The app's own minimize must not hide it on the sandbox desktop.
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    app,
+                    windows_sys::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                );
+            }
+        }
         let mut rect: windows_sys::Win32::Foundation::RECT = unsafe {
             let mut rect = std::mem::zeroed();
             windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(app, &mut rect);

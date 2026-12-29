@@ -771,6 +771,7 @@ pub struct ServiceCore {
     pub config: Config,
     pub instances: Vec<Instance>,
     pub processes: HashMap<String, LaunchedProcess>,
+    pub pending_launches: Vec<(u32, String)>,
     pub session_hosts: HashMap<u32, Arc<SessionConn>>,
     pub connections: HashMap<u64, ClientIdentity>,
     pub applock: HashMap<String, applock::AppLockMachine>,
@@ -828,6 +829,7 @@ impl ServiceCore {
             config,
             instances,
             processes: HashMap::new(),
+            pending_launches: Vec::new(),
             session_hosts: HashMap::new(),
             connections: HashMap::new(),
             applock: HashMap::new(),
@@ -2228,7 +2230,7 @@ impl ServiceCore {
                         .map_err(|error| launcher::LaunchError::new(error.code, error.message))
                 };
             let profile_for_broker = profile.id.clone();
-            let mut before_resume = |_pid: u32| -> Result<(), launcher::LaunchError> {
+            let mut before_resume = |pid: u32| -> Result<(), launcher::LaunchError> {
                 core_cell
                     .borrow_mut()
                     .send_session_command(
@@ -2236,8 +2238,13 @@ impl ServiceCore {
                         "start_registry_broker",
                         json!({"profile_id": profile_for_broker}),
                     )
-                    .map(|_| ())
-                    .map_err(|error| launcher::LaunchError::new(error.code, error.message))
+                    .map_err(|error| launcher::LaunchError::new(error.code, error.message))?;
+                // The process is about to resume; authorize it before the monitor can observe it.
+                core_cell
+                    .borrow_mut()
+                    .pending_launches
+                    .push((pid, profile_for_broker.clone()));
+                Ok(())
             };
             if isolated {
                 launcher::launch_isolated(
@@ -2257,6 +2264,8 @@ impl ServiceCore {
             Ok(launched) => launched,
             Err(error) => {
                 crate::debug_log(&format!("handle_launch: launcher error {}", error.message));
+                self.pending_launches
+                    .retain(|(_, pending_profile)| pending_profile != profile_id);
                 if isolated {
                     let _ = self.send_session_command(
                         session_id,
@@ -2280,6 +2289,8 @@ impl ServiceCore {
                 json!({"name": plan.desktop_name}),
             )
         {
+            self.pending_launches
+                .retain(|(pid, _)| *pid != launched.pid);
             launched.terminate_tree(launcher::GRACEFUL_TERMINATE_TIMEOUT_MS);
             let _ = self.send_session_command(
                 session_id,
@@ -2304,6 +2315,8 @@ impl ServiceCore {
         };
         self.instances.push(instance.clone());
         self.processes.insert(profile_id.to_string(), launched);
+        self.pending_launches
+            .retain(|(pid, _)| *pid != instance.record.pid);
         self.applock.insert(
             profile.id.clone(),
             applock::AppLockMachine::new(

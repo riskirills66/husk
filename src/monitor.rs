@@ -657,6 +657,27 @@ fn build_context(core: &ServiceCore) -> Option<MonitorDecisionContext> {
         });
         job_roots.push((profile_id.clone(), launched.job.raw()));
     }
+    for (pid, profile_id) in &core.pending_launches {
+        let Some(profile) = core.config.find_profile(profile_id) else {
+            continue;
+        };
+        let root_start_time = probe_process(*pid)
+            .and_then(|(handle, probe)| {
+                // SAFETY: probe handle was opened by probe_process.
+                unsafe {
+                    windows_sys::Win32::Foundation::CloseHandle(handle);
+                }
+                probe.start_time
+            })
+            .unwrap_or(0);
+        active_instances.push(ActiveInstanceRules {
+            profile_id: profile_id.clone(),
+            process_names: profile.process_names.clone(),
+            helper_rules: profile.helper_rules.clone(),
+            root_pid: *pid,
+            root_start_time,
+        });
+    }
     let configured_profiles = core
         .config
         .profiles
@@ -884,6 +905,10 @@ pub fn start_process_monitor(core: Arc<Mutex<ServiceCore>>) {
                 let (decision, _context) = decision;
                 match decision {
                     MonitorDecision::Unauthorized { profile_id, reason } => {
+                        crate::debug_log(&format!(
+                            "monitor: unauthorized termination pid={} image={:?} parent={} job_profile={:?} reason={}",
+                            pid, event.image_path, event.parent_pid, event.job_profile_id, reason
+                        ));
                         if let Some(handle) = process_handle {
                             terminate_process_tree(*pid, handle);
                             // SAFETY: handle was opened by probe_process.

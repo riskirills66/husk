@@ -1043,17 +1043,8 @@ pub fn create_appcontainer_profile_current_user(
     capabilities: &[String],
 ) -> Result<AppContainerProfile, SandboxError> {
     use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Isolation::{
-        CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
-        GetAppContainerFolderPath,
-    };
-    use windows_sys::Win32::Security::{FreeSid, PSID, SID_AND_ATTRIBUTES};
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::Security::SID_AND_ATTRIBUTES;
 
-    let name = appcontainer_profile_name(profile_guid);
-    let name_wide = crate::wide(&name);
-    let display_wide = crate::wide(&name);
-    let description_wide = crate::wide("Husk sandbox");
     let cap_sids = capability_sids(capabilities)?;
     let mut cap_entries: Vec<SID_AND_ATTRIBUTES> = cap_sids
         .iter()
@@ -1062,6 +1053,69 @@ pub fn create_appcontainer_profile_current_user(
             Attributes: 0,
         })
         .collect();
+    let base = appcontainer_profile_name(profile_guid);
+    let mut last_error = None;
+    let mut result = None;
+    for candidate in appcontainer_name_candidates(&base) {
+        match create_named_appcontainer_profile(&candidate, &mut cap_entries) {
+            Ok(profile) => {
+                result = Some(profile);
+                break;
+            }
+            Err(error) => {
+                // A failed earlier provision can leave an inaccessible per-user profile under the
+                // deterministic name; try a bounded fallback suffix before giving up.
+                let retryable = error.message.contains("0x80070005");
+                last_error = Some(error);
+                if !retryable {
+                    break;
+                }
+            }
+        }
+    }
+    for cap_sid in &cap_sids {
+        // SAFETY: capability SID came from DeriveCapabilitySidsFromName.
+        unsafe {
+            LocalFree(*cap_sid);
+        }
+    }
+    match result {
+        Some(profile) => Ok(profile),
+        None => Err(last_error.unwrap_or_else(|| {
+            SandboxError::policy("cannot create or derive AppContainer profile")
+        })),
+    }
+}
+
+fn appcontainer_name_candidates(base: &str) -> Vec<String> {
+    let mut names = vec![base.to_string()];
+    for index in 1..=4u32 {
+        let suffix = format!("-r{index}");
+        let limit = 64usize.saturating_sub(suffix.len());
+        let mut name = base.chars().take(limit).collect::<String>();
+        while name.ends_with('-') {
+            name.pop();
+        }
+        name.push_str(&suffix);
+        names.push(name);
+    }
+    names
+}
+
+fn create_named_appcontainer_profile(
+    name: &str,
+    cap_entries: &mut [windows_sys::Win32::Security::SID_AND_ATTRIBUTES],
+) -> Result<AppContainerProfile, SandboxError> {
+    use windows_sys::Win32::Security::Isolation::{
+        CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+        GetAppContainerFolderPath,
+    };
+    use windows_sys::Win32::Security::{FreeSid, PSID};
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+
+    let name_wide = crate::wide(name);
+    let display_wide = crate::wide(name);
+    let description_wide = crate::wide("Husk sandbox");
     let mut sid: PSID = std::ptr::null_mut();
     // SAFETY: names are NUL-terminated UTF-16; capability array stays alive for the call.
     let result = unsafe {
@@ -1078,12 +1132,6 @@ pub fn create_appcontainer_profile_current_user(
             &mut sid,
         )
     };
-    for cap_sid in &cap_sids {
-        // SAFETY: capability SID came from DeriveCapabilitySidsFromName.
-        unsafe {
-            LocalFree(*cap_sid);
-        }
-    }
     let already_exists = (0x8007_00B7u32) as i32;
     if result < 0 {
         if result == already_exists {
@@ -1128,7 +1176,7 @@ pub fn create_appcontainer_profile_current_user(
         value
     };
     Ok(AppContainerProfile {
-        name,
+        name: name.to_string(),
         package_sid,
         folder: PathBuf::from(folder_text),
     })
@@ -1236,6 +1284,10 @@ pub fn ensure_appcontainer_profile(
         }
     };
     let desktop = crate::wide(r"WinSta0\Default");
+    let _assign_token =
+        crate::privilege::enable(windows_sys::Win32::Security::SE_ASSIGNPRIMARYTOKEN_NAME).ok();
+    let _increase_quota =
+        crate::privilege::enable(windows_sys::Win32::Security::SE_INCREASE_QUOTA_NAME).ok();
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     startup.dwFlags = STARTF_USESTDHANDLES;
@@ -1338,9 +1390,12 @@ pub fn ensure_appcontainer_profile(
 }
 
 pub fn delete_appcontainer_profile(profile_guid: &str) -> Result<(), SandboxError> {
+    delete_appcontainer_profile_by_name(&appcontainer_profile_name(profile_guid))
+}
+
+pub fn delete_appcontainer_profile_by_name(name: &str) -> Result<(), SandboxError> {
     use windows_sys::Win32::Security::Isolation::DeleteAppContainerProfile;
-    let name = appcontainer_profile_name(profile_guid);
-    let wide = crate::wide(&name);
+    let wide = crate::wide(name);
     // SAFETY: wide is NUL-terminated UTF-16.
     let result = unsafe { DeleteAppContainerProfile(wide.as_ptr()) };
     let not_found = (0x8007_0002u32) as i32;
@@ -1690,6 +1745,19 @@ mod tests {
             appcontainer_profile_name("guid-1"),
             appcontainer_profile_name("guid-1")
         );
+        let candidates =
+            appcontainer_name_candidates("HuskSandbox.fbaad2ad-8247-455d-b43e-70677d68e664");
+        assert_eq!(
+            candidates[0],
+            "HuskSandbox.fbaad2ad-8247-455d-b43e-70677d68e664"
+        );
+        assert_eq!(
+            candidates[1],
+            "HuskSandbox.fbaad2ad-8247-455d-b43e-70677d68e664-r1"
+        );
+        let long_candidates =
+            appcontainer_name_candidates(&appcontainer_profile_name(&"a".repeat(100)));
+        assert!(long_candidates.iter().all(|name| name.len() <= 64));
     }
 
     #[test]

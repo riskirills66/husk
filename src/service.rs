@@ -2656,8 +2656,8 @@ impl ServiceCore {
                 Ok(())
             }
             CleanupStep::DeleteAppContainerProfile => {
-                if metadata.is_some() {
-                    sandbox::delete_appcontainer_profile(&profile_guid)
+                if let Some(metadata) = &metadata {
+                    sandbox::delete_appcontainer_profile_by_name(&metadata.appcontainer_name)
                         .map_err(|error| error.message)
                 } else {
                     Ok(())
@@ -2854,7 +2854,7 @@ pub fn cleanup_orphaned_sandboxes(store: &Store, config: &Config) -> Result<usiz
                     let _ = fs::remove_dir_all(package_folder);
                 }
             }
-            let _ = sandbox::delete_appcontainer_profile(&name);
+            let _ = sandbox::delete_appcontainer_profile_by_name(&metadata.appcontainer_name);
         }
         fs::remove_dir_all(&directory)
             .map_err(|error| format!("cannot remove orphaned sandbox {name}: {error}"))?;

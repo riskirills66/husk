@@ -1059,6 +1059,10 @@ fn spawn_process_in_job(
     }
     startup.StartupInfo.lpDesktop = desktop_wide.as_mut_ptr();
 
+    let _assign_token =
+        crate::privilege::enable(windows_sys::Win32::Security::SE_ASSIGNPRIMARYTOKEN_NAME).ok();
+    let _increase_quota =
+        crate::privilege::enable(windows_sys::Win32::Security::SE_INCREASE_QUOTA_NAME).ok();
     // SAFETY: token, strings, environment block, and out structure are valid for the call.
     let created = unsafe {
         CreateProcessAsUserW(

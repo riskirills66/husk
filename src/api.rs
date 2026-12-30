@@ -440,7 +440,13 @@ fn openapi_spec(server_url: &str) -> Value {
                 },
                 "LaunchRequest": {
                     "type": "object",
-                    "properties": {"session_id": {"type": "integer", "nullable": true}}
+                    "properties": {
+                        "session_id": {
+                            "type": "integer",
+                            "nullable": true,
+                            "description": "Omit, null, or 0 to use the first active interactive Windows session; use GET /api/sessions to select a specific active session."
+                        }
+                    }
                 },
                 "DeleteRequest": {
                     "type": "object",
@@ -593,6 +599,7 @@ fn openapi_spec(server_url: &str) -> Value {
             "/api/applications/{id}/launch": {
                 "post": {
                     "summary": "Launch or switch to a sandbox",
+                    "description": "Requires an active interactive Windows session because the sandbox runs on a desktop in that session; the Husk GUI does not need to be open. Omit session_id, send null, or send 0 to use the first active session from GET /api/sessions.",
                     "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
                     "requestBody": {"required": false, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LaunchRequest"}}}},
                     "responses": {"200": {"description": "Launch instance"}, "401": {"description": "Not authenticated"}, "409": {"description": "No active interactive session or profile conflict"}}
@@ -1778,6 +1785,17 @@ fn api_session(core: &Arc<Mutex<ServiceCore>>, request: &HttpRequest) -> HttpRes
     )
 }
 
+fn requested_session_id(session_id: Option<u32>, params: &Value) -> Option<u32> {
+    session_id
+        .or_else(|| {
+            params
+                .get("session_id")
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+        })
+        .filter(|value| *value != 0)
+}
+
 fn call_rpc(
     core: &Arc<Mutex<ServiceCore>>,
     request: &HttpRequest,
@@ -1790,16 +1808,22 @@ fn call_rpc(
         Err(response) => return response,
     };
     let connection_id = NEXT_API_ID.fetch_add(1, Ordering::Relaxed);
-    let session = session_id
-        .or_else(|| {
-            params
-                .get("session_id")
-                .and_then(Value::as_u64)
-                .and_then(|value| u32::try_from(value).ok())
-        })
-        .or_else(|| crate::session::active_session_ids().into_iter().next())
-        .unwrap_or(0);
-    if method == "launch" && params.get("session_id").is_none() {
+    let active_sessions = crate::session::active_session_ids();
+    let session = if let Some(requested) = requested_session_id(session_id, &params) {
+        if method == "launch" && !active_sessions.contains(&requested) {
+            return error_response(
+                409,
+                "session_unavailable",
+                &format!(
+                    "Requested session {requested} is not an active interactive session. Use /api/sessions or omit session_id."
+                ),
+            );
+        }
+        requested
+    } else {
+        active_sessions.first().copied().unwrap_or(0)
+    };
+    if method == "launch" {
         if session == 0 {
             return error_response(
                 409,
@@ -1996,7 +2020,8 @@ fn handle_http(core: &Arc<Mutex<ServiceCore>>, request: &HttpRequest) -> HttpRes
                 let session = body
                     .get("session_id")
                     .and_then(Value::as_u64)
-                    .and_then(|value| u32::try_from(value).ok());
+                    .and_then(|value| u32::try_from(value).ok())
+                    .filter(|value| *value != 0);
                 call_rpc(core, request, "launch", json!({"profile_id": id}), session)
             }
             ("POST", ["terminate"]) => {
@@ -2555,6 +2580,21 @@ mod tests {
             )
             .status,
             401
+        );
+    }
+
+    #[test]
+    fn zero_or_missing_launch_session_means_automatic_selection() {
+        assert_eq!(requested_session_id(Some(0), &json!({})), None);
+        assert_eq!(requested_session_id(None, &json!({"session_id": 0})), None);
+        assert_eq!(requested_session_id(None, &json!({})), None);
+        assert_eq!(
+            requested_session_id(None, &json!({"session_id": 3})),
+            Some(3)
+        );
+        assert_eq!(
+            requested_session_id(Some(4), &json!({"session_id": 3})),
+            Some(4)
         );
     }
 

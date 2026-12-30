@@ -192,8 +192,9 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
   back to that container over the same socket. The application must be running
   and unlocked. Starting a remote session switches the local interactive desktop to that container
   (WinSta0 has one active desktop), so use it from another device or expect the host display to
-  show the container; only one container can be remoted at a time. The viewer stops and reports an
-  error if the container desktop stops being active. Clipboard support is text-only and uses the
+  show the container; only one container can be remoted at a time. Minimizing the sandbox or
+  switching to another desktop pauses the stream with a status message in the viewer; restoring
+  the container desktop resumes frames automatically. Clipboard support is text-only and uses the
   session clipboard; clipboard text from the container can be loaded into the browser text box,
   and text from the browser can be sent to the container. No host/default desktop endpoint exists.
 

@@ -470,6 +470,10 @@ function connectWebSocket() {
           setStatus('Connected · ' + message.width + 'x' + message.height);
           return;
         }
+        if (message.type === 'status') {
+          setStatus(message.message || 'Connected');
+          return;
+        }
       } catch (error) {}
       setStatus(event.data);
       return;
@@ -864,6 +868,11 @@ fn handle_remote_websocket(
     let mut initialized = false;
     let mut last_width = 0u32;
     let mut last_height = 0u32;
+    let mut paused = false;
+    let send_status = |message: &str| {
+        let payload = json!({"type": "status", "message": message}).to_string();
+        let _ = write_ws_shared(&writer, 0x1, payload.as_bytes());
+    };
     while !stop.load(Ordering::Relaxed) {
         let frame = {
             let Ok(mut guard) = core.lock() else {
@@ -873,6 +882,10 @@ fn handle_remote_websocket(
         };
         match frame {
             Ok(frame) if frame.changed => {
+                if paused {
+                    send_status("Connected");
+                    paused = false;
+                }
                 if !initialized || frame.width != last_width || frame.height != last_height {
                     let init = json!({
                         "type": "init",
@@ -891,7 +904,25 @@ fn handle_remote_websocket(
                 }
                 std::thread::sleep(Duration::from_millis(30));
             }
-            Ok(_) => std::thread::sleep(Duration::from_millis(80)),
+            Ok(_) => {
+                if paused {
+                    send_status("Connected");
+                    paused = false;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(error)
+                if error.code == ErrorCode::Internal
+                    && error.message.contains("not the active desktop") =>
+            {
+                if !paused {
+                    send_status(
+                        "Sandbox is minimized or another desktop is active; restore the sandbox to resume remote view.",
+                    );
+                    paused = true;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
             Err(_) => break,
         }
     }

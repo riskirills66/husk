@@ -564,6 +564,11 @@ pub fn validate_executable_directory(
     restricted_roots: &[String],
     user_profile: &str,
 ) -> Result<(), SandboxError> {
+    if Path::new(path.trim()).parent().is_none() {
+        return Err(SandboxError::policy(
+            "executable directory must not be a drive root",
+        ));
+    }
     validate_permitted_path(path, &[])?;
     if validate_permitted_path(path, restricted_roots).is_ok() {
         return Ok(());
@@ -1615,117 +1620,6 @@ pub fn validate_runtime_dlls(paths: &[String]) -> Result<(), SandboxError> {
     Ok(())
 }
 
-fn copy_application_file(
-    source_path: &Path,
-    destination_path: &Path,
-    metadata: &fs::Metadata,
-) -> Result<(), SandboxError> {
-    let should_copy = match fs::metadata(destination_path) {
-        Ok(existing) if existing.is_file() => match (metadata.modified(), existing.modified()) {
-            (Ok(source_time), Ok(destination_time)) => source_time > destination_time,
-            _ => true,
-        },
-        Ok(_) => {
-            return Err(SandboxError::internal(format!(
-                "application staging path is not a file: {}",
-                destination_path.display()
-            )));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-        Err(_) => true,
-    };
-    if should_copy {
-        fs::copy(source_path, destination_path).map_err(|error| {
-            SandboxError::internal(format!(
-                "cannot copy application file {} into sandbox storage: {error}",
-                source_path.display()
-            ))
-        })?;
-    }
-    Ok(())
-}
-
-/// True when the executable's own directory is listed in `permitted_paths`, which mounts that
-/// directory read-only in the virtual filesystem while writes still land in the sandbox overlay.
-pub fn app_root_is_permitted(executable: &str, permitted_paths: &[String]) -> bool {
-    let Some(source_dir) = Path::new(executable).parent() else {
-        return false;
-    };
-    let source_canonical = normalize_compare_path(&canonical_path_string(source_dir));
-    permitted_paths.iter().any(|permitted| {
-        let trimmed = permitted.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let permitted_path = Path::new(trimmed);
-        permitted_path.is_absolute()
-            && normalize_compare_path(&canonical_path_string(permitted_path)) == source_canonical
-    })
-}
-
-/// Copies the executable into the sandbox `app` directory and returns the staged executable path.
-/// Existing sandbox files are preserved unless the host source is newer, so files written by the
-/// application survive restarts while host updates still propagate.
-pub fn stage_application(package_root: &Path, executable: &str) -> Result<String, SandboxError> {
-    let executable_path = Path::new(executable);
-    if !executable_path.is_absolute() {
-        return Err(SandboxError::invalid("executable path must be absolute"));
-    }
-    if !executable_path.is_file() {
-        return Err(SandboxError::invalid(format!(
-            "executable does not exist: {executable}"
-        )));
-    }
-    let source_dir = executable_path
-        .parent()
-        .ok_or_else(|| SandboxError::invalid("executable has no parent directory"))?;
-    if source_dir.parent().is_none() {
-        return Err(SandboxError::policy(
-            "application directory must not be a drive root",
-        ));
-    }
-    if is_reparse_path(source_dir) {
-        return Err(SandboxError::policy(
-            "application directory must not be a reparse point",
-        ));
-    }
-    let file_name = executable_path
-        .file_name()
-        .ok_or_else(|| SandboxError::invalid("executable has no file name"))?;
-    let app_dir = package_root.join("app");
-    if is_reparse_path(&app_dir) {
-        return Err(SandboxError::vfs_denied(
-            "application staging directory must not be a reparse point",
-        ));
-    }
-    fs::create_dir_all(&app_dir).map_err(|error| {
-        SandboxError::internal(format!(
-            "cannot create application staging directory {}: {error}",
-            app_dir.display()
-        ))
-    })?;
-    if is_reparse_path(executable_path) {
-        return Err(SandboxError::policy(
-            "executable must not be a reparse point",
-        ));
-    }
-    let metadata = fs::symlink_metadata(executable_path).map_err(|error| {
-        SandboxError::invalid(format!(
-            "cannot inspect application file {}: {error}",
-            executable_path.display()
-        ))
-    })?;
-    copy_application_file(executable_path, &app_dir.join(file_name), &metadata)?;
-    let staged = app_dir.join(file_name);
-    if !staged.is_file() {
-        return Err(SandboxError::internal(format!(
-            "staged executable is missing: {}",
-            staged.display()
-        )));
-    }
-    Ok(staged.to_string_lossy().into_owned())
-}
-
 pub struct RuntimeDllStaging {
     pub map_file: Option<PathBuf>,
 }
@@ -1834,10 +1728,10 @@ fn executable_ancestor_directories(executable_path: &Path) -> Vec<PathBuf> {
     ancestors
 }
 
-/// Grants an AppContainer read/execute access to one executable, traverse/list to its immediate
-/// directory, and traverse to every ancestor up to the drive root without inheriting down trees.
-/// The dedicated sandbox user's identity SID is granted alongside the package SID because the
-/// AppContainer access check needs a normal SID ACE as well as the package SID.
+/// Grants an AppContainer read/execute access to the executable and its whole directory tree, and
+/// traverse to every ancestor up to the drive root without inheriting down trees. The dedicated
+/// sandbox user's identity SID is granted alongside the package SID because the AppContainer
+/// access check needs a normal SID ACE as well as the package SID.
 pub fn apply_executable_read_grant(
     executable: &str,
     package_sid: &str,
@@ -1865,7 +1759,7 @@ fn apply_executable_read_grant_for_sid(
     let read_execute = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
     modify_permitted_dacl(executable_path, sid, false, false, read_execute)?;
     if let Some(parent) = executable_path.parent() {
-        modify_permitted_dacl(parent, sid, false, false, read_execute)?;
+        modify_permitted_dacl(parent, sid, false, true, read_execute)?;
     }
     for ancestor in executable_ancestor_directories(executable_path) {
         modify_permitted_dacl(
@@ -1915,7 +1809,7 @@ fn revoke_executable_read_grant_for_sid(
     if let Some(parent) = executable_path.parent()
         && parent.is_dir()
     {
-        modify_permitted_dacl(parent, sid, true, false, read_execute)?;
+        modify_permitted_dacl(parent, sid, true, true, read_execute)?;
     }
     for ancestor in executable_ancestor_directories(executable_path) {
         if ancestor.is_dir() {
@@ -3176,39 +3070,6 @@ mod tests {
     }
 
     #[test]
-    fn application_staging_copies_only_the_executable() {
-        let temp = TempDir::new("application-exe-only");
-        let root = temp.0.join("root");
-        let source = root.join("source");
-        let package_root = temp.0.join("package");
-        fs::create_dir_all(source.join("sub")).unwrap();
-        fs::write(source.join("App.exe"), b"exe").unwrap();
-        fs::write(source.join("config.con"), b"host").unwrap();
-        fs::write(source.join("sub").join("lib.bin"), b"lib").unwrap();
-        let executable = source.join("App.exe");
-        let staged = stage_application(&package_root, &executable.to_string_lossy()).unwrap();
-        assert_eq!(Path::new(&staged), package_root.join("app").join("App.exe"));
-        assert_eq!(fs::read(&staged).unwrap(), b"exe");
-        assert!(!package_root.join("app").join("config.con").exists());
-        assert!(!package_root.join("app").join("sub").exists());
-    }
-
-    #[test]
-    fn application_root_permission_requires_the_exact_folder() {
-        let temp = TempDir::new("application-root-permit");
-        let source = temp.0.join("source");
-        fs::create_dir_all(&source).unwrap();
-        let executable = source.join("App.exe");
-        fs::write(&executable, b"exe").unwrap();
-        let executable_text = executable.to_string_lossy().into_owned();
-        let source_text = source.to_string_lossy().into_owned();
-        let parent_text = temp.0.to_string_lossy().into_owned();
-        assert!(!app_root_is_permitted(&executable_text, &[]));
-        assert!(!app_root_is_permitted(&executable_text, &[parent_text]));
-        assert!(app_root_is_permitted(&executable_text, &[source_text]));
-    }
-
-    #[test]
     fn runtime_staging_copies_only_selected_dll_and_maps_it() {
         let temp = TempDir::new("runtime-stage");
         let package_root = temp.0.join("package");
@@ -3668,6 +3529,26 @@ mod tests {
         let sddl = file_dacl_sddl(&permitted);
         assert!(!sddl.contains(package_sid), "{sddl}");
         assert!(!sddl.contains(identity_sid), "{sddl}");
+    }
+
+    #[test]
+    fn directory_acl_grant_propagates_to_siblings_and_revokes() {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
+        let temp = TempDir::new("executable-dir-grant");
+        let app_dir = temp.0.join("app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let executable = app_dir.join("App.exe");
+        let sibling = app_dir.join("sibling.dll");
+        fs::write(&executable, b"exe").unwrap();
+        fs::write(&sibling, b"dll").unwrap();
+        let package_sid = "S-1-15-2-9999-3";
+        let rights = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+        modify_permitted_dacl(&app_dir, package_sid, false, true, rights).unwrap();
+        assert!(file_dacl_sddl(&executable).contains(package_sid));
+        assert!(file_dacl_sddl(&sibling).contains(package_sid));
+        modify_permitted_dacl(&app_dir, package_sid, true, true, rights).unwrap();
+        assert!(!file_dacl_sddl(&executable).contains(package_sid));
+        assert!(!file_dacl_sddl(&sibling).contains(package_sid));
     }
 
     #[test]

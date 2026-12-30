@@ -977,10 +977,6 @@ pub fn launch_isolated(
     .map_err(|error| LaunchError::new(error.code, error.message))?;
     crate::debug_log("launch_isolated: sandbox prepared");
     let package_sid = storage.appcontainer.package_sid.clone();
-    let staged_executable =
-        crate::sandbox::stage_application(&storage.paths.package_root, &profile.executable)
-            .map_err(|error| LaunchError::new(error.code, error.message))?;
-    crate::debug_log("launch_isolated: application staged");
     let restored =
         crate::backup::apply_pending_restore(store, profile, &storage.paths.package_root)
             .map_err(|error| LaunchError::new(error.code, error.message))?
@@ -1022,8 +1018,6 @@ pub fn launch_isolated(
         }
     }
     let mut effective_plan = plan.clone();
-    effective_plan.executable = staged_executable;
-    effective_plan.working_directory = storage.paths.app_dir.to_string_lossy().into_owned();
     let environment_paths =
         crate::sandbox::environment_paths_for_package_root(&storage.paths.package_root);
     effective_plan.environment_overrides =
@@ -1042,11 +1036,9 @@ pub fn launch_isolated(
         "HUSK_VFS_TARGET_ROOT".to_string(),
         storage.paths.app_dir.to_string_lossy().into_owned(),
     ));
-    if crate::sandbox::app_root_is_permitted(&profile.executable, &profile.permitted_paths) {
-        effective_plan
-            .environment_overrides
-            .push(("HUSK_VFS_READ_THROUGH".to_string(), "1".to_string()));
-    }
+    effective_plan
+        .environment_overrides
+        .push(("HUSK_VFS_READ_THROUGH".to_string(), "1".to_string()));
     if let Some(map_file) = runtime_staging.map_file {
         let map = match std::fs::read_to_string(&map_file) {
             Ok(map) => map,
@@ -1178,8 +1170,7 @@ pub fn launch_isolated(
         }
     };
     let merged = merge_environment_block(raw_environment, &effective_plan.environment_overrides);
-    // The app runs from its writable sandbox copy (`app`), so relative config writes stay
-    // inside the package instead of failing against the read-only host install directory.
+    // Reads fall through to the original install directory; writes copy up into the sandbox.
     // SAFETY: raw_environment came from CreateEnvironmentBlock.
     unsafe {
         windows_sys::Win32::System::Environment::DestroyEnvironmentBlock(raw_environment);

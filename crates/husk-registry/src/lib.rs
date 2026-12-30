@@ -9,6 +9,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::path::Path;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
@@ -52,11 +53,13 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CreateProcessAsUserW, CreateProcessW, CreateRemoteThread, GetExitCodeThread,
-    PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESHOWWINDOW, STARTUPINFOW, TerminateProcess,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     CSIDL_APPDATA, CSIDL_LOCAL_APPDATA, CSIDL_PROFILE, FOLDERID_LocalAppData, FOLDERID_Profile,
-    FOLDERID_RoamingAppData, SHGetFolderPathW, SHGetKnownFolderPath,
+    FOLDERID_RoamingAppData, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHGetFolderPathW,
+    SHGetKnownFolderPath, ShellExecuteExW,
 };
 use windows_sys::core::{PCWSTR, PWSTR};
 
@@ -66,7 +69,7 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_PIPE_BUSY: u32 = 231;
 
-static TRAMPOLINES: [AtomicPtr<c_void>; 39] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 39];
+static TRAMPOLINES: [AtomicPtr<c_void>; 40] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 40];
 static HOOKS: OnceLock<Mutex<Vec<RawDetour>>> = OnceLock::new();
 static TOKENS: LazyLock<Mutex<HashMap<usize, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
@@ -116,6 +119,7 @@ const TRAMP_GET_MODULE_FILE_NAME: usize = 35;
 const TRAMP_GET_FINAL_PATH_NAME: usize = 36;
 const TRAMP_FIND_NEXT_FILE: usize = 37;
 const TRAMP_FIND_CLOSE: usize = 38;
+const TRAMP_SHELL_EXECUTE_EX: usize = 39;
 thread_local! {
     static CHILD_PROCESS_HOOK_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
@@ -199,6 +203,8 @@ type CreateProcessAsUserWFn = unsafe extern "system" fn(
     *const STARTUPINFOW,
     *mut PROCESS_INFORMATION,
 ) -> windows_sys::core::BOOL;
+type ShellExecuteExWFn =
+    unsafe extern "system" fn(*mut SHELLEXECUTEINFOW) -> windows_sys::core::BOOL;
 type RegOpenKeyExWFn = unsafe extern "system" fn(HKEY, PCWSTR, u32, u32, *mut HKEY) -> u32;
 type RegCreateKeyExWFn = unsafe extern "system" fn(
     HKEY,
@@ -1595,11 +1601,11 @@ unsafe extern "system" fn hook_create_process_w(
     process_information: *mut PROCESS_INFORMATION,
 ) -> windows_sys::core::BOOL {
     let original: CreateProcessWFn = original(TRAMP_CREATE_PROCESS);
-    let mapped_application = mapped_path_wide(application_name);
+    let mapped_application = resolve_executable_wide(application_name);
     let application_name = mapped_application
         .as_ref()
         .map_or(application_name, |value| value.as_ptr());
-    let mapped_directory = mapped_path_wide(current_directory);
+    let mapped_directory = resolve_directory_wide(current_directory);
     let current_directory = mapped_directory
         .as_ref()
         .map_or(current_directory, |value| value.as_ptr());
@@ -1660,11 +1666,11 @@ unsafe extern "system" fn hook_create_process_as_user_w(
     process_information: *mut PROCESS_INFORMATION,
 ) -> windows_sys::core::BOOL {
     let original: CreateProcessAsUserWFn = original(TRAMP_CREATE_PROCESS_AS_USER);
-    let mapped_application = mapped_path_wide(application_name);
+    let mapped_application = resolve_executable_wide(application_name);
     let application_name = mapped_application
         .as_ref()
         .map_or(application_name, |value| value.as_ptr());
-    let mapped_directory = mapped_path_wide(current_directory);
+    let mapped_directory = resolve_directory_wide(current_directory);
     let current_directory = mapped_directory
         .as_ref()
         .map_or(current_directory, |value| value.as_ptr());
@@ -1710,6 +1716,115 @@ unsafe extern "system" fn hook_create_process_as_user_w(
     }
     // SAFETY: process_information was filled by the successful call.
     unsafe { finish_child_process(process_information, caller_suspended) }
+}
+
+unsafe extern "system" fn hook_shell_execute_ex_w(
+    info: *mut SHELLEXECUTEINFOW,
+) -> windows_sys::core::BOOL {
+    let original: ShellExecuteExWFn = original(TRAMP_SHELL_EXECUTE_EX);
+    if info.is_null() {
+        // SAFETY: pass-through with the caller's pointer.
+        return unsafe { original(info) };
+    }
+    // SAFETY: info is the caller-provided SHELLEXECUTEINFOW.
+    let info_ref = unsafe { &mut *info };
+    let open_verb = info_ref.lpVerb.is_null() || {
+        // SAFETY: lpVerb is NUL-terminated when non-null.
+        let verb = unsafe { pwstr_to_string(info_ref.lpVerb) };
+        verb.eq_ignore_ascii_case("open")
+    };
+    if open_verb && !info_ref.lpFile.is_null() && info_ref.lpIDList.is_null() {
+        // SAFETY: lpFile is NUL-terminated when non-null.
+        let raw_file = unsafe { pwstr_to_string(info_ref.lpFile) };
+        if let Some(exe_path) = shell_executable_path(&raw_file) {
+            let exe_wide = wide(&exe_path);
+            let mut command_line = Vec::new();
+            command_line.push(b'"' as u16);
+            command_line.extend(exe_path.encode_utf16());
+            command_line.push(b'"' as u16);
+            if !info_ref.lpParameters.is_null() {
+                // SAFETY: lpParameters is NUL-terminated when non-null.
+                let parameters = unsafe { pwstr_to_string(info_ref.lpParameters) };
+                if !parameters.is_empty() {
+                    command_line.push(b' ' as u16);
+                    command_line.extend(parameters.encode_utf16());
+                }
+            }
+            command_line.push(0);
+            let mapped_directory = if info_ref.lpDirectory.is_null() {
+                None
+            } else {
+                resolve_directory_wide(info_ref.lpDirectory)
+            };
+            let directory = mapped_directory
+                .as_ref()
+                .map_or(info_ref.lpDirectory, |value| value.as_ptr());
+            let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+            startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+            if info_ref.nShow != 0 {
+                startup.dwFlags = STARTF_USESHOWWINDOW;
+                startup.wShowWindow = info_ref.nShow as u16;
+            }
+            let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: all pointers and out buffers are valid for the call.
+            let created = unsafe {
+                hook_create_process_w(
+                    exe_wide.as_ptr(),
+                    command_line.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    std::ptr::null(),
+                    directory,
+                    &startup,
+                    &mut process_info,
+                )
+            };
+            if created != 0 {
+                // SAFETY: process_info was filled by the successful create call.
+                unsafe {
+                    CloseHandle(process_info.hThread);
+                    if info_ref.fMask & SEE_MASK_NOCLOSEPROCESS != 0 {
+                        info_ref.hProcess = process_info.hProcess;
+                    } else {
+                        CloseHandle(process_info.hProcess);
+                        info_ref.hProcess = std::ptr::null_mut();
+                    }
+                }
+                info_ref.hInstApp = 33usize as *mut c_void;
+                return 1;
+            }
+            return 0;
+        }
+    }
+    let mapped_file = if info_ref.lpFile.is_null() {
+        None
+    } else {
+        // SAFETY: lpFile is NUL-terminated when non-null.
+        let raw = unsafe { pwstr_to_string(info_ref.lpFile) };
+        normalized_absolute_path(&raw)
+            .map(|absolute| host_or_overlay_path(&absolute))
+            .filter(|resolved| real_path_exists(resolved))
+            .map(|resolved| wide(&resolved))
+    };
+    let mapped_directory = if info_ref.lpDirectory.is_null() {
+        None
+    } else {
+        resolve_directory_wide(info_ref.lpDirectory)
+    };
+    let mut fallback = *info_ref;
+    if let Some(file) = &mapped_file {
+        fallback.lpFile = file.as_ptr();
+    }
+    if let Some(directory) = &mapped_directory {
+        fallback.lpDirectory = directory.as_ptr();
+    }
+    // SAFETY: fallback carries valid mapped pointers for the caller's structure.
+    let result = unsafe { original(&mut fallback) };
+    info_ref.hInstApp = fallback.hInstApp;
+    info_ref.hProcess = fallback.hProcess;
+    result
 }
 
 unsafe extern "system" fn hook_reg_query_value_ex(
@@ -2358,7 +2473,7 @@ fn install_hooks() -> bool {
     if HOOKS.get().is_some() {
         return true;
     }
-    let entries: [(*const (), *const (), usize); 39] = [
+    let entries: [(*const (), *const (), usize); 40] = [
         (
             RegOpenKeyExW as *const (),
             hook_reg_open_key_ex as *const (),
@@ -2600,8 +2715,9 @@ pub extern "system" fn DllMain(_module: *mut c_void, reason: u32, _reserved: *mu
 // Upgrade to a minifilter or ntdll hooks if an app's filesystem path cannot be expressed through
 // the Win32 APIs above.
 // shortcut: only common Win32 registry, known-folder, Credential Manager, file metadata/open, and
-// LoadLibrary calls are shimmed; children are injected for CreateProcessW/CreateProcessAsUserW,
-// and cross-bitness or direct ntdll/NtCreateProcess children fail closed. Upgrade to ntdll hooks
+// LoadLibrary calls are shimmed; children are injected for CreateProcessW/CreateProcessAsUserW/
+// ShellExecuteExW, and cross-bitness or direct ntdll/NtCreateProcess children fail closed.
+// Upgrade to ntdll hooks
 // if a registered app needs another launch or API path.
 #[cfg(test)]
 mod tests {

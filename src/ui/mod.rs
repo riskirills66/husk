@@ -468,6 +468,91 @@ pub fn run_ui() -> Result<(), String> {
     main_window::run()
 }
 
+/// Elevated helper invoked by the launcher with `--uac-approve <nonce>`. It connects to the
+/// service through the management pipe and records the one-time UAC approval for that nonce.
+pub fn run_uac_approval(nonce: &str) -> Result<(), String> {
+    let mut client = UiClient::connect()?;
+    client
+        .request("uac_approve", serde_json::json!({"nonce": nonce}))
+        .map(|_| ())
+        .map_err(|error| error.message)
+}
+
+/// Shows the Windows UAC prompt for the installed Husk UI and waits for the elevated helper to
+/// record approval. Returns an error when UAC is cancelled or the helper fails.
+#[cfg(windows)]
+pub fn spawn_uac_approval(nonce: &str) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_CANCELLED, GetLastError, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let exe =
+        std::env::current_exe().map_err(|error| format!("cannot locate husk.exe: {error}"))?;
+    let Some(exe) = exe.to_str() else {
+        return Err("husk.exe path is not valid Unicode".into());
+    };
+    let verb = crate::wide("runas");
+    let file = crate::wide(exe);
+    let directory_wide = exe.rsplit_once('\\').map(|(dir, _)| crate::wide(dir));
+    let parameters = crate::wide(&format!("--uac-approve {nonce}"));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: parameters.as_ptr(),
+        lpDirectory: directory_wide
+            .as_ref()
+            .map_or(std::ptr::null(), |value| value.as_ptr()),
+        nShow: SW_HIDE,
+        ..Default::default()
+    };
+    // SAFETY: info is initialized with valid NUL-terminated strings for the call duration.
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        let error = unsafe { GetLastError() };
+        if error == ERROR_CANCELLED {
+            return Err("UAC approval was cancelled".into());
+        }
+        return Err(format!(
+            "UAC elevation failed: {}",
+            std::io::Error::from_raw_os_error(error as i32)
+        ));
+    }
+    if info.hProcess.is_null() {
+        return Err("UAC helper did not start".into());
+    }
+    // SAFETY: hProcess is a valid process handle returned by ShellExecuteExW.
+    let wait = unsafe { WaitForSingleObject(info.hProcess, 15_000) };
+    let mut exit_code = 1u32;
+    if wait == WAIT_OBJECT_0 {
+        // SAFETY: hProcess is valid and exit_code is a writable out pointer.
+        unsafe {
+            GetExitCodeProcess(info.hProcess, &mut exit_code);
+        }
+    }
+    // SAFETY: hProcess is closed once after the wait/query.
+    unsafe {
+        CloseHandle(info.hProcess);
+    }
+    if wait != WAIT_OBJECT_0 {
+        return Err("UAC helper did not finish".into());
+    }
+    if exit_code != 0 {
+        return Err("UAC approval failed".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn spawn_uac_approval(_nonce: &str) -> Result<(), String> {
+    Err("UAC approval is only available on Windows".into())
+}
+
 pub fn default_store() -> Store {
     Store::open_default()
 }
@@ -544,22 +629,6 @@ pub(crate) mod win {
             let written = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
             String::from_utf16_lossy(&buffer[..written.max(0) as usize])
         }
-    }
-
-    pub fn wipe_string(value: &mut String) {
-        // SAFETY: overwriting bytes of a String does not change its UTF-8 validity.
-        unsafe {
-            for byte in value.as_bytes_mut() {
-                *byte = 0;
-            }
-        }
-        value.clear();
-    }
-
-    pub fn get_text_and_wipe(hwnd: HWND) -> String {
-        let text = get_text(hwnd);
-        set_text(hwnd, "");
-        text
     }
 
     pub fn enable(hwnd: HWND, enabled: bool) {

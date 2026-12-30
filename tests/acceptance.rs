@@ -549,22 +549,6 @@ fn acceptance_lock_unlock_and_cleanup_fail_closed() {
     assert_eq!(machine.lock_manual(), husk::applock::LockOutcome::Locked);
     assert!(machine.is_locked());
     assert!(machine.tick(200_000, 0) == husk::applock::TickOutcome::Paused);
-    assert!(
-        husk::applock::unlock_with_password(
-            &mut husk::auth::RateLimiter::new(),
-            "wrong-password",
-            10,
-            |candidate| candidate == "correct-password"
-        )
-        .is_err()
-    );
-    husk::applock::unlock_with_password(
-        &mut husk::auth::RateLimiter::new(),
-        "correct-password",
-        20,
-        |candidate| candidate == "correct-password",
-    )
-    .unwrap();
     machine.unlock(true, 1_000).unwrap();
     machine.on_desktop_activated(1_000);
     assert_eq!(

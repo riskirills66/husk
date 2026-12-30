@@ -99,6 +99,10 @@ pub(crate) fn random_guid() -> Result<windows_sys::core::GUID, u32> {
 
 /// Entry wiring target for the `husk` binary.
 pub fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && args[1] == "--uac-approve" {
+        return ui::run_uac_approval(&args[2]);
+    }
     ui::run_ui()
 }
 

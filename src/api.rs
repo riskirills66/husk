@@ -8,7 +8,7 @@ use sha1::{Digest, Sha1};
 
 use serde_json::{Value, json};
 
-use crate::auth::{self, AuthPurpose};
+use crate::auth::AuthPurpose;
 use crate::ipc::{ErrorCode, Request};
 use crate::service::{ClientIdentity, ServiceCore, now_ms};
 
@@ -201,15 +201,15 @@ fn openapi_spec(bind_addr: &str) -> Value {
         "info": {
             "title": "Husk Sandbox API",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Management API for the Husk Windows sandbox launcher. It defaults to loopback (127.0.0.1:8765); set config api_bind to expose it to another device. Authenticate with a Windows local administrator username and password using HTTP Basic auth; each request is validated against Windows. Remote display streams only the selected isolated sandbox desktop over WebSocket as lossless zlib-compressed RGB framebuffer updates; it never captures or controls the host desktop."
+            "description": "Management API for the Husk Windows sandbox launcher. It defaults to loopback (127.0.0.1:8765); set config api_bind to expose it to another device. Authenticate with the Husk remote access token as a Bearer token; the token is issued by the local launcher after a Windows UAC approval. Remote display streams only the selected isolated sandbox desktop over WebSocket as lossless zlib-compressed RGB framebuffer updates; it never captures or controls the host desktop."
         },
         "servers": [{"url": format!("http://{bind_addr}")}],
         "components": {
             "securitySchemes": {
-                "basicAuth": {"type": "http", "scheme": "basic", "description": "Windows local administrator username and password"}
+                "bearerToken": {"type": "http", "scheme": "bearer", "description": "Husk remote access token obtained from the local launcher after UAC approval"}
             }
         },
-        "security": [{"basicAuth": []}],
+        "security": [{"bearerToken": []}],
         "paths": {
             "/health": {
                 "get": {
@@ -237,7 +237,7 @@ fn openapi_spec(bind_addr: &str) -> Value {
                     "summary": "List configured applications and instances",
                     "responses": {
                         "200": {"description": "Applications and instances"},
-                        "401": {"description": "Missing or invalid Windows administrator credentials"}
+                        "401": {"description": "Missing or invalid remote access token"}
                     }
                 }
             },
@@ -284,7 +284,7 @@ fn openapi_spec(bind_addr: &str) -> Value {
             "/remote/{id}": {
                 "get": {
                     "summary": "Per-container web remote desktop page",
-                    "description": "Prompts for Windows administrator credentials and streams only the selected isolated container's desktop.",
+                    "description": "Prompts for the remote access token and streams only the selected isolated container's desktop.",
                     "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
                     "responses": {"200": {"description": "Remote viewer HTML"}}
                 }
@@ -293,7 +293,7 @@ fn openapi_spec(bind_addr: &str) -> Value {
                 "post": {
                     "summary": "Start a per-container remote display session",
                     "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
-                    "responses": {"200": {"description": "Remote display token"}, "401": {"description": "Missing or invalid Windows administrator credentials"}}
+                    "responses": {"200": {"description": "Remote display token"}, "401": {"description": "Missing or invalid remote access token"}}
                 }
             },
             "/api/applications/{id}/remote/ws": {
@@ -363,8 +363,7 @@ button:disabled{opacity:.6;cursor:default}
   <form id="auth-card">
     <h1>Husk Remote</h1>
     <div id="profile"></div>
-    <input id="username" type="text" placeholder="Windows username" autocomplete="username">
-    <input id="password" type="password" placeholder="Windows password" autocomplete="current-password">
+    <input id="access-token" type="password" placeholder="Access token" autocomplete="off">
     <button id="connect" type="submit">Connect</button>
     <div id="status"></div>
   </form>
@@ -382,8 +381,12 @@ const auth = document.getElementById('auth');
 const form = document.getElementById('auth-card');
 const canvas = document.getElementById('screen');
 const ctx = canvas.getContext('2d');
-const username = document.getElementById('username');
-const password = document.getElementById('password');
+const accessInput = document.getElementById('access-token');
+let accessFromHash = '';
+try {
+  accessFromHash = new URLSearchParams(location.hash.slice(1)).get('token') || '';
+  if (accessFromHash) accessInput.value = accessFromHash;
+} catch (error) {}
 const statusEl = document.getElementById('status');
 const connectBtn = document.getElementById('connect');
 const disconnectBtn = document.getElementById('disconnect');
@@ -408,8 +411,7 @@ function showStage(visible) {
 function setRunning(value) {
   running = value;
   connectBtn.disabled = value;
-  username.disabled = value;
-  password.disabled = value;
+  accessInput.disabled = value;
   if (value) {
     showStage(true);
     setStatus('Connected');
@@ -423,14 +425,7 @@ function setRunning(value) {
 function setConnecting(value) {
   connecting = value;
   connectBtn.disabled = value;
-  username.disabled = value;
-  password.disabled = value;
-}
-function basicAuthorization(user, secret) {
-  const bytes = new TextEncoder().encode(user + ':' + secret);
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return 'Basic ' + btoa(binary);
+  accessInput.disabled = value;
 }
 function queueEvent(event) {
   if (!running || !ws || ws.readyState !== 1) return;
@@ -563,14 +558,12 @@ function connectWebSocket() {
 }
 async function start() {
   if (running || connecting) return;
-  const user = username.value.trim();
-  const secret = password.value;
-  if (!user) { setStatus('Enter the Windows username'); return; }
-  if (!secret) { setStatus('Enter the Windows password'); return; }
+  const secret = accessInput.value.trim();
+  if (!secret) { setStatus('Enter the access token'); return; }
   setConnecting(true);
   setStatus('Connecting…');
   try {
-    const response = await fetch(api + '/start', {method:'POST', headers:{'Authorization': basicAuthorization(user, secret), 'Content-Type':'application/json'}, body:'{}'});
+    const response = await fetch(api + '/start', {method:'POST', headers:{'Authorization': 'Bearer ' + secret, 'Content-Type':'application/json'}, body:'{}'});
     const data = await response.json();
     if (!response.ok || !data.ok) throw new Error((data.error && data.error.message) || ('HTTP ' + response.status));
     token = data.result.token;
@@ -599,6 +592,7 @@ async function stop(sendEnd) {
   statusEl.textContent = 'Disconnected';
 }
 form.addEventListener('submit', event => { event.preventDefault(); start(); });
+if (accessFromHash) start();
 disconnectBtn.addEventListener('click', () => stop(true));
 window.addEventListener('beforeunload', () => {
   if (ws && token) {
@@ -1001,7 +995,7 @@ fn swagger_html() -> String {
 </head>
 <body>
 <div id="swagger-ui"></div>
-<p style="font-family:sans-serif;padding:0 16px">Offline: the OpenAPI document is available at <a href="{OPENAPI_PATH}">{OPENAPI_PATH}</a>. Swagger UI assets load from unpkg when online. Authenticate with a Windows local administrator username and password using <code>Authorize</code> (HTTP Basic).</p>
+<p style="font-family:sans-serif;padding:0 16px">Offline: the OpenAPI document is available at <a href="{OPENAPI_PATH}">{OPENAPI_PATH}</a>. Swagger UI assets load from unpkg when online. Authenticate with the Husk remote access token using <code>Authorize</code> (Bearer).</p>
 <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
 <script>
 window.addEventListener('load', function () {{
@@ -1053,24 +1047,6 @@ fn bearer_token(request: &HttpRequest) -> Option<&str> {
         .filter(|token| !token.is_empty())
 }
 
-fn basic_credentials(request: &HttpRequest) -> Option<(String, String)> {
-    use base64::Engine as _;
-    let value = header(request, "authorization")?;
-    let (scheme, encoded) = value.split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("basic") {
-        return None;
-    }
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encoded.trim())
-        .ok()?;
-    let decoded = String::from_utf8(decoded).ok()?;
-    let (username, password) = decoded.split_once(':')?;
-    if username.trim().is_empty() {
-        return None;
-    }
-    Some((username.to_string(), password.to_string()))
-}
-
 fn parse_json_body(body: &[u8]) -> Result<Value, HttpResponse> {
     if body.is_empty() {
         return Ok(json!({}));
@@ -1084,11 +1060,20 @@ fn parse_json_body(body: &[u8]) -> Result<Value, HttpResponse> {
     })
 }
 
-fn authorize_api(
-    core: &mut ServiceCore,
-    username: &str,
-    password: &str,
-) -> Result<(), HttpResponse> {
+fn tokens_match(expected: &str, provided: &str) -> bool {
+    let expected = expected.as_bytes();
+    let provided = provided.as_bytes();
+    if expected.is_empty() || expected.len() != provided.len() {
+        return false;
+    }
+    expected
+        .iter()
+        .zip(provided)
+        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+        == 0
+}
+
+fn authorize_api_token(core: &mut ServiceCore, provided: &str) -> Result<(), HttpResponse> {
     let now = now_ms();
     if let Err(remaining) = core.limiter.check(AuthPurpose::Management, now) {
         return Err(json_response(
@@ -1096,49 +1081,30 @@ fn authorize_api(
             &json!({"ok": false, "error": {"code": "rate_limited", "message": format!("Too many attempts. Try again in {remaining} seconds."), "retry_after_seconds": remaining}}),
         ));
     }
-    match core.verify_windows_credentials(username, password) {
-        Ok(_) => {
-            core.limiter.record_success(AuthPurpose::Management);
-            Ok(())
-        }
-        Err(auth::AuthError::InvalidCredentials | auth::AuthError::NotAuthorized) => {
-            let cooldown = core.limiter.record_failure(AuthPurpose::Management, now);
-            let _ = core.record_audit(
-                crate::audit::AuditEvent::new(
-                    crate::audit::AuditEventKind::AuthFailure,
-                    core.owner_sid.clone(),
-                    "failed",
-                )
-                .detail("HTTP API Windows authentication failed"),
-            );
-            Err(match cooldown {
-                Err(remaining) => json_response(
-                    429,
-                    &json!({"ok": false, "error": {"code": "rate_limited", "message": format!("Too many attempts. Try again in {remaining} seconds."), "retry_after_seconds": remaining}}),
-                ),
-                Ok(()) => error_response(
-                    401,
-                    "auth_failed",
-                    "Windows administrator credentials are incorrect or not authorized.",
-                ),
-            })
-        }
-        Err(error) => {
-            let _ = core.record_audit(
-                crate::audit::AuditEvent::new(
-                    crate::audit::AuditEventKind::AuthFailure,
-                    core.owner_sid.clone(),
-                    "failed",
-                )
-                .detail(format!("HTTP API Windows credential error: {error}")),
-            );
-            Err(error_response(
-                500,
-                "internal",
-                "Windows credential validation failed",
-            ))
-        }
+    if tokens_match(&core.config.remote_access_token, provided) {
+        core.limiter.record_success(AuthPurpose::Management);
+        return Ok(());
     }
+    let cooldown = core.limiter.record_failure(AuthPurpose::Management, now);
+    let _ = core.record_audit(
+        crate::audit::AuditEvent::new(
+            crate::audit::AuditEventKind::AuthFailure,
+            core.owner_sid.clone(),
+            "failed",
+        )
+        .detail("HTTP API remote access token authentication failed"),
+    );
+    Err(match cooldown {
+        Err(remaining) => json_response(
+            429,
+            &json!({"ok": false, "error": {"code": "rate_limited", "message": format!("Too many attempts. Try again in {remaining} seconds."), "retry_after_seconds": remaining}}),
+        ),
+        Ok(()) => error_response(
+            401,
+            "auth_failed",
+            "Remote access token is incorrect or expired.",
+        ),
+    })
 }
 
 fn call_rpc(
@@ -1148,17 +1114,17 @@ fn call_rpc(
     mut params: Value,
     session_id: Option<u32>,
 ) -> HttpResponse {
-    let Some((username, password)) = basic_credentials(request) else {
+    let Some(token) = bearer_token(request) else {
         return error_response(
             401,
             "auth_required",
-            "Provide Windows administrator credentials as HTTP Basic (username:password).",
+            "Provide the Husk remote access token as a Bearer token.",
         );
     };
     let Ok(mut guard) = core.lock() else {
         return error_response(500, "internal", "service lock poisoned");
     };
-    if let Err(response) = authorize_api(&mut guard, &username, &password) {
+    if let Err(response) = authorize_api_token(&mut guard, token) {
         return response;
     }
     let connection_id = NEXT_API_ID.fetch_add(1, Ordering::Relaxed);
@@ -1188,6 +1154,10 @@ fn call_rpc(
         connection_id,
         ClientIdentity {
             user_sid: owner_sid,
+            account: "http-api".into(),
+            domain: String::new(),
+            is_admin: true,
+            is_elevated: false,
             is_appcontainer: false,
             image_path: "http-api".into(),
             session_id: session,
@@ -1437,20 +1407,12 @@ mod tests {
     fn core(tag: &str) -> (TempDir, Arc<Mutex<ServiceCore>>) {
         let temp = TempDir::new(tag);
         let store = Store::new(&temp.0);
-        let mut core = ServiceCore::new("S-1-5-21-1".into(), store).unwrap();
-        core.use_test_credentials(&[
-            ("Admin", "correct horse battery", true),
-            ("Guest", "guest password", false),
-        ]);
+        let core = ServiceCore::new("S-1-5-21-1".into(), store).unwrap();
         (temp, Arc::new(Mutex::new(core)))
     }
 
-    fn basic(user: &str, password: &str) -> String {
-        use base64::Engine as _;
-        format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
-        )
+    fn access_token(core: &Arc<Mutex<ServiceCore>>) -> String {
+        core.lock().unwrap().config.remote_access_token.clone()
     }
 
     fn request(method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> HttpRequest {
@@ -1473,7 +1435,7 @@ mod tests {
         assert_eq!(response.status, 200);
         let spec: Value = serde_json::from_slice(&response.body).unwrap();
         assert!(spec["paths"]["/api/applications"].is_object());
-        assert!(spec["components"]["securitySchemes"]["basicAuth"].is_object());
+        assert!(spec["components"]["securitySchemes"]["bearerToken"].is_object());
         let docs = handle_http(&core, &request("GET", DOCS_PATH, &[], ""));
         assert_eq!(docs.status, 200);
         assert!(
@@ -1491,6 +1453,8 @@ mod tests {
         let html = String::from_utf8(page.body).unwrap();
         assert!(html.contains("Husk Remote"));
         assert!(html.contains("\"example\""));
+        assert!(html.contains("id=\"access-token\""));
+        assert!(!html.contains("Windows password"));
         for (method, path) in [
             ("GET", "/api/applications/example/remote/clipboard"),
             ("POST", "/api/applications/example/remote/end"),
@@ -1510,23 +1474,13 @@ mod tests {
     }
 
     #[test]
-    fn api_requires_windows_basic_authentication_and_exposes_list() {
+    fn api_requires_bearer_access_token_and_exposes_list() {
         let (_temp, core) = core("auth");
+        let token = access_token(&core);
+        assert_eq!(token.len(), 64);
         let unauthorized = handle_http(&core, &request("GET", "/api/applications", &[], ""));
         assert_eq!(unauthorized.status, 401);
-        let bearer = basic("Admin", "correct horse battery");
-        let bearer = bearer.replacen("Basic ", "Bearer ", 1);
-        let wrong_scheme = handle_http(
-            &core,
-            &request(
-                "GET",
-                "/api/applications",
-                &[("Authorization", &bearer)],
-                "",
-            ),
-        );
-        assert_eq!(wrong_scheme.status, 401);
-        let wrong = basic("Admin", "wrong password");
+        let wrong = format!("Bearer {}", "0".repeat(64));
         assert_eq!(
             handle_http(
                 &core,
@@ -1535,16 +1489,22 @@ mod tests {
             .status,
             401
         );
-        let guest = basic("Guest", "guest password");
+        let basic = format!(
+            "Basic {}",
+            base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                format!("Admin:{token}")
+            )
+        );
         assert_eq!(
             handle_http(
                 &core,
-                &request("GET", "/api/applications", &[("Authorization", &guest)], "",),
+                &request("GET", "/api/applications", &[("Authorization", &basic)], "",),
             )
             .status,
             401
         );
-        let authorized = basic("Admin", "correct horse battery");
+        let authorized = format!("Bearer {token}");
         let response = handle_http(
             &core,
             &request(
@@ -1558,11 +1518,16 @@ mod tests {
         let body: Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(body["ok"], true);
         assert!(body["result"]["profiles"].is_array());
+        assert!(
+            body["result"].get("remote_access_token").is_none(),
+            "list responses must not expose the secret"
+        );
 
-        // Password changes are observed immediately: old password fails, new one succeeds.
+        // Rotating the token immediately rejects the old one and accepts the new one.
+        let new_token = "f".repeat(64);
         {
             let mut guard = core.lock().unwrap();
-            guard.use_test_credentials(&[("Admin", "changed windows password", true)]);
+            guard.config.remote_access_token = new_token.clone();
         }
         assert_eq!(
             handle_http(
@@ -1577,14 +1542,14 @@ mod tests {
             .status,
             401
         );
-        let changed = basic("Admin", "changed windows password");
+        let rotated = format!("Bearer {new_token}");
         assert_eq!(
             handle_http(
                 &core,
                 &request(
                     "GET",
                     "/api/applications",
-                    &[("Authorization", &changed)],
+                    &[("Authorization", &rotated)],
                     "",
                 ),
             )

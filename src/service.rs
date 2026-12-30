@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::applock;
 use crate::audit::rfc3339_utc;
 use crate::audit::{AuditEvent, AuditEventKind, AuditLog};
-use crate::auth::{self, AuthError, AuthPurpose, RateLimiter};
+use crate::auth::{self, RateLimiter};
 use crate::config::{ConfigError, Store};
 use crate::ipc::{self, ErrorCode, Request, Response};
 use crate::launcher::{self, LaunchContext, LaunchedProcess};
@@ -73,6 +73,10 @@ pub fn now_ms() -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientIdentity {
     pub user_sid: String,
+    pub account: String,
+    pub domain: String,
+    pub is_admin: bool,
+    pub is_elevated: bool,
     pub is_appcontainer: bool,
     pub image_path: String,
     pub session_id: u32,
@@ -91,14 +95,24 @@ pub fn installed_ui_path() -> String {
         .unwrap_or_default()
 }
 
-/// Only the designated owner SID, a non-AppContainer token, and the canonical installed UI
-/// image may use the management pipe.
-pub fn authorize_client(owner_sid: &str, client: &ClientIdentity) -> Result<(), ServiceError> {
-    authorize_client_against(owner_sid, client, &installed_ui_path())
+/// A ClientIdentity passes the management pipe only when it is the installed Husk UI running as
+/// the designated owner, or as a local Administrator explicitly listed in allowed_windows_users.
+pub fn authorize_client(
+    owner_sid: &str,
+    allowed_windows_users: &[String],
+    client: &ClientIdentity,
+) -> Result<(), ServiceError> {
+    authorize_client_against(
+        owner_sid,
+        allowed_windows_users,
+        client,
+        &installed_ui_path(),
+    )
 }
 
 pub fn authorize_client_against(
     owner_sid: &str,
+    allowed_windows_users: &[String],
     client: &ClientIdentity,
     installed_ui_path: &str,
 ) -> Result<(), ServiceError> {
@@ -108,18 +122,36 @@ pub fn authorize_client_against(
             "AppContainer clients cannot use the management pipe",
         ));
     }
-    if owner_sid.trim().is_empty() || client.user_sid != owner_sid {
-        return Err(ServiceError::auth_required(
-            "client is not the designated owner",
-        ));
-    }
     if !is_installed_ui_image(&client.image_path, installed_ui_path) {
         return Err(ServiceError::new(
             ErrorCode::PolicyFailed,
             "client image is not the installed husk UI",
         ));
     }
-    Ok(())
+    if owner_sid.trim().is_empty() || client.user_sid == owner_sid {
+        if owner_sid.trim().is_empty() {
+            return Err(ServiceError::auth_required(
+                "client is not the designated owner",
+            ));
+        }
+        return Ok(());
+    }
+    let user = auth::WindowsUser {
+        account: client.account.clone(),
+        domain: client.domain.clone(),
+        is_admin: client.is_admin,
+    };
+    if client.is_admin
+        && allowed_windows_users
+            .iter()
+            .any(|entry| auth::allowed_user_matches(entry, &user))
+    {
+        Ok(())
+    } else {
+        Err(ServiceError::auth_required(
+            "client is not an allowed Windows administrator",
+        ))
+    }
 }
 
 fn is_installed_ui_image(image_path: &str, installed_ui_path: &str) -> bool {
@@ -159,12 +191,22 @@ pub fn validate_sid(sid: &str) -> Result<(), ServiceError> {
     Ok(())
 }
 
-/// Pipe DACL: deny AppContainer SIDs first, then allow SYSTEM, Administrators, and the owner.
-pub fn pipe_sddl(owner_sid: &str) -> Result<String, ServiceError> {
+/// Pipe DACL: deny AppContainer SIDs first, then allow SYSTEM, Administrators, the owner, and
+/// explicitly allowed administrator SIDs. Non-elevated allowed admins need their own SID ACE
+/// because a filtered UAC token carries Administrators as deny-only.
+pub fn pipe_sddl(owner_sid: &str, extra_sids: &[String]) -> Result<String, ServiceError> {
     validate_sid(owner_sid)?;
-    Ok(format!(
-        "D:PAI(D;;GA;;;S-1-15-2-1)(D;;GA;;;S-1-15-2-2)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{owner_sid})"
-    ))
+    let mut sddl = format!(
+        "D:PAI(D;;GA;;;S-1-15-2-1)(D;;GA;;;S-1-15-2-2)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)(A;;GA;;;{owner_sid})"
+    );
+    for sid in extra_sids {
+        if sid.eq_ignore_ascii_case(owner_sid) {
+            continue;
+        }
+        validate_sid(sid)?;
+        sddl.push_str(&format!("(A;;GA;;;{sid})"));
+    }
+    Ok(sddl)
 }
 
 /// Connection-bound management grant table; grants last five minutes and end on disconnect.
@@ -520,7 +562,7 @@ pub fn connect_pipe(name: &str) -> io::Result<PipeStream> {
 }
 
 #[cfg(windows)]
-fn wide_ptr_to_string(pointer: *const u16) -> String {
+pub(crate) fn wide_ptr_to_string(pointer: *const u16) -> String {
     if pointer.is_null() {
         return String::new();
     }
@@ -640,6 +682,12 @@ pub fn query_client_identity(pipe: &PipeStream) -> Result<ClientIdentity, Servic
                 LocalFree(sid_string as *mut core::ffi::c_void);
             }
 
+            let (account, domain) = auth::token_account(token)
+                .map_err(|message| ServiceError::new(ErrorCode::PolicyFailed, message))?;
+            let is_admin = auth::token_is_admin_or_linked(token)
+                .map_err(|message| ServiceError::new(ErrorCode::PolicyFailed, message))?;
+            let is_elevated = auth::token_is_elevated(token)
+                .map_err(|message| ServiceError::new(ErrorCode::PolicyFailed, message))?;
             let mut is_appcontainer: u32 = 1;
             let mut returned: u32 = 0;
             // SAFETY: token is open; buffer is a 4-byte u32 for TokenIsAppContainer.
@@ -677,6 +725,10 @@ pub fn query_client_identity(pipe: &PipeStream) -> Result<ClientIdentity, Servic
             }
             Ok(ClientIdentity {
                 user_sid,
+                account,
+                domain,
+                is_admin,
+                is_elevated,
                 is_appcontainer: is_appcontainer != 0,
                 image_path,
                 session_id,
@@ -777,6 +829,12 @@ pub struct RemoteFrame {
     pub changed: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingUac {
+    pub expires_at: u64,
+    pub session_id: u32,
+}
+
 /// Shared in-memory service state.
 pub struct ServiceCore {
     pub owner_sid: String,
@@ -785,7 +843,7 @@ pub struct ServiceCore {
     pub limiter: RateLimiter,
     pub grants: GrantTable,
     pub config: Config,
-    pub credentials: Box<dyn auth::CredentialValidator>,
+    pub pending_uac: HashMap<String, PendingUac>,
     pub instances: Vec<Instance>,
     pub processes: HashMap<String, LaunchedProcess>,
     pub browser_processes: Vec<LaunchedProcess>,
@@ -799,33 +857,12 @@ pub struct ServiceCore {
     event_version: u64,
 }
 
-fn verify_authorized_windows(
-    validator: &dyn auth::CredentialValidator,
-    config: &Config,
-    username: &str,
-    password: &str,
-) -> Result<auth::WindowsUser, AuthError> {
-    let user = validator.validate(username, password)?;
-    if !user.is_admin {
-        return Err(AuthError::NotAuthorized);
-    }
-    if !config.allowed_windows_users.is_empty()
-        && !config
-            .allowed_windows_users
-            .iter()
-            .any(|entry| auth::allowed_user_matches(entry, &user))
-    {
-        return Err(AuthError::NotAuthorized);
-    }
-    Ok(user)
-}
-
 impl ServiceCore {
     pub fn new(owner_sid: String, store: Store) -> Result<Self, ServiceError> {
         store.ensure_layout().map_err(|error| {
             ServiceError::internal(format!("cannot create store layout: {error}"))
         })?;
-        let config = match store.load_config() {
+        let mut config = match store.load_config() {
             Ok(config) => config,
             Err(ConfigError::Missing(_)) => {
                 let config = Config::new(owner_sid.clone());
@@ -842,6 +879,13 @@ impl ServiceCore {
             }
             Err(error) => return Err(ServiceError::internal(error.to_string())),
         };
+        if config.remote_access_token.is_empty() {
+            config.remote_access_token =
+                session::generate_nonce().map_err(ServiceError::internal)?;
+            store
+                .save_config(&config)
+                .map_err(|error| ServiceError::internal(error.to_string()))?;
+        }
         let mut instances = Self::load_instances(&store)?;
         let audit = AuditLog::new(store.audit_path());
         if !instances.is_empty() {
@@ -867,7 +911,7 @@ impl ServiceCore {
             limiter: RateLimiter::new(),
             grants: GrantTable::new(),
             config,
-            credentials: Box::new(auth::WindowsCredentialValidator),
+            pending_uac: HashMap::new(),
             instances,
             processes: HashMap::new(),
             browser_processes: Vec::new(),
@@ -882,17 +926,14 @@ impl ServiceCore {
         })
     }
 
-    pub fn verify_windows_credentials(
-        &self,
-        username: &str,
-        password: &str,
-    ) -> Result<auth::WindowsUser, AuthError> {
-        verify_authorized_windows(&*self.credentials, &self.config, username, password)
-    }
-
-    #[cfg(test)]
-    pub fn use_test_credentials(&mut self, entries: &[(&str, &str, bool)]) {
-        self.credentials = Box::new(auth::TestCredentialValidator::new(entries));
+    pub fn is_allowed_local_client(&self, client: &ClientIdentity) -> bool {
+        authorize_client_against(
+            &self.owner_sid,
+            &self.config.allowed_windows_users,
+            client,
+            &installed_ui_path(),
+        )
+        .is_ok()
     }
 
     fn load_instances(store: &Store) -> Result<Vec<Instance>, ServiceError> {
@@ -948,6 +989,8 @@ impl ServiceCore {
             "hello" => self.handle_hello(request),
             "list" => self.handle_list(request),
             "authenticate" => self.handle_authenticate(connection_id, request, now_ms),
+            "uac_approve" => self.handle_uac_approve(connection_id, request, now_ms),
+            "remote_token" => self.handle_remote_token(connection_id, request, now_ms),
             "set_allowed_users" => self.handle_set_allowed_users(connection_id, request, now_ms),
             "add_profile" => self.handle_add_profile(connection_id, request, now_ms),
             "update_profile" => self.handle_update_profile(connection_id, request, now_ms),
@@ -991,14 +1034,6 @@ impl ServiceCore {
         Response::error(id, error.code, error.message)
     }
 
-    fn rate_limited_error(id: u64, remaining_seconds: u64) -> Response {
-        Response::error(
-            id,
-            ErrorCode::RateLimited,
-            format!("Too many attempts. Try again in {remaining_seconds} seconds."),
-        )
-    }
-
     fn handle_hello(&self, request: &Request) -> Response {
         let protocol = request.params.get("protocol").and_then(Value::as_u64);
         if protocol != Some(crate::PROTOCOL_VERSION as u64) {
@@ -1037,69 +1072,139 @@ impl ServiceCore {
         )
     }
 
+    fn client_is_allowed_management(&self, client: &ClientIdentity) -> bool {
+        if client.user_sid == self.owner_sid {
+            return true;
+        }
+        if !client.is_admin {
+            return false;
+        }
+        let user = auth::WindowsUser {
+            account: client.account.clone(),
+            domain: client.domain.clone(),
+            is_admin: client.is_admin,
+        };
+        self.config
+            .allowed_windows_users
+            .iter()
+            .any(|entry| auth::allowed_user_matches(entry, &user))
+    }
+
+    fn handle_uac_approve(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        let Some(nonce) = request.params.get("nonce").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "nonce is required");
+        };
+        if nonce.len() < 32
+            || nonce.len() > 128
+            || !nonce.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Response::error(request.id, ErrorCode::Invalid, "nonce is invalid");
+        }
+        let Some(client) = self.connections.get(&connection_id).cloned() else {
+            return Response::error(
+                request.id,
+                ErrorCode::AuthRequired,
+                "client identity is unavailable",
+            );
+        };
+        if !client.is_elevated || !client.is_admin || !self.client_is_allowed_management(&client) {
+            return Response::error(
+                request.id,
+                ErrorCode::AuthRequired,
+                "UAC approval requires an elevated allowed Windows local administrator",
+            );
+        }
+        self.pending_uac
+            .retain(|_, pending| pending.expires_at > now_ms);
+        self.pending_uac.insert(
+            nonce.to_string(),
+            PendingUac {
+                expires_at: now_ms.saturating_add(2 * 60 * 1000),
+                session_id: client.session_id,
+            },
+        );
+        let event = AuditEvent::new(AuditEventKind::AuthSuccess, self.owner_sid.clone(), "ok")
+            .detail(format!(
+                "UAC local management approval granted for {}",
+                client.account
+            ));
+        if let Err(error) = self.record_audit(event) {
+            return Self::error_response(request.id, error);
+        }
+        Response::ok(request.id, json!({"approved": true}))
+    }
+
     fn handle_authenticate(
         &mut self,
         connection_id: u64,
         request: &Request,
         now_ms: u64,
     ) -> Response {
-        if let Err(remaining) = self.limiter.check(AuthPurpose::Management, now_ms) {
-            let event = AuditEvent::new(AuditEventKind::AuthFailure, self.actor(), "rate_limited")
-                .detail("authentication attempt during cooldown");
-            if let Err(error) = self.record_audit(event) {
-                return Self::error_response(request.id, error);
-            }
-            return Self::rate_limited_error(request.id, remaining);
-        }
-        let Some(username) = request.params.get("username").and_then(Value::as_str) else {
-            return Response::error(request.id, ErrorCode::Invalid, "username is required");
+        let Some(client) = self.connections.get(&connection_id).cloned() else {
+            return Response::error(
+                request.id,
+                ErrorCode::AuthRequired,
+                "client identity is unavailable",
+            );
         };
-        let Some(password) = request.params.get("password").and_then(Value::as_str) else {
-            return Response::error(request.id, ErrorCode::Invalid, "password is required");
-        };
-        match self.verify_windows_credentials(username, password) {
-            Ok(user) => {
-                self.limiter.record_success(AuthPurpose::Management);
-                let expires_at = self.grants.grant(connection_id, now_ms);
-                let event = AuditEvent::new(AuditEventKind::AuthSuccess, self.actor(), "ok")
-                    .detail(format!(
-                        "management authentication succeeded for {}",
-                        user.qualified_name()
-                    ));
-                if let Err(error) = self.record_audit(event) {
-                    return Self::error_response(request.id, error);
-                }
-                Response::ok(request.id, json!({"grant_expires_at": expires_at}))
-            }
-            Err(AuthError::InvalidCredentials | AuthError::NotAuthorized) => {
-                let cooldown = self.limiter.record_failure(AuthPurpose::Management, now_ms);
-                let event = AuditEvent::new(AuditEventKind::AuthFailure, self.actor(), "failed")
-                    .detail("management Windows authentication failed");
-                if let Err(error) = self.record_audit(event) {
-                    return Self::error_response(request.id, error);
-                }
-                match cooldown {
-                    Err(remaining) => Self::rate_limited_error(request.id, remaining),
-                    Ok(()) => Response::error(
-                        request.id,
-                        ErrorCode::AuthFailed,
-                        "Windows administrator credentials are incorrect or not authorized.",
-                    ),
-                }
-            }
-            Err(AuthError::Windows(message)) => {
-                let event = AuditEvent::new(AuditEventKind::AuthFailure, self.actor(), "failed")
-                    .detail(format!("Windows credential validation error: {message}"));
-                if let Err(error) = self.record_audit(event) {
-                    return Self::error_response(request.id, error);
-                }
-                Response::error(
-                    request.id,
-                    ErrorCode::Internal,
-                    "Windows credential validation failed",
-                )
-            }
+        if !self.client_is_allowed_management(&client) {
+            return Response::error(
+                request.id,
+                ErrorCode::AuthRequired,
+                "management access requires an allowed Windows local administrator",
+            );
         }
+        let Some(nonce) = request.params.get("uac_nonce").and_then(Value::as_str) else {
+            return Response::error(
+                request.id,
+                ErrorCode::Invalid,
+                "uac_nonce is required; approve the UAC prompt first",
+            );
+        };
+        let Some(pending) = self.pending_uac.remove(nonce) else {
+            return Response::error(
+                request.id,
+                ErrorCode::AuthFailed,
+                "UAC approval is missing or expired; try again",
+            );
+        };
+        if pending.expires_at <= now_ms || pending.session_id != client.session_id {
+            return Response::error(
+                request.id,
+                ErrorCode::AuthFailed,
+                "UAC approval is missing or expired; try again",
+            );
+        }
+        let expires_at = self.grants.grant(connection_id, now_ms);
+        let event = AuditEvent::new(AuditEventKind::AuthSuccess, self.owner_sid.clone(), "ok")
+            .detail(format!(
+                "local management grant redeemed by {} via UAC approval",
+                client.account
+            ));
+        if let Err(error) = self.record_audit(event) {
+            return Self::error_response(request.id, error);
+        }
+        Response::ok(request.id, json!({"grant_expires_at": expires_at}))
+    }
+
+    fn handle_remote_token(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        Response::ok(
+            request.id,
+            json!({"token": self.config.remote_access_token}),
+        )
     }
 
     fn handle_set_allowed_users(
@@ -1627,14 +1732,11 @@ impl ServiceCore {
     }
 
     fn handle_unlock(&mut self, connection_id: u64, request: &Request, now_ms: u64) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
         let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
             return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
-        };
-        let Some(username) = request.params.get("username").and_then(Value::as_str) else {
-            return Response::error(request.id, ErrorCode::Invalid, "username is required");
-        };
-        let Some(password) = request.params.get("password").and_then(Value::as_str) else {
-            return Response::error(request.id, ErrorCode::Invalid, "password is required");
         };
         let Some(index) = self
             .instances
@@ -1656,42 +1758,6 @@ impl ServiceCore {
         let session_id = self.instances[index].record.session_id;
         let pid = self.instances[index].record.pid;
         let desktop_name = self.instances[index].record.desktop_name.clone();
-        let username = username.to_string();
-        let password = password.to_string();
-        let credentials = &*self.credentials;
-        let config = &self.config;
-        let verified =
-            match applock::unlock_with_password(&mut self.limiter, &password, now_ms, |candidate| {
-                verify_authorized_windows(credentials, config, &username, candidate).is_ok()
-            }) {
-                Ok(()) => true,
-                Err(applock::UnlockError::WrongPassword) => {
-                    let event =
-                        AuditEvent::new(AuditEventKind::AuthFailure, &self.owner_sid, "failed")
-                            .profile(profile_id)
-                            .detail("unlock failed: incorrect or unauthorized Windows credentials");
-                    let _ = self.record_audit(event);
-                    return Response::error(request.id, ErrorCode::AuthFailed, "Unlock failed");
-                }
-                Err(applock::UnlockError::RateLimited(remaining)) => {
-                    let event = AuditEvent::new(
-                        AuditEventKind::AuthFailure,
-                        &self.owner_sid,
-                        "rate_limited",
-                    )
-                    .profile(profile_id)
-                    .detail("unlock rate limited");
-                    let _ = self.record_audit(event);
-                    return Response::error(
-                        request.id,
-                        ErrorCode::RateLimited,
-                        format!("Too many attempts. Try again in {remaining} seconds."),
-                    );
-                }
-            };
-        if !verified {
-            return Response::error(request.id, ErrorCode::AuthFailed, "Unlock failed");
-        }
         if let Err(error) =
             self.send_session_command(session_id, "switch_desktop", json!({"name": desktop_name}))
         {
@@ -2901,13 +2967,6 @@ impl ServiceCore {
                 "remote display is only available for isolated profiles",
             );
         }
-        let Some(session_id) = self.client_session(connection_id) else {
-            return Response::error(
-                request.id,
-                ErrorCode::SessionUnavailable,
-                "remote display requires an authenticated interactive session",
-            );
-        };
         let Some(index) = self.instances.iter().position(|instance| {
             instance.record.profile_id == profile_id
                 && instance.record.state == InstanceState::Running
@@ -2918,9 +2977,7 @@ impl ServiceCore {
                 "launch and unlock the sandbox before opening remote display",
             );
         };
-        if let Err(error) = self.require_instance_session(connection_id, &self.instances[index]) {
-            return Self::error_response(request.id, error);
-        }
+        let session_id = self.instances[index].record.session_id;
         let desktop_name = self.instances[index].record.desktop_name.clone();
         self.stop_remote_sessions();
         if let Err(error) =
@@ -3998,9 +4055,17 @@ fn handle_connection(
 
 #[cfg(windows)]
 pub fn run_ui_pipe_server(core: Arc<Mutex<ServiceCore>>, owner_sid: String) -> io::Result<()> {
-    let sddl = pipe_sddl(&owner_sid)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.message))?;
     loop {
+        let allowed_users = core
+            .lock()
+            .map(|guard| guard.config.allowed_windows_users.clone())
+            .unwrap_or_default();
+        let extra_sids: Vec<String> = allowed_users
+            .iter()
+            .filter_map(|name| auth::lookup_account_sid(name))
+            .collect();
+        let sddl = pipe_sddl(&owner_sid, &extra_sids)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.message))?;
         let pipe = create_pipe_with_sddl(UI_PIPE_NAME, &sddl)?;
         if let Err(error) = accept_pipe(&pipe) {
             eprintln!("husk service: accept failed: {error}");
@@ -4017,7 +4082,14 @@ pub fn run_ui_pipe_server(core: Arc<Mutex<ServiceCore>>, owner_sid: String) -> i
                 continue;
             }
         };
-        if let Err(error) = authorize_client(&owner_sid, &identity) {
+        // Re-read after accept so a just-added allowed account is authorized on a pipe that was
+        // created before the list changed (the DACL admits interactive users and authorization
+        // rejects everyone outside the current owner/allowed-administrator set).
+        let allowed_users = core
+            .lock()
+            .map(|guard| guard.config.allowed_windows_users.clone())
+            .unwrap_or_default();
+        if let Err(error) = authorize_client(&owner_sid, &allowed_users, &identity) {
             let event =
                 AuditEvent::new(AuditEventKind::AuthFailure, "system", "rejected").detail(format!(
                     "management pipe client rejected: {} (sid={}, image={})",
@@ -4048,7 +4120,7 @@ pub fn start_session_host(
         .clone();
     let nonce = session::generate_nonce().map_err(ServiceError::internal)?;
     let pipe_name = session::session_pipe_name(session_id, &nonce);
-    let sddl = pipe_sddl(&owner_sid)?;
+    let sddl = pipe_sddl(&owner_sid, &[])?;
     let pipe = create_pipe_with_sddl(&pipe_name, &sddl)
         .map_err(|error| ServiceError::internal(format!("cannot create session pipe: {error}")))?;
     {
@@ -4930,10 +5002,37 @@ mod tests {
     fn client(sid: &str, appcontainer: bool, image: &str) -> ClientIdentity {
         ClientIdentity {
             user_sid: sid.into(),
+            account: "Owner".into(),
+            domain: "PC".into(),
+            is_admin: true,
+            is_elevated: false,
             is_appcontainer: appcontainer,
             image_path: image.into(),
             session_id: 1,
         }
+    }
+
+    fn account_client(
+        sid: &str,
+        account: &str,
+        domain: &str,
+        is_admin: bool,
+        is_elevated: bool,
+    ) -> ClientIdentity {
+        ClientIdentity {
+            user_sid: sid.into(),
+            account: account.into(),
+            domain: domain.into(),
+            is_admin,
+            is_elevated,
+            is_appcontainer: false,
+            image_path: installed_ui_path(),
+            session_id: 1,
+        }
+    }
+
+    fn grant_connection(core: &mut ServiceCore, connection_id: u64, now_ms: u64) -> u64 {
+        core.grants.grant(connection_id, now_ms)
     }
 
     fn isolated_profile(id: &str, guid: &str, mode: IdentityMode) -> Profile {
@@ -4992,23 +5091,36 @@ mod tests {
         fs::write(&installed_path, b"husk").unwrap();
         let installed = installed_path.to_string_lossy().into_owned();
         let good = client(OWNER, false, &installed);
-        authorize_client_against(OWNER, &good, &installed).unwrap();
+        authorize_client_against(OWNER, &[], &good, &installed).unwrap();
 
         let case_variant = client(OWNER, false, &installed.to_ascii_uppercase());
-        authorize_client_against(OWNER, &case_variant, &installed).unwrap();
+        authorize_client_against(OWNER, &[], &case_variant, &installed).unwrap();
 
         let wrong_owner = client("S-1-5-21-999", false, &installed);
-        let error = authorize_client_against(OWNER, &wrong_owner, &installed).unwrap_err();
+        let error = authorize_client_against(OWNER, &[], &wrong_owner, &installed).unwrap_err();
         assert_eq!(error.code, ErrorCode::AuthRequired);
+
+        let mut allowed = account_client("S-1-5-21-999", "OtherAdmin", "PC", true, false);
+        allowed.image_path = installed.clone();
+        authorize_client_against(OWNER, &["PC\\OtherAdmin".into()], &allowed, &installed).unwrap();
+        assert!(
+            authorize_client_against(OWNER, &[], &allowed, &installed).is_err(),
+            "a non-owner requires an explicit allowed_windows_users entry"
+        );
+        allowed.is_admin = false;
+        assert!(
+            authorize_client_against(OWNER, &["PC\\OtherAdmin".into()], &allowed, &installed)
+                .is_err()
+        );
 
         let decoy_path = temp.0.join("notepad.exe");
         fs::write(&decoy_path, b"decoy").unwrap();
         let wrong_image = client(OWNER, false, &decoy_path.to_string_lossy());
-        let error = authorize_client_against(OWNER, &wrong_image, &installed).unwrap_err();
+        let error = authorize_client_against(OWNER, &[], &wrong_image, &installed).unwrap_err();
         assert_eq!(error.code, ErrorCode::PolicyFailed);
 
         let relative_image = client(OWNER, false, "husk.exe");
-        assert!(authorize_client_against(OWNER, &relative_image, &installed).is_err());
+        assert!(authorize_client_against(OWNER, &[], &relative_image, &installed).is_err());
 
         let missing_installed = client(OWNER, false, &installed);
         let missing_path = temp
@@ -5016,13 +5128,13 @@ mod tests {
             .join("missing-husk.exe")
             .to_string_lossy()
             .into_owned();
-        assert!(authorize_client_against(OWNER, &missing_installed, &missing_path).is_err());
+        assert!(authorize_client_against(OWNER, &[], &missing_installed, &missing_path).is_err());
     }
 
     #[test]
     fn appcontainer_client_is_rejected_even_with_owner_sid() {
         let app = client(OWNER, true, &installed_ui_path());
-        let error = authorize_client(OWNER, &app).unwrap_err();
+        let error = authorize_client(OWNER, &[], &app).unwrap_err();
         assert_eq!(error.code, ErrorCode::PolicyFailed);
         assert!(error.message.contains("AppContainer"));
     }
@@ -5071,16 +5183,19 @@ mod tests {
 
     #[test]
     fn pipe_sddl_denies_appcontainers_and_grants_owner() {
-        let sddl = pipe_sddl(OWNER).unwrap();
+        let sddl = pipe_sddl(OWNER, &["S-1-5-21-555".into()]).unwrap();
         assert!(sddl.starts_with("D:PAI(D;;GA;;;S-1-15-2-1)(D;;GA;;;S-1-15-2-2)"));
         assert!(sddl.contains("(A;;GA;;;SY)"));
         assert!(sddl.contains("(A;;GA;;;BA)"));
+        assert!(sddl.contains("(A;;GA;;;IU)"));
         assert!(sddl.contains(&format!("(A;;GA;;;{OWNER})")));
+        assert!(sddl.contains("(A;;GA;;;S-1-5-21-555)"));
         // The deny ACEs must precede the allow ACEs.
         assert!(sddl.find("(D;;GA;;;S-1-15-2-1)").unwrap() < sddl.find("(A;;GA;;;SY)").unwrap());
         // SDDL injection is rejected.
-        assert!(pipe_sddl("S-1-5-21-1)(A;;GA;;;WD").is_err());
-        assert!(pipe_sddl("not-a-sid").is_err());
+        assert!(pipe_sddl("S-1-5-21-1)(A;;GA;;;WD", &[]).is_err());
+        assert!(pipe_sddl("not-a-sid", &[]).is_err());
+        assert!(pipe_sddl(OWNER, &["S-1-5-21-1)(A;;GA;;;WD".into()]).is_err());
     }
 
     #[test]
@@ -5105,176 +5220,129 @@ mod tests {
     }
 
     #[test]
-    fn service_windows_auth_flow_rate_limit_realtime_password_and_allowed_users() {
-        let temp = TempDir::new("flow");
+    fn service_uac_approval_grants_management_and_issues_remote_token() {
+        let temp = TempDir::new("uac-flow");
         let store = Store::new(&temp.0);
         let mut core = ServiceCore::new(OWNER.to_string(), store.clone()).unwrap();
         let now = 5_000_000u64;
-        core.use_test_credentials(&[
-            ("Admin", "correct horse battery", true),
-            ("Guest", "guest password", false),
-            ("OtherAdmin", "other password", true),
-        ]);
+        core.connections
+            .insert(1, account_client(OWNER, "Owner", "PC", true, false));
+        core.connections
+            .insert(2, account_client(OWNER, "Owner", "PC", true, true));
+        let nonce = "a".repeat(64);
 
-        // Hello requires protocol 1 and no longer advertises a local Husk password.
-        let bad_hello = Request::new(1, "hello", json!({"protocol": 2}));
-        let response = core.handle_request(1, &bad_hello, now);
-        assert!(!response.ok);
-        assert_eq!(response.error.unwrap().code, ErrorCode::Invalid);
-        let hello = Request::new(2, "hello", json!({"protocol": 1}));
-        let response = core.handle_request(1, &hello, now);
-        assert!(response.ok);
-        let result = response.result.unwrap();
-        assert_eq!(result["owner"], OWNER);
-        assert!(result.get("has_password").is_none());
-        assert_eq!(result["allowed_windows_users"], json!([]));
-
-        // Authentication requires a username, not only a password.
-        let no_user = Request::new(
-            3,
-            "authenticate",
-            json!({"password": "correct horse battery"}),
-        );
-        let error = core.handle_request(1, &no_user, now).error.unwrap();
-        assert_eq!(error.code, ErrorCode::Invalid);
-        assert!(error.message.contains("username"));
-
-        // Changing allowed users needs a grant.
-        let set_users = Request::new(4, "set_allowed_users", json!({"users": ["Admin"]}));
+        // Grant-protected RPCs refuse a connection before UAC approval.
+        let set_users = Request::new(1, "set_allowed_users", json!({"users": ["PC\\OtherAdmin"]}));
         assert_eq!(
             core.handle_request(1, &set_users, now).error.unwrap().code,
             ErrorCode::AuthRequired
         );
-
-        // Five failures start a 30-second cooldown; the correct credentials are refused during it.
-        let wrong = Request::new(
-            5,
-            "authenticate",
-            json!({"username": "Admin", "password": "wrong password!!"}),
+        assert_eq!(
+            core.handle_request(1, &Request::new(2, "remote_token", json!({})), now)
+                .error
+                .unwrap()
+                .code,
+            ErrorCode::AuthRequired
         );
-        for _ in 0..4 {
-            let response = core.handle_request(1, &wrong, now);
-            assert_eq!(response.error.unwrap().code, ErrorCode::AuthFailed);
-        }
-        let response = core.handle_request(1, &wrong, now);
-        assert_eq!(response.error.unwrap().code, ErrorCode::RateLimited);
-        let correct = Request::new(
-            6,
-            "authenticate",
-            json!({"username": "Admin", "password": "correct horse battery"}),
-        );
-        let response = core.handle_request(1, &correct, now + 100);
-        let error = response.error.unwrap();
-        assert_eq!(error.code, ErrorCode::RateLimited);
-        assert!(error.message.contains("30 seconds"));
 
-        // After the cooldown, correct Windows credentials create a connection-bound grant.
-        let response = core.handle_request(1, &correct, now + 30_000);
-        assert!(response.ok);
-        let grant_expires = response.result.unwrap()["grant_expires_at"]
+        // A non-elevated helper cannot create the approval.
+        let approve = Request::new(3, "uac_approve", json!({"nonce": nonce}));
+        assert_eq!(
+            core.handle_request(1, &approve, now).error.unwrap().code,
+            ErrorCode::AuthRequired
+        );
+        // The elevated helper records the one-time approval; the launcher redeems it.
+        assert!(core.handle_request(2, &approve, now + 1).ok);
+        let redeem = Request::new(4, "authenticate", json!({"uac_nonce": nonce}));
+        let response = core.handle_request(1, &redeem, now + 2);
+        assert!(response.ok, "{:?}", response.error);
+        let expires = response.result.unwrap()["grant_expires_at"]
             .as_u64()
             .unwrap();
-        assert_eq!(grant_expires, now + 30_000 + GRANT_TTL_MS);
-        let first_grant_expires = grant_expires;
+        assert_eq!(expires, now + 2 + GRANT_TTL_MS);
+        // Nonce is single-use.
         assert_eq!(
-            core.handle_request(2, &set_users, now + 30_001)
-                .error
-                .unwrap()
-                .code,
-            ErrorCode::AuthRequired
-        );
-
-        // A valid non-administrator password is rejected without revealing which part failed.
-        let guest = Request::new(
-            7,
-            "authenticate",
-            json!({"username": "Guest", "password": "guest password"}),
-        );
-        let response = core.handle_request(3, &guest, now + 30_001);
-        let error = response.error.unwrap();
-        assert_eq!(error.code, ErrorCode::AuthFailed);
-        assert!(error.message.contains("incorrect or not authorized"));
-
-        // Changing the Windows password takes effect on the very next authentication.
-        core.use_test_credentials(&[
-            ("Admin", "new windows password", true),
-            ("OtherAdmin", "other password", true),
-        ]);
-        let old_password = Request::new(
-            8,
-            "authenticate",
-            json!({"username": "Admin", "password": "correct horse battery"}),
-        );
-        let response = core.handle_request(4, &old_password, now + 30_002);
-        assert_eq!(response.error.unwrap().code, ErrorCode::AuthFailed);
-        let new_password = Request::new(
-            9,
-            "authenticate",
-            json!({"username": "Admin", "password": "new windows password"}),
-        );
-        assert!(core.handle_request(4, &new_password, now + 30_004).ok);
-
-        // The allowed-users list restricts which Windows administrators may sign in.
-        let allowed = core.handle_request(
-            1,
-            &Request::new(10, "set_allowed_users", json!({"users": ["OtherAdmin"]})),
-            now + 30_005,
-        );
-        assert!(allowed.ok, "{:?}", allowed.error);
-        assert_eq!(
-            core.config.allowed_windows_users,
-            vec!["OtherAdmin".to_string()]
-        );
-        assert_eq!(
-            store.load_config().unwrap().allowed_windows_users,
-            vec!["OtherAdmin".to_string()]
-        );
-        let admin_denied = Request::new(
-            11,
-            "authenticate",
-            json!({"username": "Admin", "password": "new windows password"}),
-        );
-        assert_eq!(
-            core.handle_request(3, &admin_denied, now + 30_006)
-                .error
-                .unwrap()
-                .code,
+            core.handle_request(1, &redeem, now + 3).error.unwrap().code,
             ErrorCode::AuthFailed
         );
-        let other_allowed = Request::new(
-            12,
-            "authenticate",
-            json!({"username": "OtherAdmin", "password": "other password"}),
-        );
-        assert!(core.handle_request(3, &other_allowed, now + 30_007).ok);
-        let invalid_users = core.handle_request(
-            1,
-            &Request::new(13, "set_allowed_users", json!({"users": ["bad\nname"]})),
-            now + 30_008,
-        );
-        assert_eq!(invalid_users.error.unwrap().code, ErrorCode::Invalid);
+        // A second connection has no grant.
+        core.connections
+            .insert(3, account_client(OWNER, "Owner", "PC", true, false));
         assert_eq!(
-            core.config.allowed_windows_users,
-            vec!["OtherAdmin".to_string()]
-        );
-
-        // Grant expiry blocks further management actions five minutes later.
-        assert_eq!(
-            core.handle_request(1, &set_users, first_grant_expires + 1)
+            core.handle_request(3, &set_users, now + 4)
                 .error
                 .unwrap()
                 .code,
             ErrorCode::AuthRequired
         );
 
-        // Audit log recorded auth events without any password text.
+        // A grant can set allowed users; listed local administrators can then approve via UAC.
+        let response = core.handle_request(1, &set_users, now + 5);
+        assert!(response.ok, "{:?}", response.error);
+        assert_eq!(core.config.allowed_windows_users, vec!["PC\\OtherAdmin"]);
+        assert_eq!(
+            store.load_config().unwrap().allowed_windows_users,
+            vec!["PC\\OtherAdmin"]
+        );
+        let other_nonce = "b".repeat(64);
+        core.connections.insert(
+            4,
+            account_client("S-1-5-21-999", "OtherAdmin", "PC", true, true),
+        );
+        core.connections.insert(
+            5,
+            account_client("S-1-5-21-999", "OtherAdmin", "PC", true, false),
+        );
+        let approve_other = Request::new(5, "uac_approve", json!({"nonce": other_nonce}));
+        assert!(core.handle_request(4, &approve_other, now + 6).ok);
+        let redeem_other = Request::new(6, "authenticate", json!({"uac_nonce": other_nonce}));
+        assert!(core.handle_request(5, &redeem_other, now + 7).ok);
+
+        // A non-owner not in the list is rejected even when elevated.
+        core.connections.insert(
+            6,
+            account_client("S-1-5-21-777", "Stranger", "PC", true, true),
+        );
+        let stranger_nonce = "c".repeat(64);
+        let approve_stranger = Request::new(7, "uac_approve", json!({"nonce": stranger_nonce}));
+        assert_eq!(
+            core.handle_request(6, &approve_stranger, now + 8)
+                .error
+                .unwrap()
+                .code,
+            ErrorCode::AuthRequired
+        );
+
+        // The remote access token is available only to a granted connection.
+        let token_response =
+            core.handle_request(1, &Request::new(8, "remote_token", json!({})), now + 9);
+        assert!(token_response.ok, "{:?}", token_response.error);
+        let token = token_response.result.unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(token.len(), 64);
+        assert_eq!(token, store.load_config().unwrap().remote_access_token);
+        assert_eq!(
+            core.handle_request(1, &Request::new(9, "remote_token", json!({})), expires + 1)
+                .error
+                .unwrap()
+                .code,
+            ErrorCode::AuthRequired
+        );
+
+        // Invalid allowed-user names are rejected without changing the list.
+        let invalid_users = core.handle_request(
+            5,
+            &Request::new(10, "set_allowed_users", json!({"users": ["bad\nname"]})),
+            now + 10,
+        );
+        assert_eq!(invalid_users.error.unwrap().code, ErrorCode::Invalid);
+
         let log = fs::read_to_string(core.store.audit_path()).unwrap();
-        assert!(log.contains("\"auth_failure\""));
         assert!(log.contains("\"auth_success\""));
-        assert!(!log.contains("correct horse battery"));
-        assert!(!log.contains("new windows password"));
-        assert!(!log.contains("wrong password"));
-        assert!(!log.contains("guest password"));
+        assert!(log.contains("UAC local management approval granted"));
+        assert!(log.contains("local management grant redeemed"));
     }
 
     #[test]
@@ -5331,13 +5399,7 @@ mod tests {
             now,
         );
         assert_eq!(unauth.error.unwrap().code, ErrorCode::AuthRequired);
-        core.use_test_credentials(&[("Admin", "correct horse battery", true)]);
-        let auth = Request::new(
-            3,
-            "authenticate",
-            json!({"username": "Admin", "password": "correct horse battery"}),
-        );
-        assert!(core.handle_request(1, &auth, now + 1).ok);
+        grant_connection(&mut core, 1, now + 1);
         let invalid = core.handle_request(
             1,
             &Request::new(4, "set_api_bind", json!({"api_bind": "not-an-address"})),
@@ -5406,13 +5468,7 @@ mod tests {
         assert_eq!(unauth.error.unwrap().code, ErrorCode::AuthRequired);
         assert!(!backup_path.exists());
 
-        core.use_test_credentials(&[("Admin", "correct horse battery", true)]);
-        let auth = Request::new(
-            3,
-            "authenticate",
-            json!({"username": "Admin", "password": "correct horse battery"}),
-        );
-        assert!(core.handle_request(1, &auth, now + 1).ok);
+        grant_connection(&mut core, 1, now + 1);
         let backup = core.handle_request(
             1,
             &Request::new(
@@ -5567,13 +5623,7 @@ mod tests {
             "original existing"
         );
 
-        core.use_test_credentials(&[("Admin", "correct horse battery", true)]);
-        let auth = Request::new(
-            5,
-            "authenticate",
-            json!({"username": "Admin", "password": "correct horse battery"}),
-        );
-        assert!(core.handle_request(1, &auth, now + 1).ok);
+        grant_connection(&mut core, 1, now + 1);
 
         for (profile_id, root, original) in [
             ("existing", &existing_root, "original existing"),

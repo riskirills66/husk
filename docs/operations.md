@@ -19,17 +19,23 @@ four files side by side; the service only accepts a UI process whose image is th
 
 | File | Role |
 |---|---|
-| `husk.exe` | Unprivileged owner UI process. Connects to the service's owner-only management pipe. |
+| `husk.exe` | Unprivileged UI process for the owner or an allowed administrator. Connects to the management pipe; privileged actions elevate a short-lived helper through UAC. |
 | `huskd.exe` | SCM service `huskd` (display name `Husk Sandbox Launcher`). Runs as LocalSystem. |
 | `husk-session.exe` | Per-session helper started by `huskd` as SYSTEM in an interactive session. |
 | `husk_registry.dll` | Injected HKCU registry proxy shim for isolated applications. |
 
 ### Service identities
 
-- **`husk.exe`** runs as the designated owner user in the interactive session, unprivileged. It
-  uses `\\.\pipe\husk-ui`. The pipe DACL allows SYSTEM, Administrators, and the owner SID and
-  denies AppContainer SIDs; the service additionally checks that the client is the owner SID, is
-  not an AppContainer token, and is the canonical installed `husk.exe` path.
+- **`husk.exe`** runs in the interactive session unprivileged, normally as the designated owner;
+  other local administrators listed in `allowed_windows_users` may also run it. It uses
+  `\\.\pipe\husk-ui`. The pipe DACL denies AppContainer SIDs and allows SYSTEM, Administrators,
+  Interactive Users, the owner SID, and resolved SIDs for listed allowed users; the service
+  additionally checks that the client is the owner or a listed local Administrator, is not an
+  AppContainer token, and is the canonical installed `husk.exe` path. Allowing Interactive Users
+  in the DACL lets a newly listed administrator connect to the existing pipe without a restart;
+  the post-connect token check is the authorization boundary. Privileged actions run `husk.exe --uac-approve <nonce>`
+  through the Windows `runas` verb; the elevated helper records a one-time approval bound to the
+  caller's session and the unprivileged launcher redeems it for a five-minute grant.
 - **`huskd`** is installed by `huskd.exe install --owner <sid>` with no service account argument,
   so the SCM runs it as LocalSystem. It is auto-start with SCM recovery actions (restart after 5 s,
   then 30 s, then no action, reset period 86,400 s). It owns the store, jobs, WFP filters, launch
@@ -57,9 +63,9 @@ users, including the owner, reach it through the service rather than directly.
 
 | Path | Contents |
 |---|---|
-| `config.json` | Schema version 1 config: `owner_sid`, profiles, `permitted_read_only_resources`, `system_components_version`, `api_bind`, `remote_base_url`, `allowed_windows_users`, removed-profile tombstones, `cleanup_required` flags. |
+| `config.json` | Schema version 1 config: `owner_sid`, profiles, `permitted_read_only_resources`, `system_components_version`, `api_bind`, `remote_base_url`, `allowed_windows_users`, generated `remote_access_token`, removed-profile tombstones, `cleanup_required` flags. |
 | `config.json.bak`, `auth.json.bak` | One-deep backups written by `huskd install` and `huskd repair` before the corresponding live files are changed. |
-| `auth.json` | Legacy Argon2id verifier from older releases; ignored by current Windows-authentication builds. |
+| `auth.json` | Legacy Argon2id verifier from older releases; ignored by current UAC/token-authentication builds. |
 | `secrets.bin` | DPAPI LocalMachine-protected random passwords for dedicated sandbox users, keyed by profile ID. Only decryptable on the same machine. |
 | `state/instances.json` | Launch records for running or locked instances, used for recovery after a service crash or restart. |
 | `state/history.jsonl` | Append-only launch history, one JSON record per ended instance; rotated like the audit log. |
@@ -114,13 +120,12 @@ Explorer's token, registers the service with that owner SID, and adds the Start 
    `locked`. The launcher may close briefly at that idle handoff; the helper writes failures to
    `%TEMP%\HuskUpdate-error.log`.
 4. Launch **Husk Sandbox Launcher** from the Start Menu. There is no Husk-specific password to set:
-   privileged actions prompt for a **Windows local administrator username and password**. Windows
-   validates the credentials live with `LogonUserW` on every sign-in; the password is never stored
-   or hashed by Husk, and a changed Windows password takes effect on the next prompt or HTTP
-   request. The account must be a member of the local Administrators group. **Sandbox → Allowed
-   Windows users...** optionally restricts which local administrators may sign in (blank allows
-   any local Administrator). Grants last five minutes and are revoked when the UI disconnects;
-   failed attempts are rate-limited and audited.
+   privileged actions open a **Windows UAC prompt**; approve it with the owner account or an
+   allowed local Administrator (Windows Hello/PIN works when Windows accepts it). The elevated
+   helper's account must be the owner or listed in **Sandbox → Allowed Windows users...**; the
+   list is blank by default, which allows only the owner. The list is an allowlist of local
+   Administrator accounts, never a grant of administrator rights. Grants last five minutes and
+   are revoked when the UI disconnects; approvals and failures are audited.
 5. Smoke-test the install: the service should be running, the Start Menu shortcut should open the
    launcher without a console window, and `%ProgramData%\Husk\config.json` plus
    `logs\audit.jsonl` should exist. Create a Launcher-only test profile, launch and terminate it,
@@ -178,23 +183,24 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
 - **Local HTTP API:** while `huskd` is running, OpenAPI is served at
   `http://127.0.0.1:8765/openapi.json` and Swagger UI at `http://127.0.0.1:8765/docs` (Swagger
   assets load from unpkg when online). `/health` and the docs routes are unauthenticated; `/api/*`
-  requires Windows local administrator credentials as HTTP Basic (`Authorization: Basic
-  base64(username:password)`) and validates them live against Windows on every request, sharing
-  the management rate limiter. `/api/rpc` accepts `{"method":..., "params":...}` for management
-  methods. In the launcher, **Sandbox → Allowed Windows users...** edits
-  `allowed_windows_users` (blank allows any local Administrator).
+  requires the Husk remote access token as a Bearer token (`Authorization: Bearer <token>`) and
+  shares the management rate limiter; failed token checks are audited. `/api/rpc` accepts
+  `{"method":..., "params":...}` for management methods. The token is generated into
+  `config.json` on service start and given only to a connection granted through launcher UAC.
+  In the launcher, **Sandbox → Allowed Windows users...** edits `allowed_windows_users` (blank
+  allows only the owner; list each additional local Administrator explicitly).
   In the launcher, **Sandbox → Remote / API settings...** edits the listener address
   (`"api_bind"` in `%ProgramData%\Husk\config.json`, default `127.0.0.1:8765`) and the optional
   public VNC URL base (`"remote_base_url"`, for example `https://vnc.example.com`), applying
   listener changes immediately. The public base is used only when copying or displaying the VNC
   URL; point that domain/TLS reverse proxy at the API listener. Set a specific LAN IP or
   `0.0.0.0:8765` only on a trusted network/VPN or behind a TLS reverse proxy, because HTTP carries
-  the Windows administrator credentials/token.
+  the remote access token.
 - **Per-container web remote viewer:** open
   `http://127.0.0.1:8765/remote/<application-id>` (the unique display name also works, for example
   `/remote/saldo_monitor`; use `http://<lan-ip>:8765/remote/<application-id>` after setting
   `api_bind`). The launcher's **Copy VNC URL** toolbar button and right-click action copy the
-  selected profile's URL (`<remote_base_url>/remote/<profile-id>`, or `http://<api_bind>/remote/<profile-id>` when no public base is set) to the clipboard. Enter a Windows local administrator username and password; the page opens a WebSocket
+  selected profile's URL (`<remote_base_url>/remote/<profile-id>`, or `http://<api_bind>/remote/<profile-id>` when no public base is set) to the clipboard, with the remote access token in the URL fragment (`#token=...`). The fragment never reaches the server or reverse proxy; the page reads it and connects automatically. Without a fragment the page asks for the access token. The page opens a WebSocket
   stream (`/api/applications/<id>/remote/ws?token=...`). The viewer shows one sign-in screen, then
   the remote desktop fills the browser viewport; there are no clipboard buttons because Ctrl+V works
   through the shared Windows clipboard. Framing carries RFB-style binary
@@ -244,16 +250,16 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
   preserved. Preserve `secrets.bin` with the same machine's DPAPI scope; it cannot be moved to a
   different machine and decrypted.
 - **Restoring the automatic backups**: stop the service, copy `config.json.bak` over the live
-  file, then run `huskd.exe repair` and confirm the service starts and Windows administrator
-  sign-in succeeds. The unit test `service::tests::backup_and_repair_preflight_and_orphan_cleanup`
+  file, then run `huskd.exe repair` and confirm the service starts and UAC approval succeeds.
+  The unit test `service::tests::backup_and_repair_preflight_and_orphan_cleanup`
   checks the backup copy and future-schema refusal; no automated live restore test exists.
-- **Forgotten or changed Windows administrator password**: use the current Windows account
-  password; Husk stores no administrator password and `LogonUserW` checks live credentials on
-  every sign-in and API request. A Windows password change makes the old password fail immediately.
-  If an account is no longer in the allowed list or local Administrators group, sign in with
-  another local administrator and update **Sandbox → Allowed Windows users...**; an elevated
-  administrator can also edit `allowed_windows_users` in `config.json` while the service is stopped.
-  There is no Husk password backdoor.
+- **Lost remote access token or allowed list**: run the launcher as the owner, approve UAC, and
+  use **Copy VNC URL** to obtain the current token. An elevated administrator can also remove
+  `remote_access_token` from `config.json` while the service is stopped so the next service
+  start generates a new token. If the owner can no longer approve UAC, run an elevated
+  `huskd.exe repair`/reinstall. `allowed_windows_users` only admits additional local
+  Administrators to the launcher/UAC flow; it never grants administrator rights, and a blank list
+  allows only the owner. There is no Husk password backdoor.
 
 ## Destructive commands
 

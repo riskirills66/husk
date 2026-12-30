@@ -253,24 +253,30 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   would require privileged virtual-disk plumbing and break the project's no-VM boundary. The
   single-file `.huskbackup` archive is the supported disk-like image for export/backup/restore.
   **Trap — Do not treat `.huskbackup` as a live mount or move the package root onto a virtual disk.
-- **Decision — The management HTTP API defaults to loopback with Windows administrator
-  authentication** (`src/api.rs`, `src/auth.rs`, `src/service.rs`, `src/model.rs`). `huskd` binds
-  `127.0.0.1:8765` by default (`Config.api_bind` can be set to another `IP:port`), serves
-  `/openapi.json`, `/docs` (Swagger UI assets from unpkg), `/health`, `/api/applications*`, and
-  `/api/rpc` for the same framed-JSON management methods. Non-public routes require Windows local
-  administrator credentials as HTTP Basic (`username:password`), validate them live against
-  Windows with `LogonUserW` on every request, enforce local Administrators membership plus the
-  optional `allowed_windows_users` list, use the shared management rate limiter, audit failed
-  attempts, and construct a short-lived synthetic connection grant. No Husk password hash is
-  stored; `auth.json` from older releases is ignored. **Why — the Windows administrator password
-  already exists and changes in Windows, so live validation avoids a stale Husk password copy and
-  keeps one authority for who may administer the sandbox. **Trap — Do not cache or store Windows
-  passwords, skip rate limiting/auditing, log credentials, or bind the listener to a non-loopback
-  address by default.
+- **Decision — Local management uses UAC approval; the HTTP API uses a generated remote access
+  token** (`src/api.rs`, `src/auth.rs`, `src/service.rs`, `src/model.rs`, `src/ui/mod.rs`).
+  `huskd` binds `127.0.0.1:8765` by default (`Config.api_bind` can be set to another `IP:port`),
+  serves `/openapi.json`, `/docs` (Swagger UI assets from unpkg), `/health`, `/api/applications*`,
+  and `/api/rpc` for the same framed-JSON management methods. The local launcher connects over
+  the installed-image management pipe as the owner or a listed local Administrator; privileged
+  actions launch `husk.exe --uac-approve <nonce>` with `ShellExecuteExW(..., "runas")`, and the
+  elevated helper records a one-time nonce bound to the launcher's session for 120 seconds. The
+  unprivileged launcher redeems it for a five-minute grant. No Windows password or PIN is handled
+  by Husk, so passwordless Microsoft accounts work. Remote HTTP/WebSocket clients cannot trigger
+  local UAC; they present a random token generated into `config.json` on service start as an
+  HTTP Bearer token. `/api/*` validates the token in constant time, shares the management rate
+  limiter, audits failures, and constructs a short-lived synthetic connection grant. The viewer
+  receives the token in the URL fragment (not sent in HTTP requests) and uses it only for the
+  `remote_start` request; the resulting per-session remote token covers the WebSocket and end
+  calls. **Why — UAC works for local Windows Hello/passwordless administrators, while a
+  generated bearer token gives remote access without storing a Windows password. **Trap — Do not
+  accept a UAC-approved nonce from an unelevated or non-allowed client, do not skip session
+  binding/expiry/single-use, do not expose `remote_access_token` in list/hello responses, do not
+  remove rate limiting/auditing, and do not bind the listener to a non-loopback address by default.
 - **Decision — Each container can be viewed and controlled through a per-container web remote
   viewer, never the host desktop** (`src/session.rs`, `src/service.rs`, `src/api.rs`, `src/remote.rs`).
   `GET /remote/{profile_id}` serves a self-contained HTML canvas viewer; starting a session
-  (Windows administrator credentials via HTTP Basic to `POST /api/applications/{id}/remote/start`) issues a per-profile random
+  (remote access Bearer token to `POST /api/applications/{id}/remote/start`) issues a per-profile random
   token and switches to that running isolated instance's `HuskSandbox-*` desktop. The session host
   captures only that desktop via GDI in a worker thread attached to it, diffs 64x64 tiles, encodes
   changed tiles (or a full frame for the initial/dense update) as lossless zlib-compressed RGB
@@ -287,7 +293,7 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   and the viewer's `drawFrame`; do not reintroduce an HTTP frame-polling endpoint. **Trap — Do not
   capture or inject when the active input desktop is not the target sandbox desktop, do not allow
   remote for launcher-only or non-running profiles, do not expose a host-wide display endpoint,
-  do not weaken token validation/password auth, and remember that only one container can be
+  do not weaken remote token validation, and remember that only one container can be
   remoted at a time because WinSta0 has one active desktop; a true parallel multi-container remote
   would require separate Windows sessions/RDP or virtual displays. Clipboard is text-only and
   shares the Windows session clipboard, so it is not a secrecy boundary; HTTP exposure beyond
@@ -317,6 +323,6 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   and writes a monitor tombstone, and `delete_user: true` additionally calls `DeleteProfileW`,
   `NetUserDel`, and removes the stored DPAPI secret. Any failed step sets `cleanup_required` and
   blocks launch. **Why — reset is the reversible recovery action; deleting a Windows user
-  profile is destructive and must be an explicit, password-gated choice. **Trap — Do not make
+  profile is destructive and must be an explicit, grant-gated choice. **Trap — Do not make
   reset delete dedicated users, do not make delete silently default `delete_user` to true, and do
   not clear `cleanup_required` after a partial failure.

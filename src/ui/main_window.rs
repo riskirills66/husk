@@ -78,9 +78,6 @@ const DLG_OK: i32 = 1;
 const DLG_CANCEL: i32 = 2;
 const DLG_ERROR: i32 = 3;
 
-const PW_FIELD1: i32 = 10;
-const PW_FIELD2: i32 = 11;
-
 const PF_NAME: i32 = 20;
 const PF_EXECUTABLE: i32 = 21;
 const PF_BROWSE: i32 = 22;
@@ -794,7 +791,7 @@ fn update_selection_details(hwnd: HWND, app: &AppState) {
                 },
                 profile.sandbox_guid.as_deref().unwrap_or("not allocated"),
                 state,
-                remote_url(&app.api_bind, &app.remote_base_url, &profile.id),
+                remote_url(&app.api_bind, &app.remote_base_url, &profile.id, None),
             )
         } else {
             "Select an application to view details.".to_string()
@@ -916,31 +913,42 @@ struct ContextMenuEntry {
     separator_before: bool,
 }
 
-fn remote_url(api_bind: &str, remote_base_url: &str, profile_id: &str) -> String {
+fn remote_url(
+    api_bind: &str,
+    remote_base_url: &str,
+    profile_id: &str,
+    access_token: Option<&str>,
+) -> String {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
     let segment = remote_url_segment(profile_id);
     let base = remote_base_url.trim().trim_end_matches('/');
-    if !base.is_empty() {
-        return format!("{base}/remote/{segment}");
-    }
-    let Ok(addr) = api_bind.parse::<SocketAddr>() else {
-        return format!("http://{}/remote/{segment}", api_bind.trim_end_matches('/'));
+    let url = if !base.is_empty() {
+        format!("{base}/remote/{segment}")
+    } else if let Ok(addr) = api_bind.parse::<SocketAddr>() {
+        let mut ip = addr.ip();
+        if ip.is_unspecified() {
+            ip = UdpSocket::bind("0.0.0.0:0")
+                .and_then(|socket| {
+                    socket.connect("192.0.2.1:80")?;
+                    Ok(socket.local_addr()?.ip())
+                })
+                .ok()
+                .filter(
+                    |ip| matches!(ip, IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified()),
+                )
+                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        }
+        format!(
+            "http://{}/remote/{segment}",
+            SocketAddr::new(ip, addr.port())
+        )
+    } else {
+        format!("http://{}/remote/{segment}", api_bind.trim_end_matches('/'))
     };
-    let mut ip = addr.ip();
-    if ip.is_unspecified() {
-        ip = UdpSocket::bind("0.0.0.0:0")
-            .and_then(|socket| {
-                socket.connect("192.0.2.1:80")?;
-                Ok(socket.local_addr()?.ip())
-            })
-            .ok()
-            .filter(|ip| matches!(ip, IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified()))
-            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    match access_token {
+        Some(token) if !token.is_empty() => format!("{url}#token={token}"),
+        _ => url,
     }
-    format!(
-        "http://{}/remote/{segment}",
-        SocketAddr::new(ip, addr.port())
-    )
 }
 
 fn remote_url_segment(value: &str) -> String {
@@ -1423,7 +1431,26 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
                 );
                 return;
             }
-            let url = remote_url(&app.api_bind, &app.remote_base_url, &profile.id);
+            if !ensure_admin_grant(hwnd, app) {
+                return;
+            }
+            let token = match send_request(app, "remote_token", json!({})) {
+                Ok(value) => value
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                Err(message) => {
+                    message_box(hwnd, &message, "Husk", MB_OK | MB_ICONERROR);
+                    return;
+                }
+            };
+            let url = remote_url(
+                &app.api_bind,
+                &app.remote_base_url,
+                &profile.id,
+                Some(&token),
+            );
             if copy_text_to_clipboard(hwnd, &url) {
                 message_box(
                     hwnd,
@@ -1629,7 +1656,7 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
                             .unwrap_or_default();
                     message_box(
                         hwnd,
-                        "Allowed Windows users updated.\n\nLeave the list blank to allow any member of the local Administrators group.",
+                        "Allowed Windows users updated.\n\nLeave the list blank to allow only the current owner; listed local administrators can also approve with UAC and obtain the remote access token.",
                         "Husk",
                         MB_OK | MB_ICONINFORMATION,
                     );
@@ -1683,8 +1710,7 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
     }
 }
 
-/// Launches a stopped profile or switches to an already-running isolated sandbox. A locked
-/// sandbox prompts for Windows administrator credentials before unlocking and switching.
+/// Launches a stopped profile or switches to an already-running isolated sandbox.
 fn activate_profile(hwnd: HWND, app: &mut AppState, profile: &Profile) {
     match send_request(
         app,
@@ -1788,16 +1814,31 @@ fn ensure_admin_grant(hwnd: HWND, app: &mut AppState) -> bool {
     {
         return true;
     }
+    let nonce = match crate::session::generate_nonce() {
+        Ok(nonce) => nonce,
+        Err(message) => {
+            message_box(hwnd, &message, "Husk", MB_OK | MB_ICONERROR);
+            return false;
+        }
+    };
+    if let Err(message) = crate::ui::spawn_uac_approval(&nonce) {
+        if !message.to_ascii_lowercase().contains("cancel") {
+            message_box(hwnd, &message, "Husk", MB_OK | MB_ICONERROR);
+        }
+        return false;
+    }
     let Some(client) = app.client.as_mut() else {
         return false;
     };
-    let client_ptr: *mut UiClient = client;
-    match run_windows_login_dialog(hwnd, client_ptr) {
-        Some(value) => {
+    match client.request("authenticate", json!({"uac_nonce": nonce})) {
+        Ok(value) => {
             app.grant_expires_at = value.get("grant_expires_at").and_then(Value::as_u64);
             true
         }
-        None => false,
+        Err(error) => {
+            message_box(hwnd, &error.message, "Husk", MB_OK | MB_ICONERROR);
+            false
+        }
     }
 }
 
@@ -2315,7 +2356,7 @@ fn run_settings_dialog(
     win::set_text(win::hwnd_from_id(hwnd, SETTINGS_BIND), current);
     label(
         hwnd,
-        "Default: 127.0.0.1:8765 (this machine only). Use 0.0.0.0:8765 or a LAN IP to open the per-container remote viewer from another device. HTTP carries Windows administrator credentials/tokens: use only a trusted LAN/VPN or TLS reverse proxy. Changes apply immediately.",
+        "Default: 127.0.0.1:8765 (this machine only). Use 0.0.0.0:8765 or a LAN IP to open the per-container remote viewer from another device. The remote access token is carried by the copied VNC URL fragment and API requests: use only a trusted LAN/VPN or TLS reverse proxy. Changes apply immediately.",
         s(16),
         s(74),
         s(520),
@@ -2432,154 +2473,6 @@ unsafe extern "system" fn settings_wndproc(
     }
 }
 
-// ---------- Windows administrator sign-in dialog ----------
-
-struct WindowsLoginDialogState {
-    client: *mut UiClient,
-    result: Option<Value>,
-}
-
-const WINDOWS_LOGIN_CLASS: &str = "HuskWindowsLoginDialog";
-
-fn run_windows_login_dialog(parent: HWND, client: *mut UiClient) -> Option<Value> {
-    register_dialog_class(WINDOWS_LOGIN_CLASS, windows_login_wndproc).ok()?;
-    let s = |value: i32| win::dpi_scale(parent, value);
-    let hwnd = create_dialog(
-        parent,
-        WINDOWS_LOGIN_CLASS,
-        "Windows administrator sign-in",
-        s(440),
-        s(316),
-        0,
-    )
-    .ok()?;
-    label(
-        hwnd,
-        "Sign in with a Windows local administrator account",
-        s(16),
-        s(14),
-        s(408),
-        s(22),
-    );
-    label(
-        hwnd,
-        "Windows username (user or PC\\user)",
-        s(16),
-        s(44),
-        s(408),
-        s(20),
-    );
-    edit(hwnd, PW_FIELD1, s(16), s(66), s(408), s(24), false, false);
-    label(hwnd, "Windows password", s(16), s(100), s(408), s(20));
-    edit(hwnd, PW_FIELD2, s(16), s(122), s(408), s(24), true, false);
-    label(
-        hwnd,
-        "Validation is live against Windows, so a changed Windows password takes effect immediately. The account must belong to the local Administrators group.",
-        s(16),
-        s(156),
-        s(408),
-        s(42),
-    );
-    label_id(hwnd, "", DLG_ERROR, s(16), s(200), s(408), s(44));
-    button(hwnd, "OK", DLG_OK, s(220), s(264), s(90), s(28), true);
-    button(
-        hwnd,
-        "Cancel",
-        DLG_CANCEL,
-        s(322),
-        s(264),
-        s(90),
-        s(28),
-        false,
-    );
-    let state = Box::into_raw(Box::new(WindowsLoginDialogState {
-        client,
-        result: None,
-    }));
-    win::set_user_data(hwnd, state as isize);
-    win::modal_loop(hwnd, parent);
-    let state = unsafe { Box::from_raw(state) };
-    state.result
-}
-
-unsafe extern "system" fn windows_login_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let pointer = win::user_data(hwnd) as *mut WindowsLoginDialogState;
-    if pointer.is_null() {
-        return win::default_proc(hwnd, msg, wparam, lparam);
-    }
-    match msg {
-        WM_COMMAND => {
-            let id = win::lo_word(wparam) as i32;
-            if win::hi_word(wparam) == BN_CLICKED {
-                match id {
-                    DLG_OK => {
-                        let state = unsafe { &mut *pointer };
-                        windows_login_submit(hwnd, state);
-                    }
-                    DLG_CANCEL => {
-                        // SAFETY: closing the dialog ends its modal loop.
-                        unsafe {
-                            win::close_modal(hwnd);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            0
-        }
-        WM_CLOSE => {
-            // SAFETY: closing the dialog ends its modal loop.
-            unsafe {
-                win::close_modal(hwnd);
-            }
-            0
-        }
-        WM_CTLCOLORSTATIC => win::static_color_proc(hwnd, msg, wparam, lparam),
-        _ => win::default_proc(hwnd, msg, wparam, lparam),
-    }
-}
-
-fn windows_login_submit(hwnd: HWND, state: &mut WindowsLoginDialogState) {
-    let username = win::get_text(win::hwnd_from_id(hwnd, PW_FIELD1));
-    let mut password = win::get_text_and_wipe(win::hwnd_from_id(hwnd, PW_FIELD2));
-    let result = if username.trim().is_empty() {
-        Err("Enter the Windows username.".to_string())
-    } else if password.is_empty() {
-        Err("Enter the Windows password.".to_string())
-    } else {
-        unsafe {
-            client_request(
-                state.client,
-                "authenticate",
-                json!({"username": username.trim(), "password": password}),
-            )
-        }
-    };
-    win::wipe_string(&mut password);
-    match result {
-        Ok(value) => {
-            state.result = Some(value);
-            // SAFETY: closing the dialog ends its modal loop.
-            unsafe {
-                win::close_modal(hwnd);
-            }
-        }
-        Err(message) => {
-            show_dialog_error(hwnd, DLG_ERROR, &message);
-            let field = win::hwnd_from_id(hwnd, PW_FIELD2);
-            // SAFETY: focus returns to the password field after a failed attempt.
-            unsafe {
-                SetFocus(field);
-            }
-        }
-    }
-}
-
 // ---------- Allowed Windows users dialog ----------
 
 const ALLOWED_FIELD: i32 = 90;
@@ -2639,11 +2532,11 @@ fn run_allowed_users_dialog(parent: HWND, client: *mut UiClient, current: &str) 
     win::set_text(win::hwnd_from_id(hwnd, ALLOWED_FIELD), current);
     label(
         hwnd,
-        "Use Windows account names such as PC\\Administrator or Administrator. Leave blank to allow any member of the local Administrators group. Each sign-in is validated live against Windows; this list only restricts which local administrators are accepted.",
+        "Use Windows account names such as PC\\Administrator or Administrator. Each listed account must be a local Administrator and is approved with UAC before it can manage Husk or copy the remote access token. Leave blank to allow only the current owner; new connections pick up changes.",
         s(16),
         s(74),
         s(520),
-        s(64),
+        s(74),
     );
     label_id(hwnd, "", DLG_ERROR, s(16), s(146), s(520), s(44));
     button(hwnd, "Save", DLG_OK, s(340), s(210), s(90), s(28), true);
@@ -3598,22 +3491,37 @@ mod tests {
     #[test]
     fn remote_url_uses_configured_bind_and_escapes_profile_id() {
         assert_eq!(
-            remote_url("127.0.0.1:8765", "", "aaa62c51-83d4-40b8-8022-e3ad7ed23f13"),
+            remote_url(
+                "127.0.0.1:8765",
+                "",
+                "aaa62c51-83d4-40b8-8022-e3ad7ed23f13",
+                None
+            ),
             "http://127.0.0.1:8765/remote/aaa62c51-83d4-40b8-8022-e3ad7ed23f13"
         );
         assert_eq!(
-            remote_url("192.168.1.50:9000", "", "a/b"),
+            remote_url("192.168.1.50:9000", "", "a/b", None),
             "http://192.168.1.50:9000/remote/a%2Fb"
         );
         assert_eq!(
             remote_url(
                 "127.0.0.1:8765",
                 "https://vnc.example.com/",
-                "aaa62c51-83d4-40b8-8022-e3ad7ed23f13"
+                "aaa62c51-83d4-40b8-8022-e3ad7ed23f13",
+                None
             ),
             "https://vnc.example.com/remote/aaa62c51-83d4-40b8-8022-e3ad7ed23f13"
         );
-        let unspecified = remote_url("0.0.0.0:8765", "", "profile");
+        assert_eq!(
+            remote_url(
+                "127.0.0.1:8765",
+                "",
+                "aaa62c51-83d4-40b8-8022-e3ad7ed23f13",
+                Some("token123")
+            ),
+            "http://127.0.0.1:8765/remote/aaa62c51-83d4-40b8-8022-e3ad7ed23f13#token=token123"
+        );
+        let unspecified = remote_url("0.0.0.0:8765", "", "profile", None);
         assert!(unspecified.starts_with("http://"));
         assert!(unspecified.ends_with(":8765/remote/profile"));
     }

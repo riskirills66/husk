@@ -1,7 +1,6 @@
 use serde_json::{Value, json};
 
 use crate::audit::{AuditEvent, AuditEventKind};
-use crate::auth::{AuthPurpose, RateLimiter};
 use crate::model::{Instance, InstanceState};
 
 pub const DEFAULT_APPLOCK_TIMEOUT_MS: u64 = 300_000;
@@ -146,30 +145,6 @@ impl AppLockMachine {
             TickOutcome::AutoLocked { idle_ms }
         } else {
             TickOutcome::Running { idle_ms }
-        }
-    }
-}
-
-/// Shared unlock verification with rate limiting; no admin grant is created on success.
-pub fn unlock_with_password<F>(
-    limiter: &mut RateLimiter,
-    password: &str,
-    now_ms: u64,
-    verify: F,
-) -> Result<(), UnlockError>
-where
-    F: FnOnce(&str) -> bool,
-{
-    if let Err(remaining) = limiter.check(AuthPurpose::Unlock, now_ms) {
-        return Err(UnlockError::RateLimited(remaining));
-    }
-    if verify(password) {
-        limiter.record_success(AuthPurpose::Unlock);
-        Ok(())
-    } else {
-        match limiter.record_failure(AuthPurpose::Unlock, now_ms) {
-            Ok(()) => Err(UnlockError::WrongPassword),
-            Err(remaining) => Err(UnlockError::RateLimited(remaining)),
         }
     }
 }
@@ -426,52 +401,6 @@ mod tests {
             second.tick(5_000, 0),
             TickOutcome::AutoLocked { idle_ms: 5_000 }
         );
-    }
-
-    #[test]
-    fn unlock_rate_limit_cooldown_and_success_clears() {
-        let mut limiter = RateLimiter::new();
-        let now = 1_000_000u64;
-        let verify_wrong = |_password: &str| false;
-        for attempt in 0..4 {
-            assert_eq!(
-                unlock_with_password(&mut limiter, "wrong", now + attempt, verify_wrong),
-                Err(UnlockError::WrongPassword)
-            );
-        }
-        // Fifth failure starts a 30-second cooldown.
-        assert_eq!(
-            unlock_with_password(&mut limiter, "wrong", now + 4, verify_wrong),
-            Err(UnlockError::RateLimited(30))
-        );
-        // Correct password is refused while the cooldown is active.
-        assert_eq!(
-            unlock_with_password(&mut limiter, "right password", now + 100, |password| {
-                password == "right password"
-            }),
-            Err(UnlockError::RateLimited(30))
-        );
-        // After 30 seconds the correct password succeeds and clears the counter.
-        assert_eq!(
-            unlock_with_password(
-                &mut limiter,
-                "right password",
-                now + 30_004,
-                |password| password == "right password"
-            ),
-            Ok(())
-        );
-        // Management authentication has an independent counter/purpose.
-        assert!(limiter.check(AuthPurpose::Management, now + 30_004).is_ok());
-        assert!(limiter.check(AuthPurpose::Unlock, now + 30_004).is_ok());
-
-        // Success cleared the counter: four new failures still do not cooldown.
-        for attempt in 0..4 {
-            assert_eq!(
-                unlock_with_password(&mut limiter, "wrong", now + 40_000 + attempt, verify_wrong),
-                Err(UnlockError::WrongPassword)
-            );
-        }
     }
 
     #[test]

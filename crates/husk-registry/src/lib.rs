@@ -36,7 +36,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileAttributesExW, GetFileAttributesW, OPEN_EXISTING, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree};
-use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::Environment::{GetCurrentDirectoryW, SetCurrentDirectoryW};
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -44,7 +44,8 @@ use windows_sys::Win32::System::LibraryLoader::{
     LoadLibraryW,
 };
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAllocEx,
+    VirtualFreeEx,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_PERFORMANCE_DATA, REG_BINARY, RegCloseKey,
@@ -53,8 +54,8 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CreateProcessAsUserW, CreateProcessW, CreateRemoteThread, GetExitCodeThread,
-    PROCESS_INFORMATION, ResumeThread, STARTF_USESHOWWINDOW, STARTUPINFOW, TerminateProcess,
-    WaitForSingleObject,
+    IsWow64Process, PROCESS_INFORMATION, ResumeThread, STARTF_USESHOWWINDOW, STARTUPINFOW,
+    TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     CSIDL_APPDATA, CSIDL_LOCAL_APPDATA, CSIDL_PROFILE, FOLDERID_LocalAppData, FOLDERID_Profile,
@@ -63,8 +64,9 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::core::{PCWSTR, PWSTR};
 
-const SYNTHETIC_BASE: usize = 0x4855_0000_0000_0000;
-const SYNTHETIC_TAG_SHIFT: usize = 48;
+const SYNTHETIC_TAG_SHIFT: usize = usize::BITS as usize - 16;
+const SYNTHETIC_ID_MASK: usize = usize::MAX >> 16;
+const SYNTHETIC_BASE: usize = 0x4855usize << SYNTHETIC_TAG_SHIFT;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_PIPE_BUSY: u32 = 231;
@@ -272,7 +274,7 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let high = (pair[0] as char).to_digit(16)?;
         let low = (pair[1] as char).to_digit(16)?;
         out.push(((high << 4) | low) as u8);
@@ -300,7 +302,7 @@ fn is_synthetic(handle: HKEY) -> bool {
 
 fn map_token(token: u64) -> HKEY {
     let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed) as usize;
-    let handle = SYNTHETIC_BASE | (id & 0x0000_FFFF_FFFF_FFFF);
+    let handle = SYNTHETIC_BASE | (id & SYNTHETIC_ID_MASK);
     if let Ok(mut table) = token_table().lock() {
         table.insert(handle, token);
     }
@@ -728,7 +730,7 @@ fn strip_prefix_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
     let mut value_chars = value.char_indices();
     for prefix_char in prefix.chars() {
         let (_, value_char) = value_chars.next()?;
-        if value_char.to_ascii_lowercase() != prefix_char.to_ascii_lowercase() {
+        if !value_char.eq_ignore_ascii_case(&prefix_char) {
             return None;
         }
     }
@@ -980,10 +982,10 @@ fn shell_executable_path(raw_file: &str) -> Option<String> {
     Some(resolved)
 }
 
-const FIND_SYNTHETIC_TAG: usize = 0x4857_0000_0000_0000;
-const FIND_SYNTHETIC_MASK: usize = 0xFFFF_0000_0000_0000;
-static SYNTHETIC_FINDS: LazyLock<Mutex<HashMap<usize, (Vec<WIN32_FIND_DATAW>, usize)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+const FIND_SYNTHETIC_TAG: usize = 0x4857usize << SYNTHETIC_TAG_SHIFT;
+const FIND_SYNTHETIC_MASK: usize = !SYNTHETIC_ID_MASK;
+type SyntheticFindTable = Mutex<HashMap<usize, (Vec<WIN32_FIND_DATAW>, usize)>>;
+static SYNTHETIC_FINDS: LazyLock<SyntheticFindTable> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_FIND_ID: AtomicU64 = AtomicU64::new(1);
 thread_local! {
     static VFS_ENUM_INTERNAL: Cell<bool> = const { Cell::new(false) };
@@ -995,7 +997,7 @@ fn is_synthetic_find(handle: HANDLE) -> bool {
 
 fn new_synthetic_find(entries: Vec<WIN32_FIND_DATAW>) -> HANDLE {
     let id = NEXT_FIND_ID.fetch_add(1, Ordering::Relaxed) as usize;
-    let handle = FIND_SYNTHETIC_TAG | (id & 0x0000_FFFF_FFFF_FFFF);
+    let handle = FIND_SYNTHETIC_TAG | (id & SYNTHETIC_ID_MASK);
     if let Ok(mut table) = SYNTHETIC_FINDS.lock() {
         table.insert(handle, (entries, 1));
     }
@@ -1550,11 +1552,339 @@ fn shim_module_path() -> Option<Vec<u16>> {
     Some(buffer)
 }
 
-fn inject_shim_into_child(process: HANDLE) -> bool {
-    let Some(shim_path) = shim_module_path() else {
-        return false;
+fn child_shim_file_name(child_is_32: bool) -> &'static str {
+    if child_is_32 {
+        "husk_registry_x86.dll"
+    } else {
+        "husk_registry.dll"
+    }
+}
+
+fn child_shim_path(module_path: &[u16], child_is_32: bool) -> Option<Vec<u16>> {
+    let length = module_path
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(module_path.len());
+    let path = &module_path[..length];
+    let separator = path
+        .iter()
+        .rposition(|unit| *unit == b'\\' as u16 || *unit == b'/' as u16)?;
+    let mut sibling = path[..=separator].to_vec();
+    sibling.extend(child_shim_file_name(child_is_32).encode_utf16());
+    sibling.push(0);
+    Some(sibling)
+}
+
+fn local_load_library_w() -> Option<usize> {
+    let kernel32_name = crate::wide("kernel32.dll");
+    // SAFETY: kernel32 is loaded in every process.
+    let kernel32 = unsafe { GetModuleHandleW(kernel32_name.as_ptr()) };
+    if kernel32.is_null() {
+        return None;
+    }
+    // SAFETY: GetProcAddress receives a NUL-terminated export name.
+    let procedure = unsafe { GetProcAddress(kernel32, c"LoadLibraryW".as_ptr() as *const u8) }?;
+    Some(procedure as usize)
+}
+
+type NtQueryInformationProcessFn =
+    unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32;
+
+fn read_remote_bytes(process: HANDLE, address: usize, buffer: &mut [u8]) -> bool {
+    let mut read = 0usize;
+    // SAFETY: buffer is writable for its length and address is a target process address.
+    let ok = unsafe {
+        ReadProcessMemory(
+            process,
+            address as *const c_void,
+            buffer.as_mut_ptr() as *mut c_void,
+            buffer.len(),
+            &mut read,
+        )
     };
-    let byte_len = shim_path.len() * std::mem::size_of::<u16>();
+    ok != 0 && read == buffer.len()
+}
+
+fn read_remote_u16(process: HANDLE, address: usize) -> Option<u16> {
+    let mut buffer = [0u8; 2];
+    if !read_remote_bytes(process, address, &mut buffer) {
+        return None;
+    }
+    Some(u16::from_ne_bytes(buffer))
+}
+
+fn read_remote_u32(process: HANDLE, address: usize) -> Option<u32> {
+    let mut buffer = [0u8; 4];
+    if !read_remote_bytes(process, address, &mut buffer) {
+        return None;
+    }
+    Some(u32::from_ne_bytes(buffer))
+}
+
+fn read_remote_u64(process: HANDLE, address: usize) -> Option<u64> {
+    let mut buffer = [0u8; 8];
+    if !read_remote_bytes(process, address, &mut buffer) {
+        return None;
+    }
+    Some(u64::from_ne_bytes(buffer))
+}
+
+fn read_remote_pointer(process: HANDLE, address: usize, child_is_32: bool) -> Option<usize> {
+    if child_is_32 {
+        return Some(read_remote_u32(process, address)? as usize);
+    }
+    Some(read_remote_u64(process, address)? as usize)
+}
+
+fn read_remote_c_string(process: HANDLE, address: usize) -> Option<String> {
+    let mut bytes = Vec::new();
+    for offset in 0..256 {
+        let mut byte = [0u8; 1];
+        if !read_remote_bytes(process, address.checked_add(offset)?, &mut byte) {
+            return None;
+        }
+        if byte[0] == 0 {
+            return String::from_utf8(bytes).ok();
+        }
+        bytes.push(byte[0]);
+    }
+    None
+}
+
+fn remote_peb(process: HANDLE, child_is_32: bool) -> Option<usize> {
+    let ntdll_name = crate::wide("ntdll.dll");
+    // SAFETY: ntdll is loaded in every Win32 process.
+    let ntdll = unsafe { GetModuleHandleW(ntdll_name.as_ptr()) };
+    if ntdll.is_null() {
+        return None;
+    }
+    // SAFETY: GetProcAddress receives a NUL-terminated export name.
+    let procedure =
+        unsafe { GetProcAddress(ntdll, c"NtQueryInformationProcess".as_ptr() as *const u8) }?;
+    // SAFETY: the export has the standard NtQueryInformationProcess signature.
+    let query: NtQueryInformationProcessFn = unsafe { std::mem::transmute(procedure) };
+    if child_is_32 {
+        let mut peb = 0usize;
+        // SAFETY: ProcessWow64Information writes one pointer-sized PEB32 address.
+        let status = unsafe {
+            query(
+                process,
+                26,
+                &mut peb as *mut usize as *mut c_void,
+                std::mem::size_of::<usize>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        return (status >= 0 && peb != 0).then_some(peb);
+    }
+    let mut buffer = [0u8; 48];
+    // SAFETY: ProcessBasicInformation writes a PROCESS_BASIC_INFORMATION into the buffer.
+    let status = unsafe {
+        query(
+            process,
+            0,
+            buffer.as_mut_ptr() as *mut c_void,
+            buffer.len() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    let peb = u64::from_ne_bytes(buffer[8..16].try_into().ok()?) as usize;
+    (peb != 0).then_some(peb)
+}
+
+fn remote_module_base(
+    process: HANDLE,
+    child_is_32: bool,
+    peb: usize,
+    module_name: &str,
+) -> Option<usize> {
+    let ldr_offset = if child_is_32 { 0x0C } else { 0x18 };
+    let in_memory_offset = if child_is_32 { 0x14 } else { 0x20 };
+    let entry_links_offset = if child_is_32 { 0x08 } else { 0x10 };
+    let dll_base_offset = if child_is_32 { 0x18 } else { 0x30 };
+    let base_name_offset = if child_is_32 { 0x2C } else { 0x58 };
+    let unicode_buffer_offset = if child_is_32 { 4 } else { 8 };
+    let ldr = read_remote_pointer(process, peb.checked_add(ldr_offset)?, child_is_32)?;
+    let head = ldr.checked_add(in_memory_offset)?;
+    let mut current = read_remote_pointer(process, head, child_is_32)?;
+    for _ in 0..512 {
+        if current == 0 || current == head {
+            break;
+        }
+        let entry = current.checked_sub(entry_links_offset)?;
+        let base = read_remote_pointer(process, entry.checked_add(dll_base_offset)?, child_is_32)?;
+        if let Some(length) =
+            read_remote_u16(process, entry.checked_add(base_name_offset)?).map(usize::from)
+            && length > 0
+            && length <= 520
+            && length.is_multiple_of(2)
+        {
+            let name_buffer = read_remote_pointer(
+                process,
+                entry
+                    .checked_add(base_name_offset)?
+                    .checked_add(unicode_buffer_offset)?,
+                child_is_32,
+            );
+            if let Some(name_buffer) = name_buffer {
+                let mut name_bytes = vec![0u8; length];
+                if read_remote_bytes(process, name_buffer, &mut name_bytes) {
+                    let units: Vec<u16> = name_bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|pair| u16::from_ne_bytes(*pair))
+                        .collect();
+                    if String::from_utf16_lossy(&units).eq_ignore_ascii_case(module_name) {
+                        return Some(base);
+                    }
+                }
+            }
+        }
+        current = read_remote_pointer(process, current, child_is_32)?;
+    }
+    None
+}
+
+fn resolve_remote_export(
+    process: HANDLE,
+    child_is_32: bool,
+    peb: usize,
+    module_base: usize,
+    export_name: &str,
+    depth: u8,
+) -> Option<usize> {
+    if depth > 4 {
+        return None;
+    }
+    let e_lfanew = read_remote_u32(process, module_base.checked_add(0x3C)?)? as usize;
+    let pe = module_base.checked_add(e_lfanew)?;
+    let magic = read_remote_u16(process, pe.checked_add(0x18)?)?;
+    let directory_offset = if magic == 0x20B { 0x88 } else { 0x78 };
+    let export_rva = read_remote_u32(process, pe.checked_add(directory_offset)?)? as usize;
+    if export_rva == 0 {
+        return None;
+    }
+    let export_size = read_remote_u32(process, pe.checked_add(directory_offset + 4)?)? as usize;
+    let export_dir = module_base.checked_add(export_rva)?;
+    let name_count = read_remote_u32(process, export_dir.checked_add(0x18)?)?;
+    let functions = module_base
+        .checked_add(read_remote_u32(process, export_dir.checked_add(0x1C)?)? as usize)?;
+    let names = module_base
+        .checked_add(read_remote_u32(process, export_dir.checked_add(0x20)?)? as usize)?;
+    let ordinals = module_base
+        .checked_add(read_remote_u32(process, export_dir.checked_add(0x24)?)? as usize)?;
+    for index in 0..name_count.min(65536) as usize {
+        let name_rva = read_remote_u32(process, names.checked_add(index * 4)?)? as usize;
+        let name = read_remote_c_string(process, module_base.checked_add(name_rva)?)?;
+        if name != export_name {
+            continue;
+        }
+        let ordinal = read_remote_u16(process, ordinals.checked_add(index * 2)?)? as usize;
+        let function_rva = read_remote_u32(process, functions.checked_add(ordinal * 4)?)? as usize;
+        if function_rva >= export_rva && function_rva < export_rva + export_size {
+            let forwarder = read_remote_c_string(process, module_base.checked_add(function_rva)?)?;
+            let (module, exported) = forwarder.split_once('.')?;
+            let module_name = if module.starts_with("api-ms-win-") || module.starts_with("ext-ms-")
+            {
+                "kernelbase.dll".to_string()
+            } else if module.to_ascii_lowercase().ends_with(".dll") {
+                module.to_ascii_lowercase()
+            } else {
+                format!("{}.dll", module.to_ascii_lowercase())
+            };
+            let forward_base = remote_module_base(process, child_is_32, peb, &module_name)?;
+            return resolve_remote_export(
+                process,
+                child_is_32,
+                peb,
+                forward_base,
+                exported,
+                depth + 1,
+            );
+        }
+        return module_base.checked_add(function_rva);
+    }
+    None
+}
+
+fn remote_load_library_w(process: HANDLE, child_is_32: bool) -> Option<usize> {
+    let peb = remote_peb(process, child_is_32)?;
+    let module_base = remote_module_base(process, child_is_32, peb, "kernelbase.dll")
+        .or_else(|| remote_module_base(process, child_is_32, peb, "kernel32.dll"))?;
+    resolve_remote_export(process, child_is_32, peb, module_base, "LoadLibraryW", 0)
+}
+
+fn initialize_child_loader(process: HANDLE) -> bool {
+    // A suspended child's PEB has no loader list until its first user thread runs, so a
+    // one-byte return stub initializes the loader without executing application code.
+    // SAFETY: process is a newly created suspended child process handle.
+    let stub = unsafe {
+        VirtualAllocEx(
+            process,
+            std::ptr::null(),
+            1,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_EXECUTE_READWRITE,
+        )
+    };
+    if stub.is_null() {
+        return false;
+    }
+    let code = [0xC3u8];
+    let mut written = 0usize;
+    // SAFETY: stub is allocated for one byte and code is a valid readable slice.
+    let wrote = unsafe {
+        WriteProcessMemory(
+            process,
+            stub,
+            code.as_ptr() as *const c_void,
+            code.len(),
+            &mut written,
+        )
+    };
+    if wrote == 0 || written != code.len() {
+        // SAFETY: stub was allocated by VirtualAllocEx above.
+        unsafe { VirtualFreeEx(process, stub, 0, MEM_RELEASE) };
+        return false;
+    }
+    // SAFETY: stub holds a return instruction in the child address space.
+    let start_routine: unsafe extern "system" fn(*mut c_void) -> u32 =
+        unsafe { std::mem::transmute(stub as usize) };
+    let mut thread_id = 0u32;
+    // SAFETY: process is suspended and stub is executable in the child.
+    let thread = unsafe {
+        CreateRemoteThread(
+            process,
+            std::ptr::null(),
+            0,
+            Some(start_routine),
+            std::ptr::null_mut(),
+            0,
+            &mut thread_id,
+        )
+    };
+    let mut initialized = false;
+    if !thread.is_null() {
+        // SAFETY: thread is a valid remote thread handle.
+        initialized = unsafe { WaitForSingleObject(thread, 15000) } == 0;
+        // SAFETY: thread handle came from CreateRemoteThread.
+        unsafe { CloseHandle(thread) };
+    }
+    // SAFETY: stub was allocated by VirtualAllocEx above.
+    unsafe { VirtualFreeEx(process, stub, 0, MEM_RELEASE) };
+    initialized
+}
+
+fn run_remote_load_library(
+    process: HANDLE,
+    library_path: &[u16],
+    start_address: usize,
+) -> Option<u32> {
+    let byte_len = std::mem::size_of_val(library_path);
     // SAFETY: process is a newly created suspended child process handle.
     let remote = unsafe {
         VirtualAllocEx(
@@ -1566,15 +1896,15 @@ fn inject_shim_into_child(process: HANDLE) -> bool {
         )
     };
     if remote.is_null() {
-        return false;
+        return None;
     }
     let mut written = 0usize;
-    // SAFETY: remote is allocated for byte_len bytes and shim_path is valid UTF-16.
+    // SAFETY: remote is allocated for byte_len bytes and library_path is valid UTF-16.
     let wrote = unsafe {
         WriteProcessMemory(
             process,
             remote,
-            shim_path.as_ptr() as *const c_void,
+            library_path.as_ptr() as *const c_void,
             byte_len,
             &mut written,
         )
@@ -1582,25 +1912,11 @@ fn inject_shim_into_child(process: HANDLE) -> bool {
     if wrote == 0 || written != byte_len {
         // SAFETY: remote was allocated by VirtualAllocEx above.
         unsafe { VirtualFreeEx(process, remote, 0, MEM_RELEASE) };
-        return false;
+        return None;
     }
-    let kernel32_name = crate::wide("kernel32.dll");
-    // SAFETY: kernel32 is loaded in every process.
-    let kernel32 = unsafe { GetModuleHandleW(kernel32_name.as_ptr()) };
-    let procedure = if kernel32.is_null() {
-        None
-    } else {
-        // SAFETY: GetProcAddress receives a NUL-terminated export name.
-        unsafe { GetProcAddress(kernel32, c"LoadLibraryW".as_ptr() as *const u8) }
-    };
-    let Some(procedure) = procedure else {
-        // SAFETY: remote was allocated by VirtualAllocEx above.
-        unsafe { VirtualFreeEx(process, remote, 0, MEM_RELEASE) };
-        return false;
-    };
-    // SAFETY: LoadLibraryW has the standard thread-start signature for the entry argument.
+    // SAFETY: start_address points to LoadLibraryW in the child process.
     let start_routine: unsafe extern "system" fn(*mut c_void) -> u32 =
-        unsafe { std::mem::transmute(procedure) };
+        unsafe { std::mem::transmute(start_address) };
     let mut thread_id = 0u32;
     // SAFETY: process is suspended and remote holds a NUL-terminated UTF-16 path.
     let thread = unsafe {
@@ -1614,20 +1930,64 @@ fn inject_shim_into_child(process: HANDLE) -> bool {
             &mut thread_id,
         )
     };
-    let mut loaded = false;
+    let mut exit_code = None;
     if !thread.is_null() {
         // SAFETY: thread is a valid remote thread handle.
         let waited = unsafe { WaitForSingleObject(thread, 15000) };
-        let mut exit_code = 0u32;
-        // SAFETY: exit_code is a valid out pointer.
-        let got_exit_code = unsafe { GetExitCodeThread(thread, &mut exit_code) };
-        loaded = waited == 0 && got_exit_code != 0 && exit_code != 0;
+        let mut code = 0u32;
+        // SAFETY: code is a valid out pointer.
+        let got_exit_code = unsafe { GetExitCodeThread(thread, &mut code) };
+        if waited == 0 && got_exit_code != 0 {
+            exit_code = Some(code);
+        }
         // SAFETY: thread handle came from CreateRemoteThread.
         unsafe { CloseHandle(thread) };
     }
     // SAFETY: remote was allocated by VirtualAllocEx above.
     unsafe { VirtualFreeEx(process, remote, 0, MEM_RELEASE) };
-    loaded
+    exit_code
+}
+
+fn inject_cross_bitness(process: HANDLE, library_path: &[u16], child_is_32: bool) -> Option<u32> {
+    if !initialize_child_loader(process) {
+        return None;
+    }
+    let load_library = remote_load_library_w(process, child_is_32)?;
+    run_remote_load_library(process, library_path, load_library)
+}
+
+fn inject_shim_into_child(process: HANDLE) -> bool {
+    let mut wow64 = 0;
+    // SAFETY: process is a newly created suspended child process handle.
+    let classified = unsafe { IsWow64Process(process, &mut wow64) };
+    if classified == 0 {
+        return false;
+    }
+    let child_is_32 = wow64 != 0;
+    let Some(module_path) = shim_module_path() else {
+        return false;
+    };
+    let Some(shim_path) = child_shim_path(&module_path, child_is_32) else {
+        return false;
+    };
+    let host_is_32 = cfg!(target_pointer_width = "32");
+    if child_is_32 == host_is_32 {
+        let Some(start_address) = local_load_library_w() else {
+            return false;
+        };
+        return matches!(
+            run_remote_load_library(process, &shim_path, start_address),
+            Some(exit_code) if exit_code != 0
+        );
+    }
+    if host_is_32 {
+        // A 32-bit process cannot create a thread in a 64-bit child process.
+        return false;
+    }
+    matches!(
+        inject_cross_bitness(process, &shim_path, child_is_32),
+        Some(exit_code) if exit_code != 0
+    )
 }
 
 unsafe fn finish_child_process(
@@ -2792,9 +3152,9 @@ pub extern "system" fn DllMain(_module: *mut c_void, reason: u32, _reserved: *mu
 // the Win32 APIs above.
 // shortcut: only common Win32 registry, known-folder, Credential Manager, file metadata/open, and
 // LoadLibrary calls are shimmed; children are injected for CreateProcessW/CreateProcessAsUserW/
-// ShellExecuteExW, and cross-bitness or direct ntdll/NtCreateProcess children fail closed.
-// Upgrade to ntdll hooks
-// if a registered app needs another launch or API path.
+// ShellExecuteExW; a 32-bit shim cannot create a thread in a 64-bit child, and direct
+// ntdll/NtCreateProcess children fail closed. Upgrade to ntdll hooks if a registered app needs
+// another launch or API path.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2937,6 +3297,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn synthetic_handle_tags_use_the_top_16_bits() {
+        assert_eq!(SYNTHETIC_BASE >> SYNTHETIC_TAG_SHIFT, 0x4855);
+        assert_eq!(FIND_SYNTHETIC_TAG >> SYNTHETIC_TAG_SHIFT, 0x4857);
+        assert_eq!(SYNTHETIC_ID_MASK, usize::MAX >> 16);
+        assert_eq!(FIND_SYNTHETIC_MASK, !(usize::MAX >> 16));
+    }
+
+    #[test]
+    fn child_shim_file_name_matches_child_architecture() {
+        assert_eq!(child_shim_file_name(true), "husk_registry_x86.dll");
+        assert_eq!(child_shim_file_name(false), "husk_registry.dll");
+    }
+
+    #[test]
+    fn child_shim_path_replaces_the_file_name_beside_the_current_shim() {
+        let module: Vec<u16> = "C:\\Husk\\husk_registry.dll\0".encode_utf16().collect();
+        let sibling = child_shim_path(&module, true).unwrap();
+        let text = String::from_utf16(&sibling[..sibling.len() - 1]).unwrap();
+        assert_eq!(text, "C:\\Husk\\husk_registry_x86.dll");
+    }
+
+    // Cross-bitness injection is verified by a manual 32-bit launch hand-check; never add a test
+    // that spawns and injects a process, because Windows Defender flags that pattern.
     #[test]
     fn synthetic_handles_are_never_real_and_tokens_round_trip() {
         let handle = map_token(7);

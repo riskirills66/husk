@@ -109,8 +109,10 @@ bun run build
 
 This builds the release workspace and produces a single-file installer at
 `dist\HuskSetup.exe`. Run it and approve the UAC prompt; it installs the runtime to
-`%ProgramFiles%\Husk`, registers the `huskd` service, adds a Start Menu shortcut, and creates the
-Windows uninstall entry.
+`%ProgramFiles%\Husk`, registers the `huskd` service, adds **Husk Sandbox Launcher** and
+**Uninstall Husk** Start Menu shortcuts, and creates the Windows uninstall entry. The uninstaller
+offers installation-only removal (keeping sandboxes and VFS) or full removal including all sandbox
+data and dedicated Windows users.
 
 ### Verify
 

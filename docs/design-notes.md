@@ -236,13 +236,21 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   `HuskSetup.exe`** (`installer/src/main.rs`, `scripts/build-installer.sh`). The installer embeds
   the four runtime files, self-elevates through UAC, resolves the active interactive user from
   Explorer's token, runs the existing `huskd install --owner <sid>` path hidden, starts the
-  service, creates the all-users Start Menu shortcut, and registers a Windows Settings uninstall
-  entry. `husk.exe` and `husk-session.exe` use the Windows GUI subsystem so launch and service
-  startup show no console window. **Why — a non-technical user should double-click one file, not
-  run PowerShell, copy binaries, compute a SID, or call `sc`/`huskd` commands. **Trap — Do not
-  register `HuskSetup.exe` itself as the service binary, do not derive the owner from an elevated
-  account when UAC used different credentials (use the interactive Explorer token), and do not
-  remove the embedded DLL from the installed directory.
+  service, creates all-users Start Menu shortcuts for **Husk Sandbox Launcher** and **Uninstall
+  Husk**, and registers the Windows Settings uninstall entry against
+  `HuskSetup.exe --uninstall`. `HuskSetup.exe --uninstall` is the interactive uninstaller: it asks
+  whether to remove the installation only or remove the installation and all sandbox data. The
+  full-removal branch runs `huskd.exe purge` before deleting the service and program files;
+  installation-only keeps `%ProgramData%\Husk`, sandboxes, VFS, and dedicated Windows users.
+  `husk.exe` and `husk-session.exe` use the Windows GUI subsystem so launch and service startup
+  show no console window. **Why — a non-technical user should double-click one file, not run
+  PowerShell, copy binaries, compute a SID, or call `sc`/`huskd` commands; keeping application
+  deletion and data deletion separate avoids losing sandboxes and VFS accidentally. **Trap — Do
+  not register `HuskSetup.exe` itself as the service binary, do not derive the owner from an
+  elevated account when UAC used different credentials (use the interactive Explorer token), do
+  not remove the embedded DLL from the installed directory, and do not delete `%ProgramData%\Husk`
+  without first applying sandbox cleanup and dedicated-user removal so orphaned OS artifacts are
+  not left behind.
 
 - **Decision — Explorer++ is downloaded at runtime, never embedded or redistributed**
   (`src/explorer.rs`, `src/service.rs`, `src/ui/main_window.rs`). The toolbar/context **Explorer++ VFS**

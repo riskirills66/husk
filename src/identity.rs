@@ -1001,6 +1001,7 @@ pub fn delete_dedicated_profile(profile: &Profile) -> Result<(), IdentityError> 
         ));
     };
     let sid_wide = crate::wide(sid);
+    let _restore = crate::privilege::enable(windows_sys::Win32::Security::SE_RESTORE_NAME).ok();
     // SAFETY: sid_wide is a NUL-terminated UTF-16 SID string; null profile path means default.
     let ok = unsafe {
         windows_sys::Win32::UI::Shell::DeleteProfileW(

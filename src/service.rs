@@ -3916,9 +3916,6 @@ impl ServiceCore {
             return Err(ServiceError::new(ErrorCode::NotFound, "profile not found"));
         };
         let profile_id = profile.id.clone();
-        let profile_guid = sandbox::normalize_profile_guid(&profile);
-        let has_dedicated_account =
-            profile.dedicated_user_name.is_some() || profile.dedicated_user_sid.is_some();
         let store = self.store.clone();
         let mut cleanup_session: Option<(u32, String)> = None;
         let mut removed_process = None;
@@ -3972,91 +3969,15 @@ impl ServiceCore {
             }
         }
         drop(removed_process);
-        let metadata = sandbox::read_sandbox_metadata(&store, &profile_guid)
-            .ok()
-            .flatten();
-        let steps = sandbox::cleanup_steps(
-            mode,
-            profile.identity_mode,
-            has_dedicated_account,
-            delete_user,
-        );
-        let report = sandbox::execute_cleanup(&steps, |step| match step {
-            CleanupStep::TerminateProcessTree | CleanupStep::StopRegistryBroker => Ok(()),
-            CleanupStep::RevokeReadGrants => {
-                if let Some(metadata) = &metadata {
-                    let mut paths = metadata.granted_paths.clone();
-                    for path in &profile.permitted_paths {
-                        if !paths
-                            .iter()
-                            .any(|existing| existing.eq_ignore_ascii_case(path))
-                        {
-                            paths.push(path.clone());
-                        }
-                    }
-                    for path in paths {
-                        sandbox::revoke_permitted_read_grant(
-                            &path,
-                            &metadata.package_sid,
-                            metadata.identity_sid.as_deref(),
-                        )
-                        .map_err(|error| error.message)?;
-                    }
-                    for executable in &metadata.executable_grants {
-                        sandbox::revoke_executable_read_grant(
-                            executable,
-                            &metadata.package_sid,
-                            metadata.identity_sid.as_deref(),
-                        )
-                        .map_err(|error| error.message)?;
-                    }
-                }
-                Ok(())
-            }
-            CleanupStep::DeleteRegistryHive => {
-                let registry = store.sandbox_dir(&profile_guid).join("registry");
-                if registry.exists() {
-                    fs::remove_dir_all(&registry).map_err(|error| error.to_string())?;
-                }
-                Ok(())
-            }
-            CleanupStep::DeletePackageFolder => {
-                if let Some(metadata) = &metadata {
-                    let folder = std::path::Path::new(&metadata.package_root);
-                    if folder.is_dir() {
-                        fs::remove_dir_all(folder).map_err(|error| error.to_string())?;
-                    }
-                }
-                Ok(())
-            }
-            CleanupStep::DeleteAppContainerProfile => {
-                if let Some(metadata) = &metadata {
-                    sandbox::delete_appcontainer_profile_by_name(&metadata.appcontainer_name)
-                        .map_err(|error| error.message)
-                } else {
-                    Ok(())
-                }
-            }
-            CleanupStep::DeleteDedicatedUserProfile => {
-                crate::identity::delete_dedicated_profile(&profile).map_err(|error| error.message)
-            }
-            CleanupStep::DeleteWindowsUser => {
-                crate::identity::remove_dedicated_user(&store, &profile)
-                    .map_err(|error| error.message)
-            }
-        });
-        let cleanup_failed = !report.success || teardown_error.is_some();
-        if cleanup_failed {
+        let cleanup_error = cleanup_sandbox_storage(&store, &profile, mode, delete_user).err();
+        if cleanup_error.is_some() || teardown_error.is_some() {
             if let Some(stored) = self.config.profiles.get_mut(index) {
                 stored.cleanup_required = true;
             }
             let _ = self.store.save_config(&self.config);
             let _ = self.save_instances();
-            let detail = report
-                .failed
-                .as_ref()
-                .map(|(step, message)| format!("cleanup step {step:?} failed: {message}"))
-                .or_else(|| teardown_error.clone())
+            let detail = cleanup_error
+                .or(teardown_error)
                 .unwrap_or_else(|| "sandbox cleanup failed".into());
             let event = AuditEvent::new(AuditEventKind::Cleanup, self.owner_sid.clone(), "failed")
                 .profile(&profile_id)
@@ -4067,7 +3988,7 @@ impl ServiceCore {
                 format!("sandbox cleanup incomplete: {detail}"),
             ));
         }
-        let leftover = store.sandbox_dir(&profile_guid);
+        let leftover = store.sandbox_dir(&sandbox::normalize_profile_guid(&profile));
         if leftover.is_dir() {
             let _ = fs::remove_dir_all(&leftover);
         }
@@ -4194,6 +4115,129 @@ pub fn backup_config_and_auth(store: &Store) -> Result<usize, String> {
 /// Loads and validates config before repair; refuses missing or future schema versions.
 pub fn repair_preflight(store: &Store) -> Result<Config, String> {
     store.load_config().map_err(|error| error.to_string())
+}
+
+/// Cleans one sandbox's storage and OS artifacts; callers handle live process/session teardown.
+fn cleanup_sandbox_storage(
+    store: &Store,
+    profile: &Profile,
+    mode: CleanupMode,
+    delete_user: bool,
+) -> Result<(), String> {
+    let profile_guid = sandbox::normalize_profile_guid(profile);
+    let has_dedicated_account =
+        profile.dedicated_user_name.is_some() || profile.dedicated_user_sid.is_some();
+    let metadata = sandbox::read_sandbox_metadata(store, &profile_guid)
+        .ok()
+        .flatten();
+    let steps = sandbox::cleanup_steps(
+        mode,
+        profile.identity_mode,
+        has_dedicated_account,
+        delete_user,
+    );
+    let report = sandbox::execute_cleanup(&steps, |step| match step {
+        CleanupStep::TerminateProcessTree | CleanupStep::StopRegistryBroker => Ok(()),
+        CleanupStep::RevokeReadGrants => {
+            if let Some(metadata) = &metadata {
+                let mut paths = metadata.granted_paths.clone();
+                for path in &profile.permitted_paths {
+                    if !paths
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(path))
+                    {
+                        paths.push(path.clone());
+                    }
+                }
+                for path in paths {
+                    sandbox::revoke_permitted_read_grant(
+                        &path,
+                        &metadata.package_sid,
+                        metadata.identity_sid.as_deref(),
+                    )
+                    .map_err(|error| error.message)?;
+                }
+                for executable in &metadata.executable_grants {
+                    sandbox::revoke_executable_read_grant(
+                        executable,
+                        &metadata.package_sid,
+                        metadata.identity_sid.as_deref(),
+                    )
+                    .map_err(|error| error.message)?;
+                }
+            }
+            Ok(())
+        }
+        CleanupStep::DeleteRegistryHive => {
+            let registry = store.sandbox_dir(&profile_guid).join("registry");
+            if registry.exists() {
+                fs::remove_dir_all(&registry).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        }
+        CleanupStep::DeletePackageFolder => {
+            if let Some(metadata) = &metadata {
+                let folder = std::path::Path::new(&metadata.package_root);
+                if folder.is_dir() {
+                    fs::remove_dir_all(folder).map_err(|error| error.to_string())?;
+                }
+            }
+            Ok(())
+        }
+        CleanupStep::DeleteAppContainerProfile => {
+            if let Some(metadata) = &metadata {
+                sandbox::delete_appcontainer_profile_by_name(&metadata.appcontainer_name)
+                    .map_err(|error| error.message)
+            } else {
+                Ok(())
+            }
+        }
+        CleanupStep::DeleteDedicatedUserProfile => {
+            crate::identity::delete_dedicated_profile(profile).map_err(|error| error.message)
+        }
+        CleanupStep::DeleteWindowsUser => {
+            crate::identity::remove_dedicated_user(store, profile).map_err(|error| error.message)
+        }
+    });
+    if !report.success {
+        return Err(report
+            .failed
+            .map(|(step, message)| format!("cleanup step {step:?} failed: {message}"))
+            .unwrap_or_else(|| "sandbox cleanup failed".into()));
+    }
+    Ok(())
+}
+
+/// Deletes all sandbox/VFS data, OS sandbox artifacts, and Husk's ProgramData store.
+/// Used by the uninstaller's full removal option; idempotent.
+pub fn purge_all_data(store: &Store) -> Result<(), String> {
+    if !store.root().exists() {
+        return Ok(());
+    }
+    let profiles = match store.load_config() {
+        Ok(config) => config.profiles,
+        Err(ConfigError::Missing(_)) => Vec::new(),
+        Err(_) => store
+            .load_json::<Config>(&store.config_path())
+            .map(|config| config.profiles)
+            .map_err(|error| format!("cannot read Husk configuration for purge: {error}"))?,
+    };
+    for profile in profiles.iter().filter(|profile| profile.is_isolated()) {
+        cleanup_sandbox_storage(store, profile, CleanupMode::Delete, true)
+            .map_err(|detail| format!("cannot delete sandbox {}: {detail}", profile.id))?;
+    }
+    cleanup_orphaned_sandboxes(store, &Config::new(String::new()))?;
+    crate::network::reconcile_service_startup()
+        .map_err(|error| format!("cannot clear Husk network filters: {}", error.message))?;
+    remove_store_root(store)
+}
+
+fn remove_store_root(store: &Store) -> Result<(), String> {
+    if !store.root().exists() {
+        return Ok(());
+    }
+    fs::remove_dir_all(store.root())
+        .map_err(|error| format!("cannot remove {}: {error}", store.root().display()))
 }
 
 /// Removes sandbox directories and OS artifacts for profiles that are no longer configured.
@@ -5196,6 +5240,16 @@ pub fn huskd_main() -> Result<(), String> {
                 Err("huskd is only supported on Windows".into())
             }
         }
+        Some("purge") => {
+            #[cfg(windows)]
+            {
+                purge_all_data(&Store::open_default())
+            }
+            #[cfg(not(windows))]
+            {
+                Err("huskd is only supported on Windows".into())
+            }
+        }
         Some("repair") => {
             #[cfg(windows)]
             {
@@ -5801,6 +5855,28 @@ mod tests {
                 .unwrap()
                 .contains("\"event\":\"backup\"")
         );
+    }
+
+    #[test]
+    fn purge_helpers_remove_store_data_and_ignore_missing_root() {
+        let temp = TempDir::new("purge");
+        let store = Store::new(&temp.0);
+        store.ensure_layout().unwrap();
+        fs::write(store.root().join("config.json"), b"{}").unwrap();
+        fs::create_dir_all(store.root().join("third-party").join("cache")).unwrap();
+        fs::write(
+            store
+                .root()
+                .join("third-party")
+                .join("cache")
+                .join("file.bin"),
+            b"binary",
+        )
+        .unwrap();
+        remove_store_root(&store).unwrap();
+        assert!(!store.root().exists());
+        remove_store_root(&store).unwrap();
+        assert!(purge_all_data(&store).is_ok());
     }
 
     #[test]

@@ -96,7 +96,8 @@ Paths outside `%ProgramData%\Husk` that Husk creates:
 
 Prerequisites: Windows x64 and the Rust toolchain (edition 2024) for building. Installation itself
 needs no shell commands: the installer elevates through UAC, determines the signed-in user from
-Explorer's token, registers the service with that owner SID, and adds the Start Menu shortcut.
+Explorer's token, registers the service with that owner SID, and adds the Start Menu launcher and
+uninstaller shortcuts.
 
 1. Run `bash scripts/check_gate.sh` on the exact commit being deployed; it must end with
    `all checks passed`. The gate does not run the elevated acceptance tests; run those on an
@@ -118,7 +119,8 @@ Explorer's token, registers the service with that owner SID, and adds the Start 
 3. Double-click `target\release\HuskSetup.exe`, approve the UAC prompt, and confirm the install
    prompt. A first install stops any leftover service, replaces `%ProgramFiles%\Husk`, runs service
    registration with the active interactive user as owner, starts the service, creates the **Husk
-   Sandbox Launcher** Start Menu shortcut, and registers the Windows Settings uninstall entry.
+   Sandbox Launcher** and **Uninstall Husk** Start Menu shortcuts, and registers the Windows
+   Settings uninstall entry (`HuskSetup.exe --uninstall`).
    Re-running it while `huskd` is active stages the new files in `%ProgramFiles%\Husk\.husk-update`
    and starts a detached elevated helper; the helper leaves running sandboxes untouched and swaps
    the service binaries/restarts `huskd` automatically once no sandbox instance is `running` or
@@ -136,9 +138,12 @@ Explorer's token, registers the service with that owner SID, and adds the Start 
    `logs\audit.jsonl` should exist. Create a Launcher-only test profile, launch and terminate it,
    and confirm audit entries. Run the elevated acceptance command below for the OS-boundary smoke
    set.
-6. Service maintenance commands (`huskd repair`, `stop`, `start`, `uninstall`) remain available to
-   an elevated administrator for recovery and direct rollback; normal installation and removal use
-   `HuskSetup.exe` and Windows Settings.
+6. Service maintenance commands (`huskd repair`, `stop`, `start`, `uninstall`, `purge`) remain
+   available to an elevated administrator for recovery and direct rollback; normal installation and
+   removal use `HuskSetup.exe` and Windows Settings. **Uninstall Husk** in the Start Menu asks
+   whether to remove only the installation (keeping sandboxes, VFS, settings, and dedicated Windows
+   users in `%ProgramData%\Husk`) or to remove the installation and all sandbox/VFS data (including
+   dedicated Windows users and the entire store).
 
 ## Rollback
 
@@ -163,12 +168,13 @@ Rollback sequence for a bad release:
    ```
    Then repeat the smoke check. `repair` keeps `%ProgramData%\Husk` state (profiles, logs,
    sandboxes) intact while refusing an unsupported schema.
-5. If the release must be removed rather than downgraded, run `huskd.exe uninstall` (see
-   Destructive commands). The ProgramData store remains, so reinstalling a compatible release
-   restores profiles. Persistent WFP filters are removed on the next service startup
-   (`huskd start` or `repair`) which reconciles and clears the `HuskSandbox` provider; `uninstall`
-   alone does not clear them. To leave no filters behind, stop all sandboxes, start and stop the
-   service once to reconcile, then uninstall.
+5. If the release must be removed rather than downgraded, run the Start Menu **Uninstall Husk**
+   shortcut or Windows Settings and choose installation-only to keep profiles, or full removal to
+   delete sandboxes and VFS. For direct service maintenance, `huskd.exe uninstall` removes only the
+   SCM service; `huskd.exe purge` deletes every sandbox/VFS, AppContainer profile, dedicated
+   Windows user/profile, sandbox registry hive, WFP filter, and the `%ProgramData%\Husk` store.
+   The ProgramData store remains after installation-only or plain `uninstall`, so reinstalling a
+   compatible release restores profiles.
 
 Irreversible steps: deleting `%ProgramData%\Husk`, deleting a sandbox's files/hive, deleting a
 dedicated Windows user/profile, and losing `secrets.bin` (dedicated-user passwords cannot be
@@ -296,7 +302,8 @@ backup over deletion; deletion of sandbox data and Windows users cannot be undon
 | **Delete sandbox data → "Delete Windows user and profile"** (`delete_user: true`) | Includes `DeleteProfileW` for the dedicated user's Windows profile directory and `NetUserDel` for the local account, plus removes the stored DPAPI secret. | Logs/history and audit log. | Management authentication grant; checkbox is offered only for dedicated-user profiles. Irreversible. |
 | **`huskd.exe repair`** | Removes orphaned sandbox directories/AppContainer profiles not owned by a configured profile and clears stale WFP filters; backs up config/auth first. | Configured profiles and their sandbox data. | Elevated; valid `config.json` with supported schema. |
 | **`huskd.exe uninstall`** | Stops and deletes the `huskd` SCM service. Does not delete install files, `%ProgramData%\Husk`, AppContainer profiles, dedicated users, or persistent WFP filters. | Everything on disk and all OS identities. | Elevated. Run after terminating sandboxes. |
-| **Full purge (manual)** | After uninstall and with the service stopped, delete `%ProgramData%\Husk`; remove remaining AppContainer profiles/dedicated users through the UI before uninstall where possible, or with Windows administration tools afterward. | Nothing from Husk unless separately backed up. | Elevated; explicit owner decision. Irreversible. |
+| **`huskd.exe purge`** | Cleans every configured sandbox (revokes grants, deletes registry hives, package/VFS folders, AppContainer profiles, dedicated Windows users/profiles), removes remaining orphan sandbox storage, clears `HuskSandbox` WFP filters, and deletes `%ProgramData%\Husk`. | Installed program binaries, SCM service, Start Menu shortcuts, and Windows uninstall registration. | Elevated; run after stopping the service and terminating sandboxes. Irreversible. |
+| **Full purge (manual)** | After uninstall and with the service stopped, delete `%ProgramData%\Husk`; remove remaining AppContainer profiles/dedicated users through the UI before uninstall where possible, or with Windows administration tools afterward. Prefer the uninstaller's full-removal option or `huskd.exe purge`. | Nothing from Husk unless separately backed up. | Elevated; explicit owner decision. Irreversible. |
 
 `cleanup_required` is a fail-closed state: if reset/delete fails partway, the UI blocks launches
 until cleanup is retried successfully. `huskd repair` removes orphaned sandboxes from the store

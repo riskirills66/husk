@@ -15,6 +15,9 @@ use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
+use windows_sys::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoUninitialize,
@@ -35,25 +38,29 @@ use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
     PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+use windows_sys::Win32::UI::Controls::{
+    TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TD_WARNING_ICON, TDCBF_CANCEL_BUTTON,
+    TDF_ALLOW_DIALOG_CANCELLATION, TDF_USE_COMMAND_LINKS, TaskDialogIndirect,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MessageBoxW,
+    MB_DEFBUTTON1, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
+    MB_YESNO, MB_YESNOCANCEL, MessageBoxW,
 };
 use windows_sys::core::{GUID, PCWSTR, PWSTR};
 
 const SERVICE_NAME: &str = "huskd";
 const SETUP_EXE: &str = "HuskSetup.exe";
 const SHORTCUT_NAME: &str = "Husk Sandbox Launcher.lnk";
+const UNINSTALL_SHORTCUT_NAME: &str = "Uninstall Husk.lnk";
 const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Husk";
 const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_C000_000000000046);
 const IID_ISHELL_LINK_W: GUID = GUID::from_u128(0x000214F9_0000_0000_C000_000000000046);
 const IID_IPERSIST_FILE: GUID = GUID::from_u128(0x0000010B_0000_0000_C000_000000000046);
 const IDYES: i32 = 6;
-const MB_YESNO: u32 = 0x4;
-const MB_ICONQUESTION: u32 = 0x20;
+const IDNO: i32 = 7;
+const TASKDIALOG_KEEP_INSTALLATION: i32 = 101;
+const TASKDIALOG_REMOVE_ALL: i32 = 102;
 const SW_SHOWNORMAL: i32 = 1;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
@@ -70,19 +77,114 @@ enum InstallOutcome {
     UpdateStaged,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UninstallMode {
+    InstallationOnly,
+    AllData,
+}
+
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn message_box(text: &str, flags: u32) -> i32 {
+    message_box_titled(text, "Husk Setup", flags)
+}
+
+fn message_box_titled(text: &str, title: &str, flags: u32) -> i32 {
     // SAFETY: message and caption are live NUL-terminated UTF-16 buffers.
     unsafe {
         MessageBoxW(
             std::ptr::null_mut(),
             wide(text).as_ptr(),
-            wide("Husk Setup").as_ptr(),
+            wide(title).as_ptr(),
             flags,
         )
+    }
+}
+
+fn choose_uninstall_mode() -> Option<UninstallMode> {
+    match task_dialog_uninstall_mode() {
+        Ok(mode) => mode,
+        Err(()) => fallback_uninstall_mode(),
+    }
+}
+
+fn task_dialog_uninstall_mode() -> Result<Option<UninstallMode>, ()> {
+    let title = wide("Uninstall Husk Sandbox Launcher");
+    let main_instruction = wide("Choose what to remove");
+    let content = wide(
+        "Keeping sandbox data lets you reinstall later with your sandboxes and VFS intact. \
+         Removing all sandbox data is permanent.",
+    );
+    let keep_text = wide(
+        "Remove installation only\nKeep sandboxes, VFS data, settings, and dedicated Windows users.",
+    );
+    let remove_all_text = wide(
+        "Remove installation and all sandbox data\nPermanently delete every sandbox, VFS file, backup, log, saved setting, and dedicated Windows user.",
+    );
+    let buttons = [
+        TASKDIALOG_BUTTON {
+            nButtonID: TASKDIALOG_KEEP_INSTALLATION,
+            pszButtonText: keep_text.as_ptr(),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: TASKDIALOG_REMOVE_ALL,
+            pszButtonText: remove_all_text.as_ptr(),
+        },
+    ];
+    let config = TASKDIALOGCONFIG {
+        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_USE_COMMAND_LINKS,
+        dwCommonButtons: TDCBF_CANCEL_BUTTON,
+        pszWindowTitle: title.as_ptr(),
+        Anonymous1: windows_sys::Win32::UI::Controls::TASKDIALOGCONFIG_0 {
+            pszMainIcon: TD_WARNING_ICON,
+        },
+        pszMainInstruction: main_instruction.as_ptr(),
+        pszContent: content.as_ptr(),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: TASKDIALOG_KEEP_INSTALLATION,
+        ..Default::default()
+    };
+    let mut selected = 0i32;
+    // SAFETY: all referenced strings and button structs live across the call; no callback is set.
+    let result = unsafe {
+        TaskDialogIndirect(
+            &config,
+            &mut selected,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if result < 0 {
+        return Err(());
+    }
+    Ok(uninstall_mode_from_selection(selected))
+}
+
+fn uninstall_mode_from_selection(selected: i32) -> Option<UninstallMode> {
+    match selected {
+        TASKDIALOG_KEEP_INSTALLATION => Some(UninstallMode::InstallationOnly),
+        TASKDIALOG_REMOVE_ALL => Some(UninstallMode::AllData),
+        _ => None,
+    }
+}
+
+fn fallback_uninstall_mode() -> Option<UninstallMode> {
+    let selection = message_box_titled(
+        "Choose how to uninstall Husk Sandbox Launcher:\n\n\
+         Yes - Remove the installation only. Keep sandboxes, VFS data, settings, and dedicated Windows users in C:\\ProgramData\\Husk.\n\n\
+         No - Remove the installation and permanently delete all sandboxes, VFS data, backups, logs, saved settings, and dedicated Windows users.\n\n\
+         Cancel - Keep Husk installed.",
+        "Uninstall Husk Sandbox Launcher",
+        MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1,
+    );
+    match selection {
+        IDYES => Some(UninstallMode::InstallationOnly),
+        IDNO => Some(UninstallMode::AllData),
+        _ => None,
     }
 }
 
@@ -99,21 +201,27 @@ fn main() {
         return;
     }
     if args.iter().any(|arg| arg == "--uninstall") {
-        if message_box(
-            "Uninstall Husk Sandbox Launcher?\n\nThis stops and removes the Husk service, its program files, and the Start Menu shortcut.\n\nSandbox data in C:\\ProgramData\\Husk is kept.",
-            MB_YESNO | MB_ICONQUESTION,
-        ) != IDYES
-        {
+        let Some(mode) = choose_uninstall_mode() else {
             return;
-        }
-        if let Err(error) = uninstall_inner() {
-            message_box(
+        };
+        if let Err(error) = uninstall_inner(mode) {
+            message_box_titled(
                 &format!("Uninstall failed.\n\n{error}"),
+                "Uninstall Husk Sandbox Launcher",
                 MB_OK | MB_ICONERROR,
             );
         } else {
-            message_box(
-                "Husk Sandbox Launcher was uninstalled.\n\nSandbox data in C:\\ProgramData\\Husk was kept.",
+            let summary = match mode {
+                UninstallMode::InstallationOnly => {
+                    "Husk Sandbox Launcher was uninstalled.\n\nSandbox data in C:\\ProgramData\\Husk was kept."
+                }
+                UninstallMode::AllData => {
+                    "Husk Sandbox Launcher was uninstalled.\n\nAll sandboxes, VFS data, settings, and dedicated Windows users were deleted."
+                }
+            };
+            message_box_titled(
+                summary,
+                "Uninstall Husk Sandbox Launcher",
                 MB_OK | MB_ICONINFORMATION,
             );
         }
@@ -136,7 +244,7 @@ fn main() {
         return;
     }
     if message_box(
-        "Install Husk Sandbox Launcher for all users?\n\nThis installs the Husk background service, the sandbox launcher, and a Start Menu shortcut named \"Husk Sandbox Launcher\".",
+        "Install Husk Sandbox Launcher for all users?\n\nThis installs the Husk background service, the sandbox launcher, and Start Menu shortcuts for launching and uninstalling.",
         MB_YESNO | MB_ICONQUESTION,
     ) != IDYES
     {
@@ -248,16 +356,29 @@ fn install_dir() -> PathBuf {
     program_files().join("Husk")
 }
 
-fn start_menu_shortcut() -> PathBuf {
-    let program_data = env::var_os("ProgramData")
+fn program_data_root() -> PathBuf {
+    env::var_os("ProgramData")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    program_data
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("Husk")
+}
+
+fn start_menu_programs() -> PathBuf {
+    env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
         .join("Microsoft")
         .join("Windows")
         .join("Start Menu")
         .join("Programs")
-        .join(SHORTCUT_NAME)
+}
+
+fn start_menu_shortcut() -> PathBuf {
+    start_menu_programs().join(SHORTCUT_NAME)
+}
+
+fn uninstall_start_menu_shortcut() -> PathBuf {
+    start_menu_programs().join(UNINSTALL_SHORTCUT_NAME)
 }
 
 fn install_inner() -> Result<InstallOutcome, String> {
@@ -270,7 +391,7 @@ fn install_inner() -> Result<InstallOutcome, String> {
         .unwrap_or(false);
     if service_running {
         stage_update(&dir, &exe)?;
-        create_start_menu_shortcut(&dir)?;
+        create_start_menu_shortcuts(&dir)?;
         write_uninstall_registry(&dir)?;
         spawn_update_helper(&dir, &owner_sid)?;
         return Ok(InstallOutcome::UpdateStaged);
@@ -294,7 +415,7 @@ fn install_inner() -> Result<InstallOutcome, String> {
     if !wait_service_running(Duration::from_secs(15)) {
         return Err("the Husk service did not reach the running state".into());
     }
-    create_start_menu_shortcut(&dir)?;
+    create_start_menu_shortcuts(&dir)?;
     write_uninstall_registry(&dir)?;
     Ok(InstallOutcome::Installed)
 }
@@ -339,8 +460,7 @@ fn spawn_update_helper(dir: &Path, owner_sid: &str) -> Result<(), String> {
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     let helper = env::temp_dir().join(format!("HuskUpdate-{}-{nanos}.exe", std::process::id()));
-    fs::copy(&staged, &helper)
-        .map_err(|error| format!("cannot create update helper: {error}"))?;
+    fs::copy(&staged, &helper).map_err(|error| format!("cannot create update helper: {error}"))?;
     Command::new(&helper)
         .arg("--apply-update")
         .arg(dir)
@@ -368,7 +488,10 @@ fn update_is_idle() -> bool {
     let program_data = env::var_os("ProgramData")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    let path = program_data.join("Husk").join("state").join("instances.json");
+    let path = program_data
+        .join("Husk")
+        .join("state")
+        .join("instances.json");
     match fs::read_to_string(&path) {
         Ok(content) => !instances_have_active(&content),
         Err(_) => true,
@@ -395,10 +518,7 @@ fn replace_installed_file(source: &Path, destination: &Path) -> Result<(), Strin
     if moved == 0 {
         let error = io::Error::last_os_error();
         let _ = fs::remove_file(&temp);
-        return Err(format!(
-            "cannot replace {}: {error}",
-            destination.display()
-        ));
+        return Err(format!("cannot replace {}: {error}", destination.display()));
     }
     Ok(())
 }
@@ -430,7 +550,7 @@ fn apply_staged_update(dir: &Path, owner_sid: &str) -> Result<(), String> {
     if !wait_service_running(Duration::from_secs(15)) {
         return Err("the updated Husk service did not reach the running state".into());
     }
-    create_start_menu_shortcut(dir)?;
+    create_start_menu_shortcuts(dir)?;
     write_uninstall_registry(dir)?;
     let _ = fs::remove_dir_all(&staging);
     Ok(())
@@ -447,22 +567,41 @@ fn schedule_self_delete() {
         .spawn();
 }
 
-fn uninstall_inner() -> Result<(), String> {
+fn uninstall_inner(mode: UninstallMode) -> Result<(), String> {
     let dir = install_dir();
     let huskd = dir.join("huskd.exe");
     if huskd.is_file() {
         let _ = run_hidden(&huskd, &["stop"]);
     }
-    let _ = wait_service_stopped(Duration::from_secs(10));
+    if !wait_service_stopped(Duration::from_secs(10)) {
+        return Err("the Husk service did not stop".into());
+    }
     terminate_processes_by_name(&["husk-session.exe", "husk.exe"]);
-    if huskd.is_file() {
-        let _ = run_hidden(&huskd, &["uninstall"]);
+    if mode == UninstallMode::AllData {
+        if huskd.is_file() {
+            run_hidden(&huskd, &["purge"])
+                .map_err(|error| format!("cannot delete sandbox data: {error}"))?;
+        } else {
+            let root = program_data_root();
+            if root.exists() {
+                fs::remove_dir_all(&root)
+                    .map_err(|error| format!("cannot delete {}: {error}", root.display()))?;
+            }
+        }
+    }
+    if service_state(SERVICE_NAME).is_some() {
+        if !huskd.is_file() {
+            return Err("huskd.exe is missing; cannot remove the Husk service".into());
+        }
+        run_hidden(&huskd, &["uninstall"])
+            .map_err(|error| format!("cannot remove the Husk service: {error}"))?;
     }
     let _ = wait_service_stopped(Duration::from_secs(10));
 
-    let shortcut = start_menu_shortcut();
-    if shortcut.is_file() {
-        let _ = fs::remove_file(&shortcut);
+    for shortcut in [start_menu_shortcut(), uninstall_start_menu_shortcut()] {
+        if shortcut.is_file() {
+            let _ = fs::remove_file(&shortcut);
+        }
     }
     let key = wide(UNINSTALL_KEY);
     // SAFETY: key path is a live NUL-terminated UTF-16 string.
@@ -774,19 +913,37 @@ fn interactive_owner_sid() -> Option<String> {
     current_user_sid()
 }
 
-fn create_start_menu_shortcut(dir: &Path) -> Result<(), String> {
-    let shortcut = start_menu_shortcut();
-    if let Some(parent) = shortcut.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("cannot create Start Menu folder: {error}"))?;
-    }
-    create_shortcut(&shortcut, &dir.join("husk.exe"), dir)
+fn create_start_menu_shortcuts(dir: &Path) -> Result<(), String> {
+    let programs = start_menu_programs();
+    fs::create_dir_all(&programs)
+        .map_err(|error| format!("cannot create Start Menu folder: {error}"))?;
+    create_shortcut(
+        &programs.join(SHORTCUT_NAME),
+        &dir.join("husk.exe"),
+        dir,
+        None,
+        "Launch applications in isolated sandboxes",
+    )?;
+    create_shortcut(
+        &programs.join(UNINSTALL_SHORTCUT_NAME),
+        &dir.join(SETUP_EXE),
+        dir,
+        Some("--uninstall"),
+        "Uninstall Husk Sandbox Launcher",
+    )
 }
 
-fn create_shortcut(shortcut: &Path, husk_exe: &Path, working_dir: &Path) -> Result<(), String> {
-    let husk_text = husk_exe.to_string_lossy().into_owned();
+fn create_shortcut(
+    shortcut: &Path,
+    target_exe: &Path,
+    working_dir: &Path,
+    arguments: Option<&str>,
+    description: &str,
+) -> Result<(), String> {
+    let target_text = target_exe.to_string_lossy().into_owned();
     let dir_text = working_dir.to_string_lossy().into_owned();
     let shortcut_text = shortcut.to_string_lossy().into_owned();
+    let arguments_wide = arguments.map(wide);
 
     // SAFETY: COM is initialized for this thread; all buffers are live UTF-16 strings.
     unsafe {
@@ -818,17 +975,23 @@ fn create_shortcut(shortcut: &Path, husk_exe: &Path, working_dir: &Path) -> Resu
 
         let set_description: SetTextFn = std::mem::transmute(*vtable.add(7));
         let set_working_directory: SetTextFn = std::mem::transmute(*vtable.add(9));
+        let set_arguments: SetTextFn = std::mem::transmute(*vtable.add(11));
         let set_icon_location: SetIconFn = std::mem::transmute(*vtable.add(17));
         let set_path: SetTextFn = std::mem::transmute(*vtable.add(20));
         let query_interface: QueryInterfaceFn = std::mem::transmute(*vtable.add(0));
         let release: ReleaseFn = std::mem::transmute(*vtable.add(2));
 
-        let description = wide("Launch applications in isolated sandboxes");
+        let description = wide(description);
+        let dir_wide = wide(&dir_text);
+        let target_wide = wide(&target_text);
         let mut error = None;
         if set_description(shell_link, description.as_ptr()) < 0
-            || set_working_directory(shell_link, wide(&dir_text).as_ptr()) < 0
-            || set_icon_location(shell_link, wide(&husk_text).as_ptr(), 0) < 0
-            || set_path(shell_link, wide(&husk_text).as_ptr()) < 0
+            || set_working_directory(shell_link, dir_wide.as_ptr()) < 0
+            || set_icon_location(shell_link, target_wide.as_ptr(), 0) < 0
+            || set_path(shell_link, target_wide.as_ptr()) < 0
+            || arguments_wide
+                .as_ref()
+                .is_some_and(|value| set_arguments(shell_link, value.as_ptr()) < 0)
         {
             error = Some("cannot set shortcut properties".to_string());
         }
@@ -955,6 +1118,8 @@ fn write_uninstall_registry(dir: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    const IDCANCEL: i32 = 2;
+
     #[test]
     fn creates_windows_shortcut() {
         let shortcut = env::temp_dir().join(format!(
@@ -966,17 +1131,35 @@ mod tests {
                 .as_nanos()
         ));
         let target = env::current_exe().unwrap();
-        create_shortcut(&shortcut, &target, &env::temp_dir()).unwrap();
+        create_shortcut(
+            &shortcut,
+            &target,
+            &env::temp_dir(),
+            Some("--uninstall"),
+            "Uninstall Husk Sandbox Launcher",
+        )
+        .unwrap();
         let bytes = fs::read(&shortcut).unwrap();
         assert!(bytes.len() > 16);
         let _ = fs::remove_file(&shortcut);
     }
 
     #[test]
+    fn uninstall_dialog_selection_maps_modes() {
+        assert_eq!(
+            uninstall_mode_from_selection(TASKDIALOG_KEEP_INSTALLATION),
+            Some(UninstallMode::InstallationOnly)
+        );
+        assert_eq!(
+            uninstall_mode_from_selection(TASKDIALOG_REMOVE_ALL),
+            Some(UninstallMode::AllData)
+        );
+        assert_eq!(uninstall_mode_from_selection(IDCANCEL), None);
+    }
+
+    #[test]
     fn update_idle_detection_checks_instance_states() {
-        assert!(instances_have_active(
-            r#"[{"record":{"state":"running"}}]"#
-        ));
+        assert!(instances_have_active(r#"[{"record":{"state":"running"}}]"#));
         assert!(instances_have_active(
             r#"[{ "record": { "state": "locked" } }]"#
         ));

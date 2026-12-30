@@ -18,6 +18,21 @@ pub const DOCS_PATH: &str = "/docs";
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 static NEXT_API_ID: AtomicU64 = AtomicU64::new(0x8000_0000_0000_0000);
+static API_REBIND: Mutex<Option<String>> = Mutex::new(None);
+
+/// Asks the running API listener to rebind to a new `IP:port` address.
+pub fn request_api_rebind(address: &str) {
+    if let Ok(mut pending) = API_REBIND.lock() {
+        *pending = Some(address.to_string());
+    }
+}
+
+fn take_pending_api_rebind() -> Option<String> {
+    API_REBIND
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.take())
+}
 
 #[derive(Debug, Clone)]
 struct HttpRequest {
@@ -1218,26 +1233,50 @@ fn serve_connection(mut stream: TcpStream, core: Arc<Mutex<ServiceCore>>) {
 }
 
 pub fn start_api_server(core: Arc<Mutex<ServiceCore>>) {
-    let bind_addr = core
+    let mut bind_addr = core
         .lock()
         .ok()
         .map(|guard| guard.config.api_bind.clone())
         .unwrap_or_else(|| API_BIND_ADDR.to_string());
-    let listener = match TcpListener::bind(&bind_addr) {
-        Ok(listener) => listener,
-        Err(error) => {
-            eprintln!("husk api: cannot bind {bind_addr}: {error}");
-            return;
-        }
-    };
     std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            match stream {
-                Ok(stream) => {
-                    let core = Arc::clone(&core);
-                    std::thread::spawn(move || serve_connection(stream, core));
+        loop {
+            let listener = match TcpListener::bind(&bind_addr) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    eprintln!("husk api: cannot bind {bind_addr}: {error}");
+                    std::thread::sleep(Duration::from_secs(1));
+                    if let Some(next) = take_pending_api_rebind() {
+                        bind_addr = next;
+                    }
+                    continue;
                 }
-                Err(error) => eprintln!("husk api: accept failed: {error}"),
+            };
+            if listener.set_nonblocking(true).is_err() {
+                eprintln!("husk api: cannot poll listener on {bind_addr}");
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let core = Arc::clone(&core);
+                        std::thread::spawn(move || serve_connection(stream, core));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        if let Some(next) = take_pending_api_rebind()
+                            && next != bind_addr
+                        {
+                            bind_addr = next;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(error) => {
+                        eprintln!("husk api: accept failed: {error}");
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
             }
         }
     });

@@ -178,9 +178,10 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
   assets load from unpkg when online). `/health` and the docs routes are unauthenticated; `/api/*`
   requires the sandbox administrator password as `Authorization: Bearer <password>` and shares the
   management rate limiter. `/api/rpc` accepts `{"method":..., "params":...}` for management methods.
-  `config.json` has `"api_bind": "127.0.0.1:8765"` by default. Set it to a specific LAN IP or
-  `0.0.0.0:8765` only on a trusted network/VPN or behind a TLS reverse proxy, because HTTP carries
-  the admin password/token. Restart `huskd` after changing `api_bind`.
+  In the launcher, **Sandbox → Remote / API settings...** edits the listener address
+  (`"api_bind"` in `%ProgramData%\Husk\config.json`, default `127.0.0.1:8765`) and applies it
+  immediately. Set a specific LAN IP or `0.0.0.0:8765` only on a trusted network/VPN or behind a
+  TLS reverse proxy, because HTTP carries the admin password/token.
 - **Per-container web remote viewer:** open
   `http://127.0.0.1:8765/remote/<application-id>` (or `http://<lan-ip>:8765/remote/<application-id>`
   after setting `api_bind`). Enter the sandbox administrator password; the page opens a WebSocket

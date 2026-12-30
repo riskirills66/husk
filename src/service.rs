@@ -922,6 +922,7 @@ impl ServiceCore {
                 self.handle_set_permitted_paths(connection_id, request, now_ms)
             }
             "set_network" => self.handle_set_network(connection_id, request, now_ms),
+            "set_api_bind" => self.handle_set_api_bind(connection_id, request, now_ms),
             "launch" => self.handle_launch(connection_id, request),
             "terminate" => self.handle_terminate(connection_id, request),
             "lock" => self.handle_lock(connection_id, request),
@@ -980,6 +981,7 @@ impl ServiceCore {
             json!({
                 "owner": self.owner_sid,
                 "has_password": self.store.auth_path().is_file(),
+                "api_bind": self.config.api_bind,
                 "profiles": self.config.profiles,
                 "instances": self.instances,
             }),
@@ -990,6 +992,7 @@ impl ServiceCore {
         Response::ok(
             request.id,
             json!({
+                "api_bind": self.config.api_bind,
                 "profiles": self.config.profiles,
                 "instances": self.instances,
             }),
@@ -2106,6 +2109,44 @@ impl ServiceCore {
             return Self::error_response(request.id, error);
         }
         Response::ok(request.id, json!({"profile": profile}))
+    }
+
+    fn handle_set_api_bind(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        let Some(raw) = request.params.get("api_bind").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "api_bind is required");
+        };
+        let address = raw.trim().to_string();
+        if address.parse::<std::net::SocketAddr>().is_err() {
+            return Response::error(
+                request.id,
+                ErrorCode::Invalid,
+                "API bind must be IP:port, for example 127.0.0.1:8765",
+            );
+        }
+        let previous = self.config.api_bind.clone();
+        if address != previous {
+            self.config.api_bind = address.clone();
+            if let Err(error) = self.config.validate() {
+                self.config.api_bind = previous;
+                return Response::error(request.id, ErrorCode::Invalid, error);
+            }
+            let event = AuditEvent::new(AuditEventKind::ProfileChange, self.actor(), "ok")
+                .detail("API bind address updated");
+            if let Err(error) = self.persist_config(event) {
+                self.config.api_bind = previous;
+                return Self::error_response(request.id, error);
+            }
+            crate::api::request_api_rebind(&address);
+        }
+        Response::ok(request.id, json!({"api_bind": address}))
     }
 
     fn handle_set_network(
@@ -5127,6 +5168,46 @@ mod tests {
             100,
         );
         assert_eq!(response.error.unwrap().code, ErrorCode::AuthRequired);
+    }
+
+    #[test]
+    fn set_api_bind_requires_grant_and_persists_valid_address() {
+        let temp = TempDir::new("api-bind");
+        let store = Store::new(&temp.0);
+        let mut core = ServiceCore::new(OWNER.to_string(), store.clone()).unwrap();
+        let now = 9_000_000u64;
+        let unauth = core.handle_request(
+            1,
+            &Request::new(1, "set_api_bind", json!({"api_bind": "0.0.0.0:8765"})),
+            now,
+        );
+        assert_eq!(unauth.error.unwrap().code, ErrorCode::AuthRequired);
+        let setup = Request::new(
+            2,
+            "setup_password",
+            json!({"password": "correct horse battery"}),
+        );
+        assert!(core.handle_request(1, &setup, now).ok);
+        let auth = Request::new(
+            3,
+            "authenticate",
+            json!({"password": "correct horse battery"}),
+        );
+        assert!(core.handle_request(1, &auth, now + 1).ok);
+        let invalid = core.handle_request(
+            1,
+            &Request::new(4, "set_api_bind", json!({"api_bind": "not-an-address"})),
+            now + 2,
+        );
+        assert_eq!(invalid.error.unwrap().code, ErrorCode::Invalid);
+        let updated = core.handle_request(
+            1,
+            &Request::new(5, "set_api_bind", json!({"api_bind": "127.0.0.1:9999"})),
+            now + 3,
+        );
+        assert!(updated.ok, "{:?}", updated.error);
+        assert_eq!(core.config.api_bind, "127.0.0.1:9999");
+        assert_eq!(store.load_config().unwrap().api_bind, "127.0.0.1:9999");
     }
 
     #[test]

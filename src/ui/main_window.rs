@@ -70,6 +70,7 @@ const IDC_LOCK: i32 = 123;
 const IDC_RETRY: i32 = 124;
 const IDC_BACKUP: i32 = 125;
 const IDC_RESTORE: i32 = 126;
+const IDC_SETTINGS: i32 = 127;
 
 const ACTIONS_COLUMN: i32 = 7;
 
@@ -105,10 +106,13 @@ const DESTRUCTIVE_CHECK: i32 = 50;
 const IDENTITY_DEDICATED: i32 = 60;
 const IDENTITY_SHARED: i32 = 61;
 
+const SETTINGS_BIND: i32 = 80;
+
 struct AppState {
     client: Option<UiClient>,
     owner: String,
     has_password: bool,
+    api_bind: String,
     profiles: Vec<Profile>,
     instances: Vec<Instance>,
     grant_expires_at: Option<u64>,
@@ -123,6 +127,7 @@ impl AppState {
             client: None,
             owner: String::new(),
             has_password: false,
+            api_bind: "127.0.0.1:8765".to_string(),
             profiles: Vec::new(),
             instances: Vec::new(),
             grant_expires_at: None,
@@ -286,11 +291,15 @@ fn create_main_controls(hwnd: HWND) {
         (MF_STRING, IDC_BACKUP, "&Backup sandbox..."),
         (MF_STRING, IDC_RESTORE, "Restore &backup..."),
     ]);
-    let sandbox = menu_popup(&[(
-        MF_STRING,
-        IDC_CHANGE_PASSWORD,
-        "Sandbox &administrator password...",
-    )]);
+    let sandbox = menu_popup(&[
+        (MF_STRING, IDC_SETTINGS, "&Remote / API settings..."),
+        (MF_SEPARATOR, 0, ""),
+        (
+            MF_STRING,
+            IDC_CHANGE_PASSWORD,
+            "Sandbox &administrator password...",
+        ),
+    ]);
     let menu = unsafe { CreateMenu() };
     if !menu.is_null() {
         let applications_wide = crate::wide("&Applications");
@@ -520,6 +529,10 @@ fn connect_and_load(hwnd: HWND, app: &mut AppState) {
     };
     app.owner = hello["owner"].as_str().unwrap_or_default().to_string();
     app.has_password = hello["has_password"].as_bool().unwrap_or(false);
+    app.api_bind = hello["api_bind"]
+        .as_str()
+        .unwrap_or("127.0.0.1:8765")
+        .to_string();
     app.profiles = serde_json::from_value(hello["profiles"].clone()).unwrap_or_default();
     app.instances = serde_json::from_value(hello["instances"].clone()).unwrap_or_default();
     app.loading = false;
@@ -544,6 +557,10 @@ fn reload(hwnd: HWND, app: &mut AppState) {
     };
     match client.request("list", json!({})) {
         Ok(value) => {
+            app.api_bind = value["api_bind"]
+                .as_str()
+                .unwrap_or("127.0.0.1:8765")
+                .to_string();
             app.profiles = serde_json::from_value(value["profiles"].clone()).unwrap_or_default();
             app.instances = serde_json::from_value(value["instances"].clone()).unwrap_or_default();
             app.error = None;
@@ -571,7 +588,16 @@ fn poll_service(hwnd: HWND, app: &mut AppState) {
                 serde_json::from_value(value["profiles"].clone()).unwrap_or_default();
             let instances: Vec<Instance> =
                 serde_json::from_value(value["instances"].clone()).unwrap_or_default();
-            if profiles != app.profiles || instances != app.instances || app.error.is_some() {
+            let api_bind = value["api_bind"]
+                .as_str()
+                .unwrap_or("127.0.0.1:8765")
+                .to_string();
+            if profiles != app.profiles
+                || instances != app.instances
+                || api_bind != app.api_bind
+                || app.error.is_some()
+            {
+                app.api_bind = api_bind;
                 app.profiles = profiles;
                 app.instances = instances;
                 app.error = None;
@@ -778,6 +804,7 @@ fn update_selection_details(hwnd: HWND, app: &AppState) {
     let isolated = selected.as_ref().map(Profile::is_isolated).unwrap_or(false);
     let enabled = [
         (IDC_ADD, connected),
+        (IDC_SETTINGS, connected),
         (IDC_CHANGE_PASSWORD, connected),
         (IDC_LAUNCH, connected && selected.is_some()),
         (IDC_TERMINATE, connected && selected.is_some() && active),
@@ -1416,6 +1443,38 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
                 let client_ptr: *mut UiClient = client;
                 if run_identity_dialog(hwnd, client_ptr, &profile).is_some() {
                     reload(hwnd, app);
+                }
+            }
+        }
+        IDC_SETTINGS => {
+            if !app.has_password {
+                message_box(
+                    hwnd,
+                    "Set the sandbox administrator password first.",
+                    "Husk",
+                    MB_OK,
+                );
+                return;
+            }
+            if !ensure_admin_grant(hwnd, app) {
+                return;
+            }
+            if let Some(client) = app.client.as_mut() {
+                let client_ptr: *mut UiClient = client;
+                if let Some(value) = run_settings_dialog(hwnd, client_ptr, &app.api_bind) {
+                    app.api_bind = value["api_bind"]
+                        .as_str()
+                        .unwrap_or(&app.api_bind)
+                        .to_string();
+                    message_box(
+                        hwnd,
+                        &format!(
+                            "API listener address is now {}.\n\nThe remote viewer is available at /remote/<application-id> on that address. Use a LAN IP or 0.0.0.0 only on a trusted network/VPN.",
+                            app.api_bind
+                        ),
+                        "Husk",
+                        MB_OK | MB_ICONINFORMATION,
+                    );
                 }
             }
         }
@@ -2075,6 +2134,134 @@ fn pick_save_file(parent: HWND, title: &str, filter: &str, default_name: &str) -
     }
     let end = buffer.iter().position(|unit| *unit == 0).unwrap_or(0);
     Some(String::from_utf16_lossy(&buffer[..end]))
+}
+
+// ---------- Remote / API settings dialog ----------
+
+struct SettingsDialogState {
+    client: *mut UiClient,
+    result: Option<Value>,
+}
+
+const SETTINGS_CLASS: &str = "HuskSettingsDialog";
+
+fn run_settings_dialog(parent: HWND, client: *mut UiClient, current: &str) -> Option<Value> {
+    register_dialog_class(SETTINGS_CLASS, settings_wndproc).ok()?;
+    let s = |value: i32| win::dpi_scale(parent, value);
+    let hwnd = create_dialog(
+        parent,
+        SETTINGS_CLASS,
+        "Remote / API settings",
+        s(560),
+        s(260),
+        0,
+    )
+    .ok()?;
+    label(
+        hwnd,
+        "API listener address (IP:port)",
+        s(16),
+        s(14),
+        s(520),
+        s(20),
+    );
+    edit(
+        hwnd,
+        SETTINGS_BIND,
+        s(16),
+        s(38),
+        s(520),
+        s(24),
+        false,
+        false,
+    );
+    win::set_text(win::hwnd_from_id(hwnd, SETTINGS_BIND), current);
+    label(
+        hwnd,
+        "Default: 127.0.0.1:8765 (this machine only). Use 0.0.0.0:8765 or a LAN IP to open the per-container remote viewer from another device. HTTP carries the admin password/token: use only a trusted LAN/VPN or TLS reverse proxy. Changes apply immediately.",
+        s(16),
+        s(74),
+        s(520),
+        s(70),
+    );
+    label_id(hwnd, "", DLG_ERROR, s(16), s(148), s(520), s(44));
+    button(hwnd, "Save", DLG_OK, s(340), s(212), s(90), s(28), true);
+    button(
+        hwnd,
+        "Cancel",
+        DLG_CANCEL,
+        s(444),
+        s(212),
+        s(90),
+        s(28),
+        false,
+    );
+    let state = Box::into_raw(Box::new(SettingsDialogState {
+        client,
+        result: None,
+    }));
+    win::set_user_data(hwnd, state as isize);
+    win::modal_loop(hwnd, parent);
+    let state = unsafe { Box::from_raw(state) };
+    state.result
+}
+
+unsafe extern "system" fn settings_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let pointer = win::user_data(hwnd) as *mut SettingsDialogState;
+    if pointer.is_null() {
+        return win::default_proc(hwnd, msg, wparam, lparam);
+    }
+    match msg {
+        WM_COMMAND => {
+            let id = win::lo_word(wparam) as i32;
+            if win::hi_word(wparam) == BN_CLICKED {
+                match id {
+                    DLG_OK => {
+                        let state = unsafe { &mut *pointer };
+                        let api_bind = win::get_text(win::hwnd_from_id(hwnd, SETTINGS_BIND));
+                        match unsafe {
+                            client_request(
+                                state.client,
+                                "set_api_bind",
+                                json!({"api_bind": api_bind}),
+                            )
+                        } {
+                            Ok(value) => {
+                                state.result = Some(value);
+                                // SAFETY: closing the dialog ends its modal loop.
+                                unsafe {
+                                    win::close_modal(hwnd);
+                                }
+                            }
+                            Err(message) => show_dialog_error(hwnd, DLG_ERROR, &message),
+                        }
+                    }
+                    DLG_CANCEL => {
+                        // SAFETY: closing the dialog ends its modal loop.
+                        unsafe {
+                            win::close_modal(hwnd);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            // SAFETY: closing the dialog ends its modal loop.
+            unsafe {
+                win::close_modal(hwnd);
+            }
+            0
+        }
+        WM_CTLCOLORSTATIC => win::static_color_proc(hwnd, msg, wparam, lparam),
+        _ => win::default_proc(hwnd, msg, wparam, lparam),
+    }
 }
 
 // ---------- Password dialog ----------

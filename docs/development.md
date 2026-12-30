@@ -23,7 +23,8 @@ which one to load. Facts that can go stale carry the date they were recorded.
 ## Toolchain
 
 - **Rust:** `cargo build`, `cargo test`, `cargo fmt`, `cargo clippy --all-targets -- -D warnings`
-  (rustc/cargo on PATH). Edition 2024 requires a current stable toolchain.
+  (rustc/cargo on PATH). Edition 2024 requires a current stable toolchain. Run
+  `rustup target add i686-pc-windows-msvc` to build and gate the 32-bit shim.
 - **Bun:** 1.4+ for the loop scripts only; `bun run <script>` from `package.json`.
 - **Windows:** bun does not resolve MSYS `/c/...` paths — pass `C:/...`/`E:/...` or `cd` first.
 - **Tests:** unit tests live beside the code in `#[cfg(test)]` modules and stay deterministic and

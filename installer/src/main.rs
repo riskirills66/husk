@@ -64,11 +64,12 @@ const TASKDIALOG_REMOVE_ALL: i32 = 102;
 const SW_SHOWNORMAL: i32 = 1;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
-const INSTALL_FILES: [&str; 4] = [
+const INSTALL_FILES: [&str; 5] = [
     "husk.exe",
     "huskd.exe",
     "husk-session.exe",
     "husk_registry.dll",
+    "husk_registry_x86.dll",
 ];
 const UPDATE_STAGING_DIR: &str = ".husk-update";
 
@@ -328,7 +329,7 @@ fn relaunch_elevated(args: &[String]) -> bool {
     result as usize > 32
 }
 
-fn embedded_files() -> [(&'static str, &'static [u8]); 4] {
+fn embedded_files() -> [(&'static str, &'static [u8]); 5] {
     [
         ("husk.exe", include_bytes!("../../target/release/husk.exe")),
         (
@@ -342,6 +343,10 @@ fn embedded_files() -> [(&'static str, &'static [u8]); 4] {
         (
             "husk_registry.dll",
             include_bytes!("../../target/release/husk_registry.dll"),
+        ),
+        (
+            "husk_registry_x86.dll",
+            include_bytes!("../../target/i686-pc-windows-msvc/release/husk_registry.dll"),
         ),
     ]
 }
@@ -621,6 +626,7 @@ fn uninstall_inner(mode: UninstallMode) -> Result<(), String> {
         "huskd.exe",
         "husk-session.exe",
         "husk_registry.dll",
+        "husk_registry_x86.dll",
         SETUP_EXE,
     ] {
         let path = dir.join(name);

@@ -11,6 +11,7 @@ cargo fmt --check
 
 step "clippy"
 cargo clippy --all-targets -- -D warnings
+cargo clippy -p husk-registry --target i686-pc-windows-msvc --all-targets -- -D warnings
 
 step "rust tests"
 cargo test

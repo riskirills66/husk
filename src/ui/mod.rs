@@ -562,10 +562,11 @@ pub fn default_store() -> Store {
 #[cfg(windows)]
 pub(crate) mod win {
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
         DEFAULT_GUI_FONT, DEFAULT_PITCH, EnumFontFamiliesExW, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD,
@@ -576,15 +577,20 @@ pub(crate) mod win {
         GetModuleHandleW, GetProcAddress, LoadLibraryW,
     };
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows_sys::Win32::UI::Controls::EM_SETMARGINS;
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        EnableWindow, IsWindowEnabled, SetActiveWindow,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GW_CHILD, GW_HWNDNEXT,
-        GW_OWNER, GWLP_USERDATA, GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW, GetWindow,
-        GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IDC_ARROW,
-        IsDialogMessageW, IsIconic, IsWindow, LoadCursorW, MSG, MoveWindow, RegisterClassExW,
-        SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW,
-        ShowWindow, TranslateMessage, WM_CTLCOLORSTATIC, WM_SETFONT, WNDCLASSEXW, WNDPROC,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EC_LEFTMARGIN,
+        EC_RIGHTMARGIN, GW_CHILD, GW_HWNDNEXT, GW_OWNER, GWLP_USERDATA, GetClientRect,
+        GetDlgCtrlID, GetDlgItem, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
+        GetWindowTextLengthW, GetWindowTextW, IDC_ARROW, IsDialogMessageW, IsIconic, IsWindow,
+        LoadCursorW, MSG, MoveWindow, RegisterClassExW, SW_RESTORE, SW_SHOW, SendMessageW,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
+        WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSCROLLBAR,
+        WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WNDPROC,
     };
 
     pub const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
@@ -593,7 +599,6 @@ pub(crate) mod win {
 
     pub const THEME_BG: COLORREF = rgb(243, 244, 246);
     pub const THEME_SURFACE: COLORREF = rgb(255, 255, 255);
-    pub const THEME_SURFACE_MUTED: COLORREF = rgb(249, 250, 251);
     pub const THEME_BORDER: COLORREF = rgb(209, 213, 219);
     pub const THEME_LINE: COLORREF = rgb(229, 231, 235);
     pub const THEME_TEXT: COLORREF = rgb(17, 24, 39);
@@ -606,23 +611,23 @@ pub(crate) mod win {
     pub const THEME_DANGER_BORDER: COLORREF = rgb(252, 165, 165);
     pub const THEME_WARNING: COLORREF = rgb(180, 83, 9);
     pub const THEME_SUCCESS: COLORREF = rgb(22, 101, 52);
-    pub const THEME_DISABLED_TEXT: COLORREF = rgb(75, 85, 99);
-    pub const THEME_DISABLED_BG: COLORREF = rgb(229, 231, 235);
+    pub const THEME_DISABLED_TEXT: COLORREF = rgb(148, 163, 184);
+    pub const THEME_DISABLED_BG: COLORREF = rgb(237, 239, 242);
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum FontRole {
         Body = 0,
         Strong = 1,
-        Title = 2,
-        Small = 3,
+        Small = 2,
+        Mono = 3,
     }
 
     impl FontRole {
         fn from_u8(value: u8) -> Self {
             match value {
                 1 => Self::Strong,
-                2 => Self::Title,
-                3 => Self::Small,
+                2 => Self::Small,
+                3 => Self::Mono,
                 _ => Self::Body,
             }
         }
@@ -631,8 +636,7 @@ pub(crate) mod win {
             match self {
                 Self::Body => (FW_NORMAL, 12),
                 Self::Strong => (FW_SEMIBOLD, 12),
-                Self::Title => (FW_SEMIBOLD, 17),
-                Self::Small => (FW_NORMAL, 11),
+                Self::Small | Self::Mono => (FW_NORMAL, 11),
             }
         }
     }
@@ -641,6 +645,9 @@ pub(crate) mod win {
     static FONT_CACHE: OnceLock<Mutex<HashMap<(u32, u8), isize>>> = OnceLock::new();
     static FONT_ROLES: OnceLock<Mutex<HashMap<isize, u8>>> = OnceLock::new();
     static WINDOWS_BUILD: OnceLock<u32> = OnceLock::new();
+    static LABEL_COLORS: OnceLock<Mutex<HashMap<isize, COLORREF>>> = OnceLock::new();
+    static DIALOG_FOOTERS: OnceLock<Mutex<HashMap<isize, i32>>> = OnceLock::new();
+    static FOCUSED_INPUT: AtomicIsize = AtomicIsize::new(0);
 
     pub fn solid_brush(color: COLORREF) -> isize {
         let cache = BRUSH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -701,10 +708,13 @@ pub(crate) mod win {
     fn create_ui_font(dpi: u32, role: FontRole) -> isize {
         let (weight, pixel_height) = role.spec();
         let height = -((pixel_height * dpi as i32 + 48) / 96).max(1);
-        let face = ["Segoe UI", "Tahoma", "MS Shell Dlg"]
-            .into_iter()
-            .find(|face| font_face_exists(face))
-            .unwrap_or("MS Shell Dlg");
+        let face = match role {
+            FontRole::Mono => ["Consolas", "Courier New", "MS Shell Dlg"],
+            _ => ["Segoe UI", "Tahoma", "MS Shell Dlg"],
+        }
+        .into_iter()
+        .find(|face| font_face_exists(face))
+        .unwrap_or("MS Shell Dlg");
         let face_wide = crate::wide(face);
         // SAFETY: face_wide is NUL-terminated for the duration of the call.
         let font = unsafe {
@@ -962,7 +972,11 @@ pub(crate) mod win {
         unsafe { GetModuleHandleW(std::ptr::null()) }
     }
 
-    pub fn register_class(name: &str, proc: WNDPROC) -> Result<(), String> {
+    fn register_class_with_background(
+        name: &str,
+        proc: WNDPROC,
+        background: COLORREF,
+    ) -> Result<(), String> {
         let wide_name = crate::wide(name);
         // SAFETY: resource id 1 is the embedded application icon; module_handle is this exe.
         let icon = unsafe {
@@ -981,7 +995,7 @@ pub(crate) mod win {
             hInstance: module_handle(),
             hIcon: icon,
             hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) },
-            hbrBackground: solid_brush(THEME_BG) as _,
+            hbrBackground: solid_brush(background) as _,
             lpszMenuName: std::ptr::null(),
             lpszClassName: wide_name.as_ptr(),
             hIconSm: icon,
@@ -995,6 +1009,15 @@ pub(crate) mod win {
             }
         }
         Ok(())
+    }
+
+    pub fn register_class(name: &str, proc: WNDPROC) -> Result<(), String> {
+        register_class_with_background(name, proc, THEME_BG)
+    }
+
+    /// Registers a modal dialog window class on the clean white dialog surface.
+    pub fn register_dialog_class(name: &str, proc: WNDPROC) -> Result<(), String> {
+        register_class_with_background(name, proc, THEME_SURFACE)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1045,9 +1068,21 @@ pub(crate) mod win {
             // SAFETY: lparam is the STATIC control being colored; wparam is its HDC.
             let control = lparam as HWND;
             let id = unsafe { GetDlgCtrlID(control) };
+            // SAFETY: control is the STATIC control being colored.
+            let enabled = unsafe { IsWindowEnabled(control) } != 0;
             let (background, foreground) = match id {
-                // Main window details panel (103), disclaimer (102), and status (101).
-                103 => (THEME_SURFACE, THEME_TEXT),
+                // Main window details values (130..=137), labels (140..=147), toolbar action
+                // labels (150..=156), disclaimer (102), and status (101).
+                130..=137 => (THEME_SURFACE, THEME_TEXT),
+                140..=147 => (THEME_SURFACE, THEME_MUTED),
+                150..=156 => (
+                    THEME_BG,
+                    if enabled {
+                        THEME_TEXT
+                    } else {
+                        THEME_DISABLED_TEXT
+                    },
+                ),
                 102 => (THEME_BG, THEME_MUTED),
                 101 => (THEME_BG, THEME_TEXT),
                 // Dialog error/warning labels.
@@ -1064,6 +1099,222 @@ pub(crate) mod win {
             return solid_brush(background) as LRESULT;
         }
         default_proc(hwnd, msg, wparam, lparam)
+    }
+
+    pub fn set_label_color(hwnd: HWND, color: COLORREF) {
+        if hwnd.is_null() {
+            return;
+        }
+        let colors = LABEL_COLORS.get_or_init(|| Mutex::new(HashMap::new()));
+        colors
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(hwnd as isize, color);
+    }
+
+    fn label_color(hwnd: HWND) -> Option<COLORREF> {
+        let colors = LABEL_COLORS.get_or_init(|| Mutex::new(HashMap::new()));
+        colors
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&(hwnd as isize))
+            .copied()
+    }
+
+    pub fn set_dialog_footer(hwnd: HWND, y: i32) {
+        let footers = DIALOG_FOOTERS.get_or_init(|| Mutex::new(HashMap::new()));
+        footers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(hwnd as isize, y);
+    }
+
+    fn dialog_footer(hwnd: HWND) -> Option<i32> {
+        let footers = DIALOG_FOOTERS.get_or_init(|| Mutex::new(HashMap::new()));
+        footers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&(hwnd as isize))
+            .copied()
+    }
+
+    /// Shared WM_CTLCOLOR* / paint handling for every modal dialog. Returns `Some` when the
+    /// message was consumed by the theme and `None` when the dialog procedure should keep going.
+    pub fn dialog_theme_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        match msg {
+            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT
+            | WM_CTLCOLORLISTBOX | WM_CTLCOLORSCROLLBAR => {
+                Some(dialog_ctlcolor_proc(msg, wparam, lparam))
+            }
+            WM_ERASEBKGND => Some(1),
+            WM_PAINT => {
+                // SAFETY: BeginPaint/EndPaint bracket a live PAINTSTRUCT for hwnd.
+                unsafe {
+                    let mut paint: PAINTSTRUCT = std::mem::zeroed();
+                    let hdc = BeginPaint(hwnd, &mut paint);
+                    if !hdc.is_null() {
+                        FillRect(hdc, &paint.rcPaint, solid_brush(THEME_SURFACE) as _);
+                        if let Some(top) = dialog_footer(hwnd) {
+                            let mut client = RECT::default();
+                            GetClientRect(hwnd, &mut client);
+                            let margin = dpi_scale(hwnd, 16);
+                            let line = RECT {
+                                left: margin.min(client.right),
+                                top,
+                                right: (client.right - margin).max(margin),
+                                bottom: top + 1,
+                            };
+                            FillRect(hdc, &line, solid_brush(THEME_LINE) as _);
+                        }
+                        EndPaint(hwnd, &paint);
+                    }
+                }
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+
+    fn dialog_ctlcolor_proc(msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        let hdc = wparam as HDC;
+        match msg {
+            WM_CTLCOLORDLG => {
+                // SAFETY: wparam is the dialog HDC supplied by the system.
+                unsafe {
+                    SetBkMode(hdc, TRANSPARENT as i32);
+                }
+                solid_brush(THEME_SURFACE) as LRESULT
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                let control = lparam as HWND;
+                // SAFETY: control is the live EDIT/COMBO/LISTBOX control being colored.
+                let enabled = unsafe { IsWindowEnabled(control) } != 0;
+                // SAFETY: wparam is a valid HDC supplied by WM_CTLCOLOR*.
+                unsafe {
+                    SetBkMode(hdc, OPAQUE as i32);
+                    SetBkColor(hdc, THEME_SURFACE);
+                    SetTextColor(
+                        hdc,
+                        if enabled {
+                            THEME_TEXT
+                        } else {
+                            THEME_DISABLED_TEXT
+                        },
+                    );
+                }
+                solid_brush(THEME_SURFACE) as LRESULT
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                let control = lparam as HWND;
+                // SAFETY: control is the live STATIC/BUTTON control being colored.
+                let enabled = unsafe { IsWindowEnabled(control) } != 0;
+                let foreground = if !enabled {
+                    THEME_DISABLED_TEXT
+                } else if let Some(color) = label_color(control) {
+                    color
+                } else {
+                    // SAFETY: control is live; fall back to ID-based error/warning colors.
+                    match unsafe { GetDlgCtrlID(control) } {
+                        3 | 39 => THEME_DANGER,
+                        38 => THEME_WARNING,
+                        _ => THEME_TEXT,
+                    }
+                };
+                // SAFETY: wparam is a valid HDC supplied by WM_CTLCOLOR*.
+                unsafe {
+                    SetBkMode(hdc, TRANSPARENT as i32);
+                    SetTextColor(hdc, foreground);
+                }
+                solid_brush(THEME_SURFACE) as LRESULT
+            }
+            _ => {
+                // SAFETY: wparam is a valid HDC supplied by WM_CTLCOLORSCROLLBAR.
+                unsafe {
+                    SetBkMode(hdc, TRANSPARENT as i32);
+                }
+                solid_brush(THEME_SURFACE) as LRESULT
+            }
+        }
+    }
+
+    pub fn fix_input_margins(hwnd: HWND) {
+        let margin = dpi_scale(hwnd, 6) as usize;
+        let lparam = (margin << 16) | margin;
+        // SAFETY: hwnd is a live EDIT control; EM_SETMARGINS only updates edit margins.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                EM_SETMARGINS,
+                (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize,
+                lparam as isize,
+            );
+        }
+    }
+
+    pub fn set_input_focus(hwnd: HWND, focused: bool) {
+        if focused {
+            FOCUSED_INPUT.store(hwnd as isize, Ordering::SeqCst);
+        } else if FOCUSED_INPUT.load(Ordering::SeqCst) == hwnd as isize {
+            FOCUSED_INPUT.store(0, Ordering::SeqCst);
+        }
+    }
+
+    pub fn redraw_input_frame(hwnd: HWND) {
+        // SAFETY: hwnd is a live input control; RDW_FRAME triggers WM_NCPAINT.
+        unsafe {
+            RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW,
+            );
+        }
+    }
+
+    pub fn paint_input_border(hwnd: HWND) {
+        let mut rect = RECT::default();
+        // SAFETY: hwnd is live and rect is a valid out pointer.
+        unsafe {
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                return;
+            }
+        }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        // SAFETY: GetWindowDC returns a DC covering the non-client frame of this window.
+        let hdc = unsafe { GetWindowDC(hwnd) };
+        if hdc.is_null() {
+            return;
+        }
+        // SAFETY: hwnd is live; window DC and brush cache are process-owned.
+        let color = unsafe {
+            if IsWindowEnabled(hwnd) == 0 {
+                THEME_LINE
+            } else if FOCUSED_INPUT.load(Ordering::SeqCst) == hwnd as isize {
+                THEME_ACCENT
+            } else {
+                THEME_BORDER
+            }
+        };
+        let frame = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        // SAFETY: hdc is live and frame spans the window; FrameRect only draws the 1px frame.
+        unsafe {
+            FrameRect(hdc, &frame, solid_brush(color) as _);
+            ReleaseDC(hwnd, hdc);
+        }
     }
 
     pub fn user_data(hwnd: HWND) -> isize {

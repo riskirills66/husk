@@ -180,17 +180,32 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   `OVERLAPPED` on read/write/connect while reader and writer threads share one pipe; keep
   `overlapped_pipe_allows_concurrent_read_and_write` green.
 
-- **Decision — The main window uses a native Alt-accessible menu bar with a Revo-style action
-  toolbar and selection details panel** (`src/ui/main_window.rs`). The application list has
-  Publisher, Executable, Isolation, Identity, Network, State, and Actions columns; a compact toolbar
-  exposes Add, Launch, Terminate, Explorer++ VFS, Backup, Restore, and Remove; the bottom details
-  pane summarizes the selected app's executable, identity, network policy, AppLock, paths, runtime
-  DLLs, sandbox ID, and state. **Applications** and **Sandbox** menus plus the context menu remain
-  and use the same command IDs and enable/disable rules. **Why — the previous grid consumed too
-  much space, while the list alone hid operational context and actions; the toolbar/details layout
-  matches Revo Uninstaller's list-plus-actions workflow and stays keyboard-accessible. **Trap —
-  Keep every toolbar/menu/context command backed by the same gated service call and keep the retry
-  path; do not reintroduce a parallel grid of unrelated controls.
+- **Decision — The main window uses a native Alt-accessible menu bar with a compact command bar
+  and a two-column summary strip** (`src/ui/main_window.rs`). Default window is 680×450 at 100% DPI
+  (min 640×400, resizable, DPI-scaled); the application list has Name, App ID, Executable,
+  Mode, Identity, Net, State, and Menu columns with the Executable column absorbing width and
+  ellipsis truncation; one compact command strip (32px icon buttons over 26px two-line-capable
+  labels, 4px gaps) groups Launch/Terminate | Add/Backup/Restore/Remove | More; the 72px
+  two-column details strip summarizes name, state, isolation/identity, network/AppLock, executable,
+  paths/DLLs, sandbox ID, and URL. Explorer++ VFS and Copy VNC URL live in the More overflow menu
+  and the row context menu. Icons are GDI+ vector paths loaded dynamically through gdiplus.dll
+  (no Direct2D SVG, no runtime SVG parser) with tooltips on hover and tooltip buffer ownership kept
+  in `AppState`. **Applications** and **Sandbox** menus
+  plus the context menu remain and use the same command IDs and enable/disable rules. **Why — the
+  previous tall margins and details pane wasted most of the default window, while the list alone
+  hid operational context and actions. **Trap — Keep every toolbar/menu/context command backed by
+  the same gated service call and keep the retry path; do not reintroduce a parallel grid of
+  unrelated controls.
+- **Decision — All custom dialogs share one theme path** (`src/ui/mod.rs` `dialog_theme_proc`,
+  `src/ui/main_window.rs` `apply_modern_dialog_theme`). Every modal dialog class registers with
+  the white dialog surface, handles `WM_CTLCOLOR*`/`WM_PAINT`/`WM_ERASEBKGND` centrally, strips
+  `WS_EX_CLIENTEDGE`, paints a flat 1px input border (`#D1D5DB`, accent `#2563EB` on focus),
+  sets `EM_SETMARGINS`, paints flat push buttons (blue primary `IDOK`, outlined secondary), and
+  draws a 1px `#E5E7EB` footer divider. **Why — the previous dialogs mixed gray class background
+  with classic 3D edits and stock buttons, and each WndProc had its own color handling. **Trap —
+  Keep `BS_DEFPUSHBUTTON` style on primary buttons (the button subclass only paints; it forwards
+  all non-paint messages so `IsDialogMessageW` Enter/Esc behavior stays intact) and use the
+  `field_label`/`section_label`/`hint_label`/`error_label` helpers instead of raw STATIC creation.
 
 - **Decision — Virtual filesystem management is performed in Explorer++, with no duplicate built-in
   VFS window** (`src/sandbox.rs`, `src/service.rs`, `src/ui/main_window.rs`). The toolbar and context

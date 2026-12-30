@@ -210,7 +210,7 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
 - **Per-container web remote viewer:** open
   `http://127.0.0.1:8765/remote/<application-id>` (the unique display name also works, for example
   `/remote/saldo_monitor`; use `http://<lan-ip>:8765/remote/<application-id>` after setting
-  `api_bind`). The launcher's **Copy VNC URL** toolbar button and right-click action copy the
+  `api_bind`). The launcher's **More ▾ → Copy VNC URL** menu action and right-click action copy the
   selected profile's URL (`<remote_base_url>/remote/<profile-id>`, or
   `http://<api_bind>/remote/<profile-id>` when no public base is set) to the clipboard; the same
   URL is returned by `GET /api/applications/<id>/remote/url` and in application list/detail JSON.
@@ -233,7 +233,7 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
 
 ## Explorer++ VFS browser
 
-- The toolbar/context **Explorer++ VFS** action (or the menu **Open VFS in Explorer++**) opens the
+- The **More ▾ → Explorer++ VFS** action or right-click **Open VFS in Explorer++** menu item opens the
   selected isolated profile's VFS root directly in Explorer++; Husk has no separate built-in VFS
   window. Explorer++ downloads on first use: Husk fetches the official `1.4.0` release zip from
   `github.com/derceg/explorerplusplus` over HTTPS, verifies the pinned SHA-256 (`explorerpp_x64.zip`

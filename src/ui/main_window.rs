@@ -21,21 +21,22 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MENU};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX,
-    BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
-    CBN_SELCHANGE, CBS_DROPDOWNLIST, CW_USEDEFAULT, CallWindowProcW, CreateMenu, CreatePopupMenu,
-    CreateWindowExW, DestroyMenu, DestroyWindow, DispatchMessageW, DrawMenuBar, EN_CHANGE,
-    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, ES_WANTRETURN,
-    EnableMenuItem, GWL_STYLE, GWLP_USERDATA, GWLP_WNDPROC, GetCursorPos, GetMenu, GetMessageW,
-    GetSubMenu, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, IDYES, IsDialogMessageW,
-    KillTimer, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MF_BYCOMMAND,
-    MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MessageBoxW, PostQuitMessage,
-    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetMenu, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN,
-    TrackPopupMenuEx, TranslateMessage, WM_CLEAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPY,
-    WM_CTLCOLORSTATIC, WM_CUT, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_NOTIFY, WM_PASTE,
-    WM_RBUTTONUP, WM_SIZE, WM_TIMER, WM_UNDO, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
-    WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_GROUP, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, BringWindowToTop, CB_ADDSTRING,
+    CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CW_USEDEFAULT, CallWindowProcW,
+    CreateMenu, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow, DispatchMessageW,
+    DrawMenuBar, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY,
+    ES_WANTRETURN, EnableMenuItem, GWL_STYLE, GWLP_USERDATA, GWLP_WNDPROC, GetCursorPos, GetMenu,
+    GetMessageW, GetSubMenu, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, IDYES,
+    IsDialogMessageW, IsIconic, KillTimer, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MessageBoxW, PostQuitMessage, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetMenu, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage, WM_CLEAR, WM_CLOSE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_COPY, WM_CTLCOLORSTATIC, WM_CUT, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
+    WM_NOTIFY, WM_PASTE, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WM_UNDO, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_GROUP, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::model::{IdentityMode, Instance, InstanceState, LaunchMode, NetworkPolicy, Profile};
@@ -497,6 +498,20 @@ fn message_box(parent: HWND, text: &str, caption: &str, flags: u32) -> i32 {
     }
 }
 
+fn focus_launcher_and_warn(parent: HWND, text: &str, caption: &str, flags: u32) -> i32 {
+    // SAFETY: parent is the live launcher window owned by this UI thread.
+    unsafe {
+        if !parent.is_null() {
+            if IsIconic(parent) != 0 {
+                ShowWindow(parent, SW_RESTORE);
+            }
+            BringWindowToTop(parent);
+            SetForegroundWindow(parent);
+        }
+    }
+    message_box(parent, text, caption, flags | MB_SETFOREGROUND | MB_TOPMOST)
+}
+
 fn connect_and_load(hwnd: HWND, app: &mut AppState) {
     app.loading = true;
     app.error = None;
@@ -640,7 +655,7 @@ fn drain_ui_events(hwnd: HWND, app: &mut AppState) {
                     .as_str()
                     .unwrap_or("unknown process");
                 let pid = event["payload"]["pid"].as_u64().unwrap_or(0);
-                message_box(
+                focus_launcher_and_warn(
                     hwnd,
                     &format!("An unauthorized process was terminated: {image} (PID {pid})."),
                     "Husk",

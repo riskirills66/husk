@@ -53,15 +53,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, GetWindowTextLengthW, IDYES, IsDialogMessageW, IsIconic, IsWindowVisible,
     KillTimer, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
     MB_TOPMOST, MB_YESNO, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MINMAXINFO, MessageBoxW, PostQuitMessage, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW,
-    SetForegroundWindow, SetMenu, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage,
-    WM_CLEAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPY, WM_CTLCOLORSTATIC, WM_CUT, WM_DESTROY,
-    WM_DPICHANGED, WM_DRAWITEM, WM_ENABLE, WM_ERASEBKGND, WM_GETFONT, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_NCPAINT, WM_NOTIFY, WM_PAINT, WM_PASTE, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE,
-    WM_TIMER, WM_UNDO, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT,
-    WS_EX_DLGMODALFRAME, WS_GROUP, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    MINMAXINFO, MessageBoxW, PostQuitMessage, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetMenu, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN,
+    TrackPopupMenuEx, TranslateMessage, WM_CLEAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPY,
+    WM_CTLCOLORSTATIC, WM_CUT, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ENABLE, WM_ERASEBKGND,
+    WM_GETFONT, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_NCPAINT, WM_NOTIFY, WM_PAINT,
+    WM_PASTE, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_UNDO, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_GROUP,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::model::{IdentityMode, Instance, InstanceState, LaunchMode, NetworkPolicy, Profile};
@@ -1167,20 +1167,26 @@ fn handle_application_custom_draw(lparam: LPARAM, app: &AppState) -> LRESULT {
         return CDRF_NOTIFYITEMDRAW as LRESULT;
     }
     if stage == CDDS_ITEMPREPAINT {
+        let list = draw.nmcd.hdr.hwndFrom;
+        let row = draw.nmcd.dwItemSpec;
+        let selected = draw.nmcd.uItemState & CDIS_SELECTED != 0 || list_item_selected(list, row);
+        if !selected && let Some(profile) = app.profiles.get(row) {
+            let state = instance_state_for(app, &profile.id);
+            draw.clrTextBk = instance_row_color(state);
+            return (CDRF_NEWFONT | CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT) as LRESULT;
+        }
         return (CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT) as LRESULT;
     }
     if stage & CDDS_SUBITEM != 0 && stage & CDDS_ITEMPREPAINT != 0 {
         let list = draw.nmcd.hdr.hwndFrom;
         let row = draw.nmcd.dwItemSpec;
         let selected = draw.nmcd.uItemState & CDIS_SELECTED != 0 || list_item_selected(list, row);
-        if !selected {
-            if draw.iSubItem == STATE_COLUMN
-                && let Some(profile) = app.profiles.get(row)
-            {
-                draw.clrText = instance_text_color(instance_state_for(app, &profile.id));
-                return CDRF_NEWFONT as LRESULT;
-            }
-            if draw.iSubItem == ACTIONS_COLUMN {
+        if !selected && let Some(profile) = app.profiles.get(row) {
+            let state = instance_state_for(app, &profile.id);
+            draw.clrTextBk = instance_row_color(state);
+            if draw.iSubItem == STATE_COLUMN {
+                draw.clrText = instance_text_color(state);
+            } else if draw.iSubItem == ACTIONS_COLUMN {
                 draw.clrText = win::THEME_ACCENT;
             }
             return CDRF_NEWFONT as LRESULT;
@@ -2882,6 +2888,155 @@ fn error_label(
     hwnd
 }
 
+#[derive(Clone)]
+struct DialogStatusSpec {
+    id: i32,
+    x: i32,
+    width: i32,
+    height: i32,
+}
+
+#[derive(Clone)]
+struct DialogButtonSpec {
+    id: i32,
+    x: i32,
+    width: i32,
+}
+
+#[derive(Clone)]
+struct DialogFooterLayout {
+    content_bottom: i32,
+    statuses: Vec<DialogStatusSpec>,
+    buttons: Vec<DialogButtonSpec>,
+    button_height: i32,
+    bottom_margin: i32,
+}
+
+static DIALOG_FOOTER_LAYOUTS: OnceLock<Mutex<HashMap<isize, DialogFooterLayout>>> = OnceLock::new();
+
+fn dialog_footer_layout(hwnd: HWND) -> Option<DialogFooterLayout> {
+    DIALOG_FOOTER_LAYOUTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&(hwnd as isize))
+        .cloned()
+}
+
+fn configure_dialog_status(
+    hwnd: HWND,
+    content_bottom: i32,
+    statuses: &[DialogStatusSpec],
+    buttons: &[DialogButtonSpec],
+    button_height: i32,
+    bottom_margin: i32,
+) {
+    let layout = DialogFooterLayout {
+        content_bottom,
+        statuses: statuses.to_vec(),
+        buttons: buttons.to_vec(),
+        button_height,
+        bottom_margin,
+    };
+    DIALOG_FOOTER_LAYOUTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(hwnd as isize, layout);
+    recompute_dialog_footer(hwnd);
+}
+
+fn recompute_dialog_footer(hwnd: HWND) {
+    let Some(layout) = dialog_footer_layout(hwnd) else {
+        return;
+    };
+    let mut y = layout.content_bottom + 2;
+    let mut visible_count = 0;
+    for status in &layout.statuses {
+        let control = win::hwnd_from_id(hwnd, status.id);
+        if control.is_null() {
+            continue;
+        }
+        let text = win::get_text(control);
+        if text.trim().is_empty() {
+            // SAFETY: control is the live status STATIC for this dialog.
+            unsafe {
+                ShowWindow(control, SW_HIDE);
+            }
+            continue;
+        }
+        win::place(control, status.x, y, status.width, status.height);
+        // SAFETY: control is the live status STATIC for this dialog.
+        unsafe {
+            ShowWindow(control, SW_SHOW);
+        }
+        y += status.height + 2;
+        visible_count += 1;
+    }
+    let divider = if visible_count > 0 {
+        y - 2 + 6
+    } else {
+        layout.content_bottom + 6
+    };
+    let button_y = divider + 12;
+    for button in &layout.buttons {
+        let control = win::hwnd_from_id(hwnd, button.id);
+        if !control.is_null() {
+            win::place(
+                control,
+                button.x,
+                button_y,
+                button.width,
+                layout.button_height,
+            );
+        }
+    }
+    win::set_dialog_footer(hwnd, divider);
+
+    let new_client_height = button_y + layout.button_height + layout.bottom_margin;
+    let outer = win::window_rect(hwnd);
+    let outer_width = outer.right - outer.left;
+    let outer_height = outer.bottom - outer.top;
+    let (_current_width, current_client_height) = win::client_size(hwnd);
+    let frame_height = (outer_height - current_client_height).max(0);
+    let target_outer_height = new_client_height + frame_height;
+    if outer_height != target_outer_height {
+        // SAFETY: hwnd is the live modal dialog; resizing only adjusts its height.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                outer_width,
+                target_outer_height,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+    // SAFETY: hwnd is live; repaint background/footer divider after layout changes.
+    unsafe {
+        InvalidateRect(hwnd, std::ptr::null(), 1);
+    }
+}
+
+fn set_dialog_status_text(hwnd: HWND, id: i32, text: &str) {
+    let control = win::hwnd_from_id(hwnd, id);
+    if control.is_null() {
+        return;
+    }
+    win::set_text(control, text);
+    if dialog_footer_layout(hwnd).is_some() {
+        recompute_dialog_footer(hwnd);
+    } else {
+        let visible = !text.trim().is_empty();
+        // SAFETY: control is a live STATIC control.
+        unsafe {
+            ShowWindow(control, if visible { SW_SHOW } else { SW_HIDE });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn button(
     parent: HWND,
@@ -4028,8 +4183,8 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
     );
     edit(hwnd, PF_HELPERS, s(390), s(166), s(354), s(34), false, true);
 
-    section_label(hwnd, "Isolation & network", s(16), s(198), s(728), s(16));
-    field_label(hwnd, "Launch mode", s(16), s(216), s(96), s(16));
+    section_label(hwnd, "Isolation & network", s(16), s(210), s(728), s(18));
+    field_label(hwnd, "Launch mode", s(16), s(232), s(96), s(16));
     radio(
         hwnd,
         "Isolated",
@@ -4082,9 +4237,9 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         s(120),
         &["Allow", "Block", "Restrict"],
     );
-    checkbox(hwnd, APPLOCK, PF_APPLOCK, s(390), s(260), s(100), s(22));
-    field_label(hwnd, IDLE_TIMEOUT_MINUTES, s(500), s(264), s(124), s(16));
-    edit(hwnd, PF_TIMEOUT, s(632), s(260), s(72), s(22), false, false);
+    checkbox(hwnd, APPLOCK, PF_APPLOCK, s(390), s(276), s(100), s(22));
+    field_label(hwnd, IDLE_TIMEOUT_MINUTES, s(500), s(278), s(124), s(16));
+    edit(hwnd, PF_TIMEOUT, s(632), s(276), s(72), s(22), false, false);
 
     section_label(
         hwnd,
@@ -5215,5 +5370,96 @@ mod tests {
             ReleaseDC(hwnd, dc);
             DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn instance_row_colors_follow_state() {
+        assert_eq!(instance_row_color("Running"), win::THEME_SUCCESS_SOFT);
+        assert_eq!(instance_row_color("Minimized"), win::THEME_WARNING_SOFT);
+        assert_eq!(
+            instance_row_color("Terminated as unauthorized"),
+            win::THEME_DANGER_TINT
+        );
+        assert_eq!(instance_row_color("Stopped"), win::THEME_SURFACE);
+    }
+
+    #[test]
+    fn status_row_hides_full_height_when_empty() {
+        unsafe extern "system" fn noop_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_SIZE {
+                layout_main(hwnd);
+                return 0;
+            }
+            win::default_proc(hwnd, msg, wparam, lparam)
+        }
+        let class = "HuskStatusRowTest";
+        win::register_class(class, Some(noop_proc)).unwrap();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                crate::wide(class).as_ptr(),
+                crate::wide("status test").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                680,
+                450,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win::module_handle(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        let status = win::child(
+            hwnd,
+            "STATIC",
+            LOADING_APPLICATIONS,
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX | SS_CENTERIMAGE,
+            0,
+            IDC_STATUS,
+            0,
+            0,
+            10,
+            10,
+        );
+        win::child(
+            hwnd,
+            "BUTTON",
+            "Retry",
+            WS_CHILD | WS_TABSTOP,
+            0,
+            IDC_RETRY,
+            0,
+            0,
+            10,
+            10,
+        );
+        layout_main(hwnd);
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(status, &mut rect) };
+        assert_eq!(rect.bottom - rect.top, win::dpi_scale(hwnd, 20));
+        let visible = |hwnd: HWND| unsafe {
+            GetWindowLongPtrW(hwnd, windows_sys::Win32::UI::WindowsAndMessaging::GWL_STYLE) as u32
+                & WS_VISIBLE
+                != 0
+        };
+        assert!(visible(status));
+        win::set_text(status, "");
+        layout_main(hwnd);
+        assert!(!visible(status));
+        unsafe { GetWindowRect(status, &mut rect) };
+        assert_eq!(rect.bottom - rect.top, win::dpi_scale(hwnd, 20));
+        win::set_text(status, NO_APPLICATIONS);
+        layout_main(hwnd);
+        assert!(visible(status));
+        unsafe { GetWindowRect(status, &mut rect) };
+        assert_eq!(rect.bottom - rect.top, win::dpi_scale(hwnd, 20));
+        unsafe { DestroyWindow(hwnd) };
     }
 }

@@ -1192,6 +1192,7 @@ pub(crate) mod win {
     static LABEL_COLORS: OnceLock<Mutex<HashMap<isize, COLORREF>>> = OnceLock::new();
     type DividerList = Vec<(i32, i32, i32)>;
     static DIALOG_FOOTERS: OnceLock<Mutex<HashMap<isize, i32>>> = OnceLock::new();
+    static DIALOG_DIVIDERS: OnceLock<Mutex<HashMap<isize, DividerList>>> = OnceLock::new();
     static FOCUSED_INPUT: AtomicIsize = AtomicIsize::new(0);
 
     pub fn solid_brush(color: COLORREF) -> isize {

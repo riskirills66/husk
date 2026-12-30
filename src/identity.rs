@@ -675,6 +675,115 @@ pub struct DedicatedUser {
     pub sid: String,
 }
 
+/// Hides a Husk-managed account from the Windows sign-in/user picker using the documented
+/// `SpecialAccounts\UserList` value (0 = hidden). Only `HuskSbx...` names are accepted.
+pub fn hide_dedicated_user(name: &str) -> Result<(), IdentityError> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW,
+    };
+    if !is_valid_dedicated_user_name(name) {
+        return Err(IdentityError::invalid(
+            "only Husk dedicated user accounts can be hidden",
+        ));
+    }
+    let subkey = crate::wide(
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList",
+    );
+    let name_wide = wide_mut(name);
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: strings are NUL-terminated UTF-16 and key is a valid out pointer.
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE | KEY_WOW64_64KEY,
+            std::ptr::null(),
+            &mut key,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 {
+        return Err(IdentityError::internal(format!(
+            "cannot open SpecialAccounts UserList for {name}: registry status {status}"
+        )));
+    }
+    let hidden: u32 = 0;
+    // SAFETY: key is open, name_wide is NUL-terminated, and hidden is a valid DWORD.
+    let status = unsafe {
+        RegSetValueExW(
+            key,
+            name_wide.as_ptr(),
+            0,
+            REG_DWORD,
+            &hidden as *const u32 as *const u8,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    // SAFETY: key was opened by RegCreateKeyExW and is closed once.
+    unsafe {
+        RegCloseKey(key);
+    }
+    if status != 0 {
+        return Err(IdentityError::internal(format!(
+            "cannot hide dedicated account {name}: registry status {status}"
+        )));
+    }
+    Ok(())
+}
+
+/// Removes the hidden-account marker when a dedicated account is deleted or rolled back.
+pub fn unhide_dedicated_user(name: &str) -> Result<(), IdentityError> {
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY, KEY_WRITE, RegCloseKey, RegDeleteValueW,
+        RegOpenKeyExW,
+    };
+    if !is_valid_dedicated_user_name(name) {
+        return Err(IdentityError::invalid(
+            "only Husk dedicated user accounts can be unhidden",
+        ));
+    }
+    let subkey = crate::wide(
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList",
+    );
+    let name_wide = wide_mut(name);
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: strings are NUL-terminated UTF-16 and key is a valid out pointer.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            KEY_WRITE | KEY_WOW64_64KEY,
+            &mut key,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    if status != 0 {
+        return Err(IdentityError::internal(format!(
+            "cannot open SpecialAccounts UserList for {name}: registry status {status}"
+        )));
+    }
+    // SAFETY: key is open and name_wide is a NUL-terminated UTF-16 value name.
+    let status = unsafe { RegDeleteValueW(key, name_wide.as_ptr()) };
+    // SAFETY: key was opened by RegOpenKeyExW and is closed once.
+    unsafe {
+        RegCloseKey(key);
+    }
+    if status != 0 && status != ERROR_FILE_NOT_FOUND {
+        return Err(IdentityError::internal(format!(
+            "cannot remove hidden marker for {name}: registry status {status}"
+        )));
+    }
+    Ok(())
+}
+
 fn add_local_user(name: &str, password: &str) -> Result<(), IdentityError> {
     use windows_sys::Win32::NetworkManagement::NetManagement::{
         LOCALGROUP_MEMBERS_INFO_3, NetLocalGroupAddMembers, NetUserAdd, UF_DONT_EXPIRE_PASSWD,
@@ -745,6 +854,7 @@ fn delete_local_user(name: &str) {
             name_wide.as_ptr(),
         );
     }
+    let _ = unhide_dedicated_user(name);
 }
 
 /// Creates the dedicated non-administrator Windows user for a sandbox and persists its
@@ -757,6 +867,7 @@ pub fn provision_dedicated_user(
         profile.dedicated_user_name.clone(),
         profile.dedicated_user_sid.clone(),
     ) {
+        hide_dedicated_user(&name)?;
         return Ok(DedicatedUser { name, sid });
     }
     let name = new_dedicated_user_name()?;
@@ -805,6 +916,11 @@ pub fn provision_dedicated_user(
             wipe_string(&mut password);
             return Err(error);
         }
+    }
+    if let Err(error) = hide_dedicated_user(&name) {
+        delete_local_user(&name);
+        wipe_string(&mut password);
+        return Err(error);
     }
     let secrets = SecretsStore::new(store);
     let stored = secrets.store_password(&profile.id, &password);
@@ -868,6 +984,7 @@ pub fn remove_dedicated_user(store: &Store, profile: &Profile) -> Result<(), Ide
                 "NetUserDel failed for {name}: status {status}"
             )));
         }
+        let _ = unhide_dedicated_user(name);
     }
     SecretsStore::new(store).remove_password(&profile.id)
 }
@@ -1050,6 +1167,14 @@ mod tests {
         assert!(!is_valid_dedicated_user_name("HuskSbxGGGGGGGG"));
         assert!(!is_valid_dedicated_user_name("Administrator"));
         assert!(!is_valid_dedicated_user_name("husksbx0aff007b"));
+    }
+
+    #[test]
+    fn hiding_rejects_non_husk_accounts() {
+        let error = hide_dedicated_user("Administrator").unwrap_err();
+        assert_eq!(error.code, ErrorCode::Invalid);
+        let error = unhide_dedicated_user("Administrator").unwrap_err();
+        assert_eq!(error.code, ErrorCode::Invalid);
     }
 
     #[test]

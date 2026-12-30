@@ -84,7 +84,9 @@ Paths outside `%ProgramData%\Husk` that Husk creates:
   under it.
 - **Dedicated user**: local account `HuskSbx<8 hex>`, its Windows profile directory, and its
   loaded hive under `HKU\<sid>`. It is created when a dedicated-user profile is provisioned and
-  is not an administrator.
+  is not an administrator. Husk hides it from the Windows sign-in/user picker with a zero
+  `SpecialAccounts\UserList` value under `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon`;
+  service startup reapplies the marker for existing profiles, and account deletion removes it.
 - **Sandbox desktop**: `WinSta0\HuskSandbox-<profile-guid>-<instance-number>`, created by the
   session host. Windows station and desktop ACLs grant only SYSTEM and that sandbox package SID.
 - **WFP**: persistent filters owned by the `HuskSandbox` provider/sublayer and keyed to the

@@ -940,6 +940,17 @@ impl ServiceCore {
             }
             Err(error) => return Err(ServiceError::internal(error.to_string())),
         };
+        // Existing profiles created before account hiding was added must be hidden too.
+        for profile in &config.profiles {
+            if let Some(name) = profile.dedicated_user_name.as_deref()
+                && let Err(error) = crate::identity::hide_dedicated_user(name)
+            {
+                eprintln!(
+                    "husk service: cannot hide dedicated account {name}: {}",
+                    error.message
+                );
+            }
+        }
         let mut instances = Self::load_instances(&store)?;
         let audit = AuditLog::new(store.audit_path());
         if !instances.is_empty() {
@@ -3781,6 +3792,11 @@ impl ServiceCore {
         }
         if restored.is_isolated() && restored.identity_mode == Some(IdentityMode::DedicatedUser) {
             if let Err(error) = crate::identity::verify_dedicated_account(&restored) {
+                return Response::error(request.id, error.code, error.message);
+            }
+            if let Some(name) = restored.dedicated_user_name.as_deref()
+                && let Err(error) = crate::identity::hide_dedicated_user(name)
+            {
                 return Response::error(request.id, error.code, error.message);
             }
             if let Some(blob) = &manifest.secret_blob

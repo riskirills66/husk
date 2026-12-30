@@ -190,17 +190,19 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
   `/remote/saldo_monitor`; use `http://<lan-ip>:8765/remote/<application-id>` after setting
   `api_bind`). The launcher's **Copy VNC URL** toolbar button and right-click action copy the
   selected profile's URL (`<remote_base_url>/remote/<profile-id>`, or `http://<api_bind>/remote/<profile-id>` when no public base is set) to the clipboard. Enter the sandbox administrator password; the page opens a WebSocket
-  stream (`/api/applications/<id>/remote/ws?token=...`) carrying RFB-style binary framebuffer
+  stream (`/api/applications/<id>/remote/ws?token=...`). The viewer shows one password screen, then
+  the remote desktop fills the browser viewport; there are no clipboard buttons because Ctrl+V works
+  through the shared Windows clipboard. Framing carries RFB-style binary
   updates with lossless zlib-compressed RGB pixels (64x64 changed tiles, or a full frame initially
-  or when most tiles change) and sends mouse, keyboard, wheel, Unicode text, and clipboard text
-  back to that container over the same socket. The application must be running
+  or when most tiles change) and sends mouse, keyboard, wheel, and Unicode text back to that
+  container over the same socket. The application must be running
   and unlocked. Starting a remote session switches the local interactive desktop to that container
   (WinSta0 has one active desktop), so use it from another device or expect the host display to
   show the container; only one container can be remoted at a time. Minimizing the sandbox or
   switching to another desktop pauses the stream with a status message in the viewer; restoring
-  the container desktop resumes frames automatically. Clipboard support is text-only and uses the
-  session clipboard; clipboard text from the container can be loaded into the browser text box,
-  and text from the browser can be sent to the container. No host/default desktop endpoint exists.
+  the container desktop resumes frames automatically. Clipboard support is text-only through the
+  shared Windows clipboard (Ctrl+C/Ctrl+V inside the remote desktop); no host/default desktop
+  endpoint exists.
 
 ## Explorer++ VFS browser
 

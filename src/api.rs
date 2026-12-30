@@ -340,50 +340,87 @@ fn remote_html(profile_id: &str) -> String {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Husk Remote</title>
 <style>
-body{margin:0;background:#111;color:#eee;font:14px system-ui,sans-serif}
-header{display:flex;gap:8px;align-items:center;padding:8px;background:#1f2328;flex-wrap:wrap}
-header input,header button,textarea{background:#2d333b;color:#eee;border:1px solid #555;border-radius:4px;padding:6px}
-header input{width:180px}
-#wrap{padding:8px;overflow:auto}
-canvas{display:block;max-width:100%;background:#000;outline:none;cursor:crosshair;border:1px solid #444}
-#clipboard{box-sizing:border-box;height:64px;margin:8px;width:calc(100% - 16px)}
-#status{opacity:.8}
+*{box-sizing:border-box}
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000;color:#eee;font:14px system-ui,sans-serif}
+[hidden]{display:none!important}
+#auth{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#111}
+#auth-card{width:min(360px,calc(100vw - 32px));display:flex;flex-direction:column;gap:10px;padding:24px;background:#1f2328;border:1px solid #333;border-radius:8px}
+#auth-card h1{margin:0;font-size:20px}
+#profile{color:#aaa;font-size:13px;word-break:break-all}
+input{background:#2d333b;color:#eee;border:1px solid #555;border-radius:4px;padding:9px}
+button{background:#2d333b;color:#eee;border:1px solid #555;border-radius:4px;padding:9px 12px;cursor:pointer}
+button:disabled{opacity:.6;cursor:default}
+#status{min-height:18px;color:#f99;font-size:13px;white-space:pre-wrap}
+#stage{position:fixed;inset:0;background:#000}
+#screen{display:block;width:100%;height:100%;object-fit:contain;background:#000;outline:none}
+#remote-status{position:fixed;top:10px;left:50%;transform:translateX(-50%);max-width:calc(100vw - 120px);padding:6px 12px;border-radius:4px;background:rgba(0,0,0,.75);color:#eee;font-size:13px;pointer-events:none}
+#disconnect{position:fixed;top:8px;right:8px;opacity:.35;padding:6px 10px}
+#disconnect:hover{opacity:1}
 </style>
 </head>
 <body>
-<header>
-<strong>Husk remote: <span id="profile"></span></strong>
-<input id="password" type="password" placeholder="Admin password" autocomplete="off">
-<button id="connect">Connect</button>
-<button id="disconnect" disabled>Disconnect</button>
-<button id="sendtext">Send clipboard text</button>
-<button id="getclip">Get container clipboard</button>
-<span id="status">Disconnected</span>
-</header>
-<div id="wrap"><canvas id="screen" tabindex="0" width="960" height="540"></canvas></div>
-<textarea id="clipboard" placeholder="Paste text here, then click Send clipboard text"></textarea>
+<div id="auth">
+  <form id="auth-card">
+    <h1>Husk Remote</h1>
+    <div id="profile"></div>
+    <input id="password" type="password" placeholder="Admin password" autocomplete="off">
+    <button id="connect" type="submit">Connect</button>
+    <div id="status"></div>
+  </form>
+</div>
+<div id="stage" hidden>
+  <canvas id="screen" tabindex="0" width="960" height="540"></canvas>
+  <div id="remote-status" hidden></div>
+  <button id="disconnect" type="button">Disconnect</button>
+</div>
 <script>
 const profileId = __PROFILE__;
-document.getElementById('profile').textContent = profileId;
+document.getElementById('profile').textContent = 'Application: ' + profileId;
 let api = '/api/applications/' + encodeURIComponent(profileId) + '/remote';
+const auth = document.getElementById('auth');
+const form = document.getElementById('auth-card');
 const canvas = document.getElementById('screen');
 const ctx = canvas.getContext('2d');
 const password = document.getElementById('password');
 const statusEl = document.getElementById('status');
 const connectBtn = document.getElementById('connect');
 const disconnectBtn = document.getElementById('disconnect');
-const clipboard = document.getElementById('clipboard');
-let ws = null, token = '', running = false, flushing = false, pending = [], frames = 0;
+const remoteStatus = document.getElementById('remote-status');
+const stage = document.getElementById('stage');
+let ws = null, token = '', running = false, connecting = false, flushing = false, pending = [], frames = 0;
 let decoding = false, frameQueue = [], imageData = null;
 const extended = new Set(['Insert','Delete','Home','End','PageUp','PageDown','ArrowLeft','ArrowRight','ArrowUp','ArrowDown','NumLock','NumpadEnter','NumpadDivide','NumpadMultiply','NumpadSubtract','NumpadAdd','ControlRight','AltRight']);
 const vkMap = {Backspace:8,Tab:9,Enter:13,ShiftLeft:16,ShiftRight:16,ControlLeft:17,ControlRight:17,AltLeft:18,AltRight:18,Pause:19,CapsLock:20,Escape:27,Space:32,PageUp:33,PageDown:34,End:35,Home:36,ArrowLeft:37,ArrowUp:38,ArrowRight:39,ArrowDown:40,Insert:45,Delete:46,Digit0:48,Digit1:49,Digit2:50,Digit3:51,Digit4:52,Digit5:53,Digit6:54,Digit7:55,Digit8:56,Digit9:57,KeyA:65,KeyB:66,KeyC:67,KeyD:68,KeyE:69,KeyF:70,KeyG:71,KeyH:72,KeyI:73,KeyJ:74,KeyK:75,KeyL:76,KeyM:77,KeyN:78,KeyO:79,KeyP:80,KeyQ:81,KeyR:82,KeyS:83,KeyT:84,KeyU:85,KeyV:86,KeyW:87,KeyX:88,KeyY:89,KeyZ:90,MetaLeft:91,MetaRight:92,ContextMenu:93,Numpad0:96,Numpad1:97,Numpad2:98,Numpad3:99,Numpad4:100,Numpad5:101,Numpad6:102,Numpad7:103,Numpad8:104,Numpad9:105,NumpadMultiply:106,NumpadAdd:107,NumpadSubtract:109,NumpadDecimal:110,NumpadDivide:111,F1:112,F2:113,F3:114,F4:115,F5:116,F6:117,F7:118,F8:119,F9:120,F10:121,F11:122,F12:123,NumLock:144,ScrollLock:145,Semicolon:186,Equal:187,Comma:188,Minus:189,Period:190,Slash:191,Backquote:192,BracketLeft:219,Backslash:220,BracketRight:221,Quote:222};
-function setStatus(text) { statusEl.textContent = text; }
+function setStatus(text) {
+  if (running) {
+    remoteStatus.textContent = text;
+    remoteStatus.hidden = text.startsWith('Connected');
+  } else {
+    statusEl.textContent = text;
+  }
+}
+function showStage(visible) {
+  auth.hidden = visible;
+  stage.hidden = !visible;
+}
 function setRunning(value) {
   running = value;
   connectBtn.disabled = value;
-  disconnectBtn.disabled = !value;
   password.disabled = value;
-  if (value) { canvas.focus(); } else { pending = []; }
+  if (value) {
+    showStage(true);
+    setStatus('Connected');
+    canvas.focus();
+  } else {
+    showStage(false);
+    pending = [];
+    remoteStatus.hidden = true;
+  }
+}
+function setConnecting(value) {
+  connecting = value;
+  connectBtn.disabled = value;
+  password.disabled = value;
 }
 function queueEvent(event) {
   if (!running || !ws || ws.readyState !== 1) return;
@@ -399,11 +436,25 @@ function flushInput() {
   flushing = false;
   if (pending.length) { flushing = true; setTimeout(flushInput, 20); }
 }
-function norm(event) {
+function contentRect() {
   const rect = canvas.getBoundingClientRect();
+  const width = Math.max(1, canvas.width);
+  const height = Math.max(1, canvas.height);
+  const scale = Math.min(rect.width / width, rect.height / height);
+  const contentWidth = width * scale;
+  const contentHeight = height * scale;
   return {
-    x: Math.min(1, Math.max(0, (event.clientX - rect.left) / Math.max(1, rect.width))),
-    y: Math.min(1, Math.max(0, (event.clientY - rect.top) / Math.max(1, rect.height)))
+    left: rect.left + (rect.width - contentWidth) / 2,
+    top: rect.top + (rect.height - contentHeight) / 2,
+    width: Math.max(1, contentWidth),
+    height: Math.max(1, contentHeight)
+  };
+}
+function norm(event) {
+  const rect = contentRect();
+  return {
+    x: Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)),
+    y: Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height))
   };
 }
 async function drawFrame(buffer) {
@@ -458,7 +509,10 @@ function connectWebSocket() {
   const socket = new WebSocket(scheme + '//' + location.host + api + '/ws?token=' + encodeURIComponent(token));
   socket.binaryType = 'arraybuffer';
   ws = socket;
-  socket.onopen = () => { setRunning(true); setStatus('Connected'); };
+  socket.onopen = () => {
+    setConnecting(false);
+    setRunning(true);
+  };
   socket.onmessage = event => {
     if (typeof event.data === 'string') {
       try {
@@ -484,18 +538,25 @@ function connectWebSocket() {
     }
   };
   socket.onclose = () => {
-    if (ws === socket) {
-      ws = null;
-      if (running) { setRunning(false); setStatus('Disconnected'); }
+    if (ws !== socket) return;
+    ws = null;
+    token = '';
+    setConnecting(false);
+    if (running) {
+      setRunning(false);
+      statusEl.textContent = 'Disconnected';
+    } else {
+      statusEl.textContent = 'Connection failed';
     }
   };
   socket.onerror = () => { setStatus('WebSocket error'); };
 }
 async function start() {
-  if (running) return;
+  if (running || connecting) return;
   const secret = password.value;
   if (!secret) { setStatus('Enter the admin password'); return; }
-  setStatus('Starting…');
+  setConnecting(true);
+  setStatus('Connecting…');
   try {
     const response = await fetch(api + '/start', {method:'POST', headers:{'Authorization':'Bearer ' + secret, 'Content-Type':'application/json'}, body:'{}'});
     const data = await response.json();
@@ -505,45 +566,28 @@ async function start() {
       api = '/api/applications/' + encodeURIComponent(data.result.profile_id) + '/remote';
     }
     connectWebSocket();
-  } catch (error) { setStatus('Connect failed: ' + error.message); }
+  } catch (error) {
+    setConnecting(false);
+    setStatus('Connect failed: ' + error.message);
+  }
 }
 async function stop(sendEnd) {
-  if (!running && !ws) return;
   const oldToken = token;
   const oldSocket = ws;
   ws = null;
   token = '';
-  setRunning(false);
+  setConnecting(false);
+  if (running) setRunning(false);
   frameQueue = [];
+  imageData = null;
   if (oldSocket) { try { oldSocket.close(); } catch (error) {} }
   if (sendEnd && oldToken) {
     try { await fetch(api + '/end', {method:'POST', headers:{'Authorization':'Bearer ' + oldToken}}); } catch (error) {}
   }
-  setStatus('Disconnected');
+  statusEl.textContent = 'Disconnected';
 }
-async function sendClipboardText() {
-  if (!running) return;
-  const text = clipboard.value;
-  if (!text) return;
-  queueEvent({type:'text', text});
-  setStatus('Sent ' + text.length + ' character(s)');
-}
-async function getContainerClipboard() {
-  if (!running) return;
-  try {
-    const response = await fetch(api + '/clipboard', {headers:{'Authorization':'Bearer ' + token}});
-    const data = await response.json();
-    if (!response.ok || !data.ok) throw new Error((data.error && data.error.message) || ('HTTP ' + response.status));
-    clipboard.value = data.text || '';
-    try { await navigator.clipboard.writeText(clipboard.value); } catch (error) {}
-    setStatus('Loaded container clipboard');
-  } catch (error) { setStatus('Clipboard failed: ' + error.message); }
-}
-connectBtn.addEventListener('click', start);
+form.addEventListener('submit', event => { event.preventDefault(); start(); });
 disconnectBtn.addEventListener('click', () => stop(true));
-password.addEventListener('keydown', event => { if (event.key === 'Enter') start(); });
-document.getElementById('sendtext').addEventListener('click', sendClipboardText);
-document.getElementById('getclip').addEventListener('click', getContainerClipboard);
 window.addEventListener('beforeunload', () => {
   if (ws && token) {
     fetch(api + '/end', {method:'POST', headers:{'Authorization':'Bearer ' + token}, keepalive:true});
@@ -559,7 +603,7 @@ canvas.addEventListener('mousedown', event => {
   event.preventDefault();
 });
 window.addEventListener('mouseup', event => {
-  if (!running || !event.target) return;
+  if (!running) return;
   queueEvent({type:'mouseup', button:['left','middle','right'][event.button] || 'left'});
 });
 canvas.addEventListener('wheel', event => {

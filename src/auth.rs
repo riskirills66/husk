@@ -97,33 +97,14 @@ pub fn lookup_account_sid(name: &str) -> Option<String> {
 }
 
 fn token_is_administrator(token: windows_sys::Win32::Foundation::HANDLE) -> Result<bool, String> {
-    use crate::launcher::OwnedHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Security::{
-        CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx, SECURITY_MAX_SID_SIZE,
-        SecurityImpersonation, TOKEN_QUERY, TokenImpersonation, WinBuiltinAdministratorsSid,
+        CreateWellKnownSid, EqualSid, GetTokenInformation, SECURITY_MAX_SID_SIZE,
+        SID_AND_ATTRIBUTES, TOKEN_GROUPS, TokenGroups, WinBuiltinAdministratorsSid,
     };
-    let mut impersonation: HANDLE = std::ptr::null_mut();
-    // SAFETY: token is an open handle and impersonation is a valid out pointer.
-    if unsafe {
-        DuplicateTokenEx(
-            token,
-            TOKEN_QUERY,
-            std::ptr::null(),
-            SecurityImpersonation,
-            TokenImpersonation,
-            &mut impersonation,
-        )
-    } == 0
-    {
-        return Err(format!(
-            "cannot duplicate token: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    // SAFETY: impersonation is a newly opened handle owned by the wrapper.
-    let impersonation = unsafe { OwnedHandle::from_raw(impersonation) }
-        .ok_or_else(|| "duplicated token handle is invalid".to_string())?;
+    use windows_sys::Win32::System::SystemServices::{
+        SE_GROUP_ENABLED, SE_GROUP_USE_FOR_DENY_ONLY,
+    };
+
     let mut sid_buffer = [0u8; SECURITY_MAX_SID_SIZE as usize];
     let mut sid_size = SECURITY_MAX_SID_SIZE;
     // SAFETY: sid_buffer is writable for SECURITY_MAX_SID_SIZE bytes.
@@ -138,22 +119,54 @@ fn token_is_administrator(token: windows_sys::Win32::Foundation::HANDLE) -> Resu
     {
         return Err("cannot create Administrators group SID".into());
     }
-    let mut is_member: windows_sys::core::BOOL = 0;
-    // SAFETY: impersonation is open and sid_buffer holds the Administrators SID.
+    let mut needed = 0u32;
+    // SAFETY: null buffer queries the required TokenGroups size.
+    unsafe {
+        GetTokenInformation(token, TokenGroups, std::ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        return Err(format!(
+            "cannot query token groups: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // u64 elements keep the buffer aligned for the SID_AND_ATTRIBUTES pointers inside TOKEN_GROUPS.
+    let mut buffer = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
+    // SAFETY: buffer is writable for needed bytes.
     if unsafe {
-        CheckTokenMembership(
-            impersonation.raw(),
-            sid_buffer.as_mut_ptr() as *mut core::ffi::c_void,
-            &mut is_member,
+        GetTokenInformation(
+            token,
+            TokenGroups,
+            buffer.as_mut_ptr() as *mut core::ffi::c_void,
+            needed,
+            &mut needed,
         )
     } == 0
     {
         return Err(format!(
-            "cannot check Administrators membership: {}",
+            "cannot read token groups: {}",
             std::io::Error::last_os_error()
         ));
     }
-    Ok(is_member != 0)
+    let count = unsafe { *(buffer.as_ptr() as *const u32) } as usize;
+    let groups_offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+    let groups =
+        unsafe { (buffer.as_ptr() as *const u8).add(groups_offset) as *const SID_AND_ATTRIBUTES };
+    for index in 0..count {
+        // SAFETY: buffer contains count SID_AND_ATTRIBUTES entries written by GetTokenInformation.
+        let group = unsafe { std::ptr::read_unaligned(groups.add(index)) };
+        if group.Sid.is_null() {
+            continue;
+        }
+        // SAFETY: group.Sid and sid_buffer are valid SID pointers.
+        if unsafe { EqualSid(group.Sid, sid_buffer.as_mut_ptr() as *mut core::ffi::c_void) } != 0 {
+            let attributes = group.Attributes as i32;
+            return Ok(
+                attributes & SE_GROUP_ENABLED != 0 && attributes & SE_GROUP_USE_FOR_DENY_ONLY == 0
+            );
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn token_is_admin_or_linked(

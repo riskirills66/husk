@@ -5721,4 +5721,21 @@ mod tests {
         assert!(!log.contains("edited-dedicated-not-in-audit"));
         assert!(!log.contains("must not apply"));
     }
+
+    #[test]
+    fn query_client_identity_reads_current_process_token() {
+        let name = format!(r"\\.\pipe\husk-ident-{}-{}", std::process::id(), now_ms());
+        let pipe = create_pipe_with_sddl(&name, "D:(A;;GA;;;AU)").unwrap();
+        let server = std::thread::spawn(move || {
+            accept_pipe(&pipe).unwrap();
+            query_client_identity(&pipe)
+        });
+        let _client = connect_pipe(&name).unwrap();
+        let identity = server.join().unwrap().expect("client identity");
+        assert!(identity.user_sid.starts_with("S-1-5-21-"));
+        assert!(!identity.account.is_empty());
+        assert!(!identity.is_appcontainer);
+        assert!(!identity.image_path.is_empty());
+        assert_ne!(identity.session_id, u32::MAX);
+    }
 }

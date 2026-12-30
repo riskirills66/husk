@@ -2454,6 +2454,8 @@ const SANDBOX_DOCK_WIDTH: i32 = 260;
 const SANDBOX_DOCK_SHOW_ZONE: i32 = 4;
 #[cfg(windows)]
 const SANDBOX_DOCK_KEEP_MARGIN: i32 = 12;
+#[cfg(windows)]
+const SANDBOX_WINDOW_GAP: i32 = 10;
 
 #[cfg(windows)]
 struct SandboxBarState {
@@ -2527,11 +2529,15 @@ fn dock_visibility(
 
 #[cfg(windows)]
 fn bar_work_rect(screen_width: i32, screen_height: i32) -> windows_sys::Win32::Foundation::RECT {
+    let gap = SANDBOX_WINDOW_GAP
+        .min(screen_width / 4)
+        .min(screen_height / 4)
+        .max(0);
     windows_sys::Win32::Foundation::RECT {
-        left: 0,
-        top: 0,
-        right: screen_width,
-        bottom: screen_height,
+        left: gap,
+        top: gap,
+        right: screen_width - gap,
+        bottom: screen_height - gap,
     }
 }
 
@@ -2769,8 +2775,8 @@ fn ensure_sandbox_app(state: &mut SandboxBarState) -> Option<windows_sys::Win32:
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_STYLE, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow,
-        IsWindowVisible, IsZoomed, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SetWindowLongPtrW,
-        ShowWindow,
+        IsWindowVisible, IsZoomed, SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE, SW_RESTORE,
+        SetWindowLongPtrW, ShowWindow, WS_MAXIMIZEBOX,
     };
     if !state.app_hwnd.is_null()
         && (unsafe { IsWindow(state.app_hwnd) } == 0
@@ -2804,6 +2810,15 @@ fn ensure_sandbox_app(state: &mut SandboxBarState) -> Option<windows_sys::Win32:
                 SetWindowLongPtrW(app, GWL_STYLE, wanted as isize);
             }
             apply_app_rect(app, rect, true);
+        }
+        if !zoomed && (wanted & WS_MAXIMIZEBOX) != 0 {
+            // The shim insets WM_GETMINMAXINFO by 10px on each side, so this is a real
+            // maximized window with the sandbox desktop visible as a thin border.
+            // SAFETY: app is a live maximizable top-level window on this desktop.
+            unsafe {
+                ShowWindow(app, SW_MAXIMIZE);
+            }
+            return Some(app);
         }
         let screen_width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let screen_height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
@@ -3328,11 +3343,11 @@ mod tests {
             &dock
         ));
         assert!(dock_visibility(true, true, POINT { x: 10, y: 300 }, &dock));
-        // The sandbox app gets the full screen; the dock floats above it.
+        // The maximized app leaves a 10px border of sandbox desktop around it; the dock floats above it.
         let work = bar_work_rect(1920, 1080);
         assert_eq!(
             (work.left, work.top, work.right, work.bottom),
-            (0, 0, 1920, 1080)
+            (10, 10, 1910, 1070)
         );
         // Very narrow screens clamp the dock to the available width.
         let narrow = bar_dock_rect(160);

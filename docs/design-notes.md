@@ -83,6 +83,21 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   the logon SID ACE, and do not weaken the desktop/`WinSta0` DACLs to "fix" launch failures; the
   app must not open the default desktop or call `SwitchDesktop`.
 
+- **Decision — Sandbox apps maximize with a 10px desktop border** (`crates/husk-registry/src/lib.rs`,
+  `src/session.rs`). The injected shim subclasses maximizable top-level windows created by the
+  sandbox process and insets `WM_GETMINMAXINFO` by 10px on each side, so a real Windows maximize
+  leaves the sandbox desktop visible as a thin border around the app; `husk-session` strips the
+  minimize box, preserves the maximize box, and maximizes the app's largest window once when it
+  first appears. The work-area fallback used for unmaximized enforcement also uses the same 10px
+  inset. **Why — the user wants a 'display console' slightly larger than the app instead of a
+  fullscreen app; per-window `WM_GETMINMAXINFO` keeps Windows' native maximize state, DWM
+  rendering, and restore behavior correct, unlike changing the system work area (which is shared
+  across desktops) or forcibly restoring a maximized window. **Trap — Do not change
+  `SPI_SETWORKAREA`; it affects the host/default desktop and every desktop in the session. Do not
+  force the app back to normal state after it maximizes; keep the gap in the window procedure so
+  native maximize, snap, restore, and DPI changes all use the inset rect. Apps without a maximize
+  box or exclusive/fullscreen apps are unchanged.
+
 - **Decision — Isolated launch runs in `huskd` using a verified, session-bound token and creates
   the app on a fully qualified `WinSta0\...` desktop** (`src/service.rs`, `src/launcher.rs`). The
   service checks the launch request's session against the authenticated UI connection, obtains

@@ -39,6 +39,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::model::{IdentityMode, Instance, InstanceState, LaunchMode, NetworkPolicy, Profile};
+use crate::remote::remote_url;
 use crate::ui::win;
 use crate::ui::{
     ADD_APPLICATION, APPLOCK, BEST_EFFORT_DISCLAIMER, CHANGE_IDENTITY_MODE, DELETE_SANDBOX_DATA,
@@ -913,50 +914,6 @@ struct ContextMenuEntry {
     separator_before: bool,
 }
 
-fn remote_url(api_bind: &str, remote_base_url: &str, profile_id: &str) -> String {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-    let segment = remote_url_segment(profile_id);
-    let base = remote_base_url.trim().trim_end_matches('/');
-    if !base.is_empty() {
-        return format!("{base}/remote/{segment}");
-    }
-    if let Ok(addr) = api_bind.parse::<SocketAddr>() {
-        let mut ip = addr.ip();
-        if ip.is_unspecified() {
-            ip = UdpSocket::bind("0.0.0.0:0")
-                .and_then(|socket| {
-                    socket.connect("192.0.2.1:80")?;
-                    Ok(socket.local_addr()?.ip())
-                })
-                .ok()
-                .filter(
-                    |ip| matches!(ip, IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified()),
-                )
-                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-        }
-        return format!(
-            "http://{}/remote/{segment}",
-            SocketAddr::new(ip, addr.port())
-        );
-    }
-    format!("http://{}/remote/{segment}", api_bind.trim_end_matches('/'))
-}
-
-fn remote_url_segment(value: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0x0f) as usize] as char);
-        }
-    }
-    out
-}
-
 fn copy_text_to_clipboard(owner: HWND, text: &str) -> bool {
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::{
@@ -1628,7 +1585,7 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
                             .unwrap_or_default();
                     message_box(
                         hwnd,
-                        "Allowed Windows users updated.\n\nLeave the list blank to allow any member of the local Administrators group; listed accounts restrict both UAC approval and Windows password login for the remote viewer/API.",
+                        "Allowed Windows users updated.\n\nListed accounts restrict UAC approval, API login, and remote viewer login. API and remote login require at least one listed account; a blank list leaves the API unavailable while UAC still allows any local Administrator.",
                         "Husk",
                         MB_OK | MB_ICONINFORMATION,
                     );
@@ -2479,7 +2436,7 @@ fn run_allowed_users_dialog(parent: HWND, client: *mut UiClient, current: &str) 
         ALLOWED_USERS_CLASS,
         "Allowed Windows users",
         s(560),
-        s(260),
+        s(290),
         0,
     )
     .ok()?;
@@ -2504,20 +2461,20 @@ fn run_allowed_users_dialog(parent: HWND, client: *mut UiClient, current: &str) 
     win::set_text(win::hwnd_from_id(hwnd, ALLOWED_FIELD), current);
     label(
         hwnd,
-        "Use Windows account names such as PC\\Administrator or Administrator. Each listed account must be a local Administrator; local launcher actions still require UAC approval. Leave blank to allow any member of the local Administrators group; new connections pick up changes.",
+        "Use Windows account names such as PC\\Administrator or Administrator. Each listed account must be a local Administrator. Listed accounts restrict UAC approval, API login, and remote viewer login. Leave blank to allow any local Administrator for UAC only; API and remote login require at least one listed account.",
         s(16),
         s(74),
         s(520),
-        s(74),
+        s(104),
     );
-    label_id(hwnd, "", DLG_ERROR, s(16), s(146), s(520), s(44));
-    button(hwnd, "Save", DLG_OK, s(340), s(210), s(90), s(28), true);
+    label_id(hwnd, "", DLG_ERROR, s(16), s(182), s(520), s(44));
+    button(hwnd, "Save", DLG_OK, s(340), s(240), s(90), s(28), true);
     button(
         hwnd,
         "Cancel",
         DLG_CANCEL,
         s(444),
-        s(210),
+        s(240),
         s(90),
         s(28),
         false,

@@ -25,6 +25,8 @@ pub const UI_PIPE_NAME: &str = r"\\.\pipe\husk-ui";
 pub const SERVICE_NAME: &str = "huskd";
 pub const SERVICE_DISPLAY_NAME: &str = "Husk Sandbox Launcher";
 pub const GRANT_TTL_MS: u64 = 5 * 60 * 1000;
+pub const API_SESSION_IDLE_MS: u64 = 5 * 60 * 1000;
+pub const API_SESSION_MAX_MS: u64 = 6 * 60 * 60 * 1000;
 
 /// Error codes returned through the IPC envelope.
 #[derive(Debug, Clone)]
@@ -820,6 +822,41 @@ pub struct RemoteSession {
     pub session_id: u32,
     pub desktop_name: String,
     pub expires_at: u64,
+    pub last_activity_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApiSession {
+    pub account: String,
+    pub domain: String,
+    pub created_at: u64,
+    pub last_used_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApiSessionInfo {
+    pub account: String,
+    pub domain: String,
+    pub created_at: u64,
+    pub last_used_at: u64,
+    pub expires_at: u64,
+}
+
+impl ApiSession {
+    fn info(&self) -> ApiSessionInfo {
+        ApiSessionInfo {
+            account: self.account.clone(),
+            domain: self.domain.clone(),
+            created_at: self.created_at,
+            last_used_at: self.last_used_at,
+            expires_at: self.created_at.saturating_add(API_SESSION_MAX_MS),
+        }
+    }
+
+    fn expired(&self, now: u64) -> bool {
+        now.saturating_sub(self.last_used_at) >= API_SESSION_IDLE_MS
+            || now.saturating_sub(self.created_at) >= API_SESSION_MAX_MS
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -854,6 +891,7 @@ pub struct ServiceCore {
     pub connections: HashMap<u64, ClientIdentity>,
     pub applock: HashMap<String, applock::AppLockMachine>,
     pub remote_sessions: HashMap<String, RemoteSession>,
+    pub api_sessions: HashMap<String, ApiSession>,
     session_nonces: HashMap<u32, String>,
     ui_senders: HashMap<u64, mpsc::Sender<UiOutgoing>>,
     event_version: u64,
@@ -937,6 +975,7 @@ impl ServiceCore {
             connections: HashMap::new(),
             applock: HashMap::new(),
             remote_sessions: HashMap::new(),
+            api_sessions: HashMap::new(),
             session_nonces: HashMap::new(),
             ui_senders: HashMap::new(),
             event_version: 0,
@@ -949,6 +988,79 @@ impl ServiceCore {
         password: &str,
     ) -> Result<auth::WindowsUser, AuthError> {
         verify_authorized_windows(&*self.credentials, &self.config, username, password)
+    }
+
+    /// API login requires an explicit allowed-user list; a blank list means the API is not ready.
+    pub fn verify_api_credentials(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<auth::WindowsUser, AuthError> {
+        if self.config.allowed_windows_users.is_empty() {
+            return Err(AuthError::NotAuthorized);
+        }
+        self.verify_windows_credentials(username, password)
+    }
+
+    pub fn create_api_session(
+        &mut self,
+        user: &auth::WindowsUser,
+        now: u64,
+    ) -> Result<(String, ApiSessionInfo), ServiceError> {
+        let token = session::generate_nonce().map_err(ServiceError::internal)?;
+        let session = ApiSession {
+            account: user.account.clone(),
+            domain: user.domain.clone(),
+            created_at: now,
+            last_used_at: now,
+        };
+        let info = session.info();
+        self.api_sessions.insert(token.clone(), session);
+        Ok((token, info))
+    }
+
+    pub fn validate_api_session(
+        &mut self,
+        token: &str,
+        now: u64,
+    ) -> Result<ApiSessionInfo, ServiceError> {
+        let expired: Vec<String> = self
+            .api_sessions
+            .iter()
+            .filter(|(_, session)| session.expired(now))
+            .map(|(token, _)| token.clone())
+            .collect();
+        for token in expired {
+            self.api_sessions.remove(&token);
+        }
+        let Some(session) = self.api_sessions.get_mut(token) else {
+            return Err(ServiceError::auth_required(
+                "session is missing or expired; login again",
+            ));
+        };
+        session.last_used_at = now;
+        Ok(session.info())
+    }
+
+    pub fn revoke_api_session(&mut self, token: &str) -> bool {
+        self.api_sessions.remove(token).is_some()
+    }
+
+    fn revoke_disallowed_api_sessions(&mut self) {
+        let allowed = self.config.allowed_windows_users.clone();
+        self.api_sessions.retain(|_, session| {
+            !allowed.is_empty()
+                && allowed.iter().any(|entry| {
+                    auth::allowed_user_matches(
+                        entry,
+                        &auth::WindowsUser {
+                            account: session.account.clone(),
+                            domain: session.domain.clone(),
+                            is_admin: true,
+                        },
+                    )
+                })
+        });
     }
 
     #[cfg(test)]
@@ -1011,6 +1123,11 @@ impl ServiceCore {
             "authenticate" => self.handle_authenticate(connection_id, request, now_ms),
             "uac_approve" => self.handle_uac_approve(connection_id, request, now_ms),
             "set_allowed_users" => self.handle_set_allowed_users(connection_id, request, now_ms),
+            "get_profile" => self.handle_get_profile(request),
+            "get_settings" => self.handle_get_settings(request),
+            "get_allowed_users" => self.handle_get_allowed_users(request),
+            "sessions" => self.handle_sessions(request),
+            "remote_url" => self.handle_remote_url(request),
             "add_profile" => self.handle_add_profile(connection_id, request, now_ms),
             "update_profile" => self.handle_update_profile(connection_id, request, now_ms),
             "remove_profile" => self.handle_remove_profile(connection_id, request, now_ms),
@@ -1079,14 +1196,119 @@ impl ServiceCore {
     }
 
     fn handle_list(&self, request: &Request) -> Response {
+        let profiles: Vec<Value> = self
+            .config
+            .profiles
+            .iter()
+            .map(|profile| self.profile_with_remote_url(profile))
+            .collect();
         Response::ok(
             request.id,
             json!({
                 "api_bind": self.config.api_bind,
                 "remote_base_url": self.config.remote_base_url,
                 "allowed_windows_users": self.config.allowed_windows_users,
-                "profiles": self.config.profiles,
+                "profiles": profiles,
                 "instances": self.instances,
+            }),
+        )
+    }
+
+    fn profile_with_remote_url(&self, profile: &Profile) -> Value {
+        let mut value = serde_json::to_value(profile).unwrap_or(Value::Null);
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "remote_url".into(),
+                json!(crate::remote::remote_url(
+                    &self.config.api_bind,
+                    &self.config.remote_base_url,
+                    &profile.id
+                )),
+            );
+        }
+        value
+    }
+
+    fn handle_get_profile(&self, request: &Request) -> Response {
+        let Some(identifier) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let profile_id = match self.resolve_remote_profile_id(identifier) {
+            Ok(id) => id,
+            Err(error) => return Self::error_response(request.id, error),
+        };
+        let Some(profile) = self.config.find_profile(&profile_id) else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
+        };
+        let instance = self
+            .instances
+            .iter()
+            .find(|instance| instance.record.profile_id == profile_id)
+            .map(|instance| instance.record.clone());
+        Response::ok(
+            request.id,
+            json!({
+                "profile": self.profile_with_remote_url(profile),
+                "instance": instance,
+            }),
+        )
+    }
+
+    fn handle_get_settings(&self, request: &Request) -> Response {
+        Response::ok(
+            request.id,
+            json!({
+                "api_bind": self.config.api_bind,
+                "remote_base_url": self.config.remote_base_url,
+                "allowed_windows_users": self.config.allowed_windows_users,
+                "api_ready": !self.config.allowed_windows_users.is_empty(),
+            }),
+        )
+    }
+
+    fn handle_get_allowed_users(&self, request: &Request) -> Response {
+        Response::ok(
+            request.id,
+            json!({
+                "allowed_windows_users": self.config.allowed_windows_users,
+            }),
+        )
+    }
+
+    fn handle_sessions(&self, request: &Request) -> Response {
+        Response::ok(
+            request.id,
+            json!({"sessions": crate::session::active_session_ids()}),
+        )
+    }
+
+    fn handle_remote_url(&self, request: &Request) -> Response {
+        let Some(identifier) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let profile_id = match self.resolve_remote_profile_id(identifier) {
+            Ok(id) => id,
+            Err(error) => return Self::error_response(request.id, error),
+        };
+        let Some(profile) = self.config.find_profile(&profile_id) else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
+        };
+        if !profile.is_isolated() {
+            return Response::error(
+                request.id,
+                ErrorCode::PolicyFailed,
+                "remote display is only available for isolated profiles",
+            );
+        }
+        Response::ok(
+            request.id,
+            json!({
+                "profile_id": profile_id,
+                "remote_url": crate::remote::remote_url(
+                    &self.config.api_bind,
+                    &self.config.remote_base_url,
+                    &profile_id
+                ),
             }),
         )
     }
@@ -1257,6 +1479,7 @@ impl ServiceCore {
                 self.config.allowed_windows_users = previous;
                 return Self::error_response(request.id, error);
             }
+            self.revoke_disallowed_api_sessions();
         }
         Response::ok(
             request.id,
@@ -1451,7 +1674,10 @@ impl ServiceCore {
             }
             return Self::error_response(request.id, error);
         }
-        Response::ok(request.id, json!({"profile": profile}))
+        Response::ok(
+            request.id,
+            json!({"profile": self.profile_with_remote_url(&profile)}),
+        )
     }
 
     fn handle_update_profile(
@@ -1571,7 +1797,10 @@ impl ServiceCore {
             let _ = self.store.save_config(&self.config);
             return Self::error_response(request.id, error);
         }
-        Response::ok(request.id, json!({"profile": profile}))
+        Response::ok(
+            request.id,
+            json!({"profile": self.profile_with_remote_url(&profile)}),
+        )
     }
 
     fn handle_remove_profile(
@@ -2920,7 +3149,7 @@ impl ServiceCore {
         )
     }
 
-    fn resolve_remote_profile_id(&self, identifier: &str) -> Result<String, ServiceError> {
+    pub fn resolve_remote_profile_id(&self, identifier: &str) -> Result<String, ServiceError> {
         let identifier = identifier.trim();
         if identifier.is_empty() {
             return Err(ServiceError::new(
@@ -3013,6 +3242,7 @@ impl ServiceCore {
                 session_id,
                 desktop_name: desktop_name.clone(),
                 expires_at: now_ms.saturating_add(crate::remote::REMOTE_TOKEN_TTL_MS),
+                last_activity_at: now_ms,
             },
         );
         let event = AuditEvent::new(AuditEventKind::Remote, self.owner_sid.clone(), "ok")
@@ -3029,6 +3259,11 @@ impl ServiceCore {
                 "profile_id": profile_id,
                 "desktop": desktop_name,
                 "frame_interval_ms": crate::remote::REMOTE_FRAME_INTERVAL_MS,
+                "remote_url": crate::remote::remote_url(
+                    &self.config.api_bind,
+                    &self.config.remote_base_url,
+                    &profile_id
+                ),
             }),
         )
     }
@@ -3057,11 +3292,18 @@ impl ServiceCore {
         let expired: Vec<RemoteSession> = self
             .remote_sessions
             .iter()
-            .filter(|(_, session)| session.expires_at <= now)
+            .filter(|(_, session)| {
+                session.expires_at <= now
+                    || now.saturating_sub(session.last_activity_at)
+                        >= crate::remote::REMOTE_IDLE_TIMEOUT_MS
+            })
             .map(|(_, session)| session.clone())
             .collect();
-        self.remote_sessions
-            .retain(|_, session| session.expires_at > now);
+        self.remote_sessions.retain(|_, session| {
+            session.expires_at > now
+                && now.saturating_sub(session.last_activity_at)
+                    < crate::remote::REMOTE_IDLE_TIMEOUT_MS
+        });
         for session in expired {
             let _ = self.send_session_command(
                 session.session_id,
@@ -3167,6 +3409,9 @@ impl ServiceCore {
             "remote_input",
             json!({"desktop_name": session.desktop_name, "event": event}),
         )?;
+        if let Some(remote) = self.remote_sessions.get_mut(token) {
+            remote.last_activity_at = now_ms();
+        }
         Ok(())
     }
 
@@ -5726,6 +5971,57 @@ mod tests {
         assert!(!log.contains("edited-existing-not-in-audit"));
         assert!(!log.contains("edited-dedicated-not-in-audit"));
         assert!(!log.contains("must not apply"));
+    }
+
+    #[test]
+    fn api_sessions_expire_after_idle_or_max_lifetime() {
+        let temp = TempDir::new("api-session");
+        let store = Store::new(&temp.0);
+        let mut core = ServiceCore::new(OWNER.to_string(), store).unwrap();
+        let user = auth::WindowsUser {
+            account: "Admin".into(),
+            domain: "PC".into(),
+            is_admin: true,
+        };
+        let (token, info) = core.create_api_session(&user, 1_000).unwrap();
+        assert_eq!(info.expires_at, 1_000 + API_SESSION_MAX_MS);
+        let last = 1_000 + API_SESSION_IDLE_MS - 1;
+        assert!(core.validate_api_session(&token, last).is_ok());
+        let last = last + API_SESSION_IDLE_MS - 1;
+        assert!(core.validate_api_session(&token, last).is_ok());
+        assert!(
+            core.validate_api_session(&token, last + API_SESSION_IDLE_MS)
+                .is_err()
+        );
+        let (long_token, _) = core.create_api_session(&user, 0).unwrap();
+        core.api_sessions.get_mut(&long_token).unwrap().last_used_at = API_SESSION_MAX_MS;
+        assert!(
+            core.validate_api_session(&long_token, API_SESSION_MAX_MS)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn remote_sessions_expire_without_input_after_thirty_minutes() {
+        assert_eq!(crate::remote::REMOTE_IDLE_TIMEOUT_MS, 30 * 60 * 1000);
+        let temp = TempDir::new("remote-idle");
+        let store = Store::new(&temp.0);
+        let mut core = ServiceCore::new(OWNER.to_string(), store).unwrap();
+        core.remote_sessions.insert(
+            "token".into(),
+            RemoteSession {
+                profile_id: "profile".into(),
+                session_id: 1,
+                desktop_name: r"WinSta0\HuskSandbox-test".into(),
+                expires_at: u64::MAX,
+                last_activity_at: 0,
+            },
+        );
+        let error = core
+            .remote_validate_request("profile", "token")
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::AuthRequired);
+        assert!(core.remote_sessions.is_empty());
     }
 
     #[test]

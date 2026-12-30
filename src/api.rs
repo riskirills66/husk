@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::auth::{self, AuthPurpose};
 use crate::ipc::{ErrorCode, Request};
-use crate::service::{ClientIdentity, ServiceCore, now_ms};
+use crate::service::{ApiSessionInfo, ClientIdentity, ServiceCore, now_ms};
 
 pub const API_BIND_ADDR: &str = "127.0.0.1:8765";
 pub const OPENAPI_PATH: &str = "/openapi.json";
@@ -201,15 +201,279 @@ fn openapi_spec(bind_addr: &str) -> Value {
         "info": {
             "title": "Husk Sandbox API",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Management API for the Husk Windows sandbox launcher. It defaults to loopback (127.0.0.1:8765); set config api_bind to expose it to another device. Authenticate with a Windows local administrator username and password using HTTP Basic auth; each request is validated live against Windows. Remote display streams only the selected isolated sandbox desktop over WebSocket as lossless zlib-compressed RGB framebuffer updates; it never captures or controls the host desktop."
+            "description": "Management API for the Husk Windows sandbox launcher. Login with a local Administrator account listed in allowed_windows_users via POST /api/auth/login, then send the returned session token as Authorization: Bearer. Sessions expire after 5 minutes idle or 6 hours maximum. A blank allowed_windows_users list disables API login. Remote display streams only the selected isolated sandbox desktop over WebSocket; 30 minutes without remote input disconnects the stream."
         },
         "servers": [{"url": format!("http://{bind_addr}")}],
         "components": {
             "securitySchemes": {
-                "basicAuth": {"type": "http", "scheme": "basic", "description": "Windows local administrator username and password"}
+                "sessionAuth": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "bearerFormat": "Husk session token",
+                    "description": "Session token returned by POST /api/auth/login. Required on all /api routes except login."
+                }
+            },
+            "parameters": {
+                "ProfileId": {
+                    "name": "id",
+                    "in": "path",
+                    "required": true,
+                    "schema": {"type": "string"}
+                }
+            },
+            "schemas": {
+                "Error": {
+                    "type": "object",
+                    "properties": {
+                        "ok": {"type": "boolean"},
+                        "error": {
+                            "type": "object",
+                            "properties": {
+                                "code": {"type": "string"},
+                                "message": {"type": "string"}
+                            },
+                            "required": ["code", "message"]
+                        }
+                    },
+                    "required": ["ok", "error"]
+                },
+                "LoginRequest": {
+                    "type": "object",
+                    "properties": {
+                        "username": {"type": "string", "description": "Windows account such as PC\\Administrator or Administrator"},
+                        "password": {"type": "string", "format": "password"}
+                    },
+                    "required": ["username", "password"]
+                },
+                "Session": {
+                    "type": "object",
+                    "properties": {
+                        "account": {"type": "string"},
+                        "domain": {"type": "string"},
+                        "username": {"type": "string"},
+                        "idle_timeout_seconds": {"type": "integer", "example": 300},
+                        "max_lifetime_seconds": {"type": "integer", "example": 21600},
+                        "expires_at_ms": {"type": "integer"},
+                        "last_used_at_ms": {"type": "integer"}
+                    }
+                },
+                "LoginResponse": {
+                    "type": "object",
+                    "properties": {
+                        "token": {"type": "string"},
+                        "account": {"type": "string"},
+                        "domain": {"type": "string"},
+                        "username": {"type": "string"},
+                        "idle_timeout_seconds": {"type": "integer", "example": 300},
+                        "max_lifetime_seconds": {"type": "integer", "example": 21600},
+                        "expires_at_ms": {"type": "integer"},
+                        "last_used_at_ms": {"type": "integer"}
+                    },
+                    "required": ["token"]
+                },
+                "AllowedUsers": {
+                    "type": "object",
+                    "properties": {
+                        "allowed_windows_users": {"type": "array", "items": {"type": "string"}}
+                    }
+                },
+                "AllowedUsersRequest": {
+                    "type": "object",
+                    "properties": {
+                        "users": {"type": "array", "items": {"type": "string"}}
+                    },
+                    "required": ["users"]
+                },
+                "Settings": {
+                    "type": "object",
+                    "properties": {
+                        "api_bind": {"type": "string"},
+                        "remote_base_url": {"type": "string"},
+                        "allowed_windows_users": {"type": "array", "items": {"type": "string"}},
+                        "api_ready": {"type": "boolean"}
+                    }
+                },
+                "HelperRule": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "path": {"type": "string", "nullable": true}
+                    },
+                    "required": ["name"]
+                },
+                "AppLock": {
+                    "type": "object",
+                    "properties": {
+                        "enabled": {"type": "boolean"},
+                        "idle_timeout_ms": {"type": "integer"}
+                    }
+                },
+                "EndpointRule": {
+                    "type": "object",
+                    "properties": {
+                        "protocol": {"type": "string", "enum": ["tcp", "udp"]},
+                        "remote": {"type": "string"},
+                        "port": {"type": "integer"}
+                    },
+                    "required": ["protocol", "remote", "port"]
+                },
+                "Profile": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "description": "Generated when omitted"},
+                        "name": {"type": "string"},
+                        "executable": {"type": "string"},
+                        "app_id": {"type": "string"},
+                        "process_names": {"type": "array", "items": {"type": "string"}},
+                        "helper_rules": {"type": "array", "items": {"$ref": "#/components/schemas/HelperRule"}},
+                        "launch_mode": {"type": "string", "enum": ["isolated", "launcher_only"]},
+                        "identity_mode": {"type": "string", "enum": ["dedicated_user", "existing_user"], "nullable": true},
+                        "permitted_paths": {"type": "array", "items": {"type": "string"}},
+                        "runtime_dlls": {"type": "array", "items": {"type": "string"}},
+                        "network_policy": {"type": "string", "enum": ["allow", "block", "restrict"]},
+                        "network_endpoints": {"type": "array", "items": {"$ref": "#/components/schemas/EndpointRule"}},
+                        "applock": {"$ref": "#/components/schemas/AppLock"},
+                        "sandbox_guid": {"type": "string", "nullable": true},
+                        "dedicated_user_name": {"type": "string", "nullable": true},
+                        "dedicated_user_sid": {"type": "string", "nullable": true},
+                        "cleanup_required": {"type": "boolean"},
+                        "remote_url": {"type": "string", "readOnly": true}
+                    },
+                    "required": ["name", "executable", "app_id", "process_names", "launch_mode"]
+                },
+                "LaunchRecord": {
+                    "type": "object",
+                    "properties": {
+                        "instance_id": {"type": "string"},
+                        "profile_id": {"type": "string"},
+                        "owner_sid": {"type": "string"},
+                        "session_id": {"type": "integer"},
+                        "pid": {"type": "integer"},
+                        "start_time": {"type": "string"},
+                        "launch_mode": {"type": "string"},
+                        "identity_mode": {"type": "string", "nullable": true},
+                        "identity_sid": {"type": "string", "nullable": true},
+                        "identity_name": {"type": "string", "nullable": true},
+                        "appcontainer_sid": {"type": "string", "nullable": true},
+                        "desktop_name": {"type": "string"},
+                        "applock_idle_timeout_ms": {"type": "integer"},
+                        "applock_enabled": {"type": "boolean"},
+                        "state": {"type": "string", "enum": ["running", "locked", "stopped", "terminated_unauthorized"]},
+                        "terminal_status": {"type": "string", "nullable": true}
+                    }
+                },
+                "Instance": {
+                    "type": "object",
+                    "properties": {
+                        "record": {"$ref": "#/components/schemas/LaunchRecord"},
+                        "instance_number": {"type": "integer"},
+                        "restart_required": {"type": "boolean"}
+                    }
+                },
+                "ApplicationList": {
+                    "type": "object",
+                    "properties": {
+                        "api_bind": {"type": "string"},
+                        "remote_base_url": {"type": "string"},
+                        "allowed_windows_users": {"type": "array", "items": {"type": "string"}},
+                        "profiles": {"type": "array", "items": {"$ref": "#/components/schemas/Profile"}},
+                        "instances": {"type": "array", "items": {"$ref": "#/components/schemas/Instance"}}
+                    }
+                },
+                "ApplicationDetail": {
+                    "type": "object",
+                    "properties": {
+                        "profile": {"$ref": "#/components/schemas/Profile"},
+                        "instance": {"$ref": "#/components/schemas/Instance"}
+                    }
+                },
+                "VfsEntry": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "is_dir": {"type": "boolean"},
+                        "size": {"type": "integer"}
+                    }
+                },
+                "VfsList": {
+                    "type": "object",
+                    "properties": {
+                        "entries": {"type": "array", "items": {"$ref": "#/components/schemas/VfsEntry"}}
+                    }
+                },
+                "VfsContent": {
+                    "type": "object",
+                    "properties": {"content": {"type": "string"}}
+                },
+                "VfsWriteRequest": {
+                    "type": "object",
+                    "properties": {"content": {"type": "string"}},
+                    "required": ["content"]
+                },
+                "VfsImportRequest": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "source_path": {"type": "string"}
+                    },
+                    "required": ["path", "source_path"]
+                },
+                "BackupSummary": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "profile_id": {"type": "string"},
+                        "files": {"type": "integer"},
+                        "directories": {"type": "integer"},
+                        "bytes": {"type": "integer"},
+                        "registry_hive": {"type": "boolean"}
+                    }
+                },
+                "BackupRequest": {
+                    "type": "object",
+                    "properties": {"destination_path": {"type": "string"}}
+                },
+                "RestoreRequest": {
+                    "type": "object",
+                    "properties": {"backup_path": {"type": "string"}},
+                    "required": ["backup_path"]
+                },
+                "LaunchRequest": {
+                    "type": "object",
+                    "properties": {"session_id": {"type": "integer", "nullable": true}}
+                },
+                "DeleteRequest": {
+                    "type": "object",
+                    "properties": {"delete_user": {"type": "boolean"}}
+                },
+                "PathsRequest": {
+                    "type": "object",
+                    "properties": {"paths": {"type": "array", "items": {"type": "string"}}},
+                    "required": ["paths"]
+                },
+                "NetworkRequest": {
+                    "type": "object",
+                    "properties": {
+                        "policy": {"type": "string", "enum": ["allow", "block", "restrict"]},
+                        "endpoints": {"type": "array", "items": {"$ref": "#/components/schemas/EndpointRule"}}
+                    },
+                    "required": ["policy"]
+                },
+                "IdentityRequest": {
+                    "type": "object",
+                    "properties": {"identity_mode": {"type": "string", "enum": ["dedicated_user", "existing_user"]}},
+                    "required": ["identity_mode"]
+                },
+                "RemoteUrl": {
+                    "type": "object",
+                    "properties": {
+                        "profile_id": {"type": "string"},
+                        "remote_url": {"type": "string"}
+                    }
+                }
             }
         },
-        "security": [{"basicAuth": []}],
+        "security": [{"sessionAuth": []}],
         "paths": {
             "/health": {
                 "get": {
@@ -229,100 +493,281 @@ fn openapi_spec(bind_addr: &str) -> Value {
                 "get": {
                     "summary": "Swagger UI",
                     "security": [],
-                    "responses": {"200": {"description": "HTML documentation"}}
-                }
-            },
-            "/api/applications": {
-                "get": {
-                    "summary": "List configured applications and instances",
-                    "responses": {
-                        "200": {"description": "Applications and instances"},
-                        "401": {"description": "Missing or invalid Windows administrator credentials"}
-                    }
-                }
-            },
-            "/api/applications/{id}/launch": {
-                "post": {
-                    "summary": "Launch or switch to an application",
-                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
-                    "requestBody": {"required": false, "content": {"application/json": {"schema": {"type": "object", "properties": {"session_id": {"type": "integer"}}}}}},
-                    "responses": {"200": {"description": "Launch result"}}
-                }
-            },
-            "/api/applications/{id}/terminate": {
-                "post": {
-                    "summary": "Terminate a running application",
-                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
-                    "responses": {"200": {"description": "Termination result"}}
-                }
-            },
-            "/api/applications/{id}/backup": {
-                "post": {
-                    "summary": "Create a single-file VFS and identity backup",
-                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
-                    "requestBody": {"required": false, "content": {"application/json": {"schema": {"type": "object", "properties": {"destination_path": {"type": "string"}}}}}},
-                    "responses": {"200": {"description": "Backup summary"}}
-                }
-            },
-            "/api/applications/{id}/vfs": {
-                "get": {
-                    "summary": "List a directory in the virtual filesystem",
-                    "parameters": [
-                        {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}},
-                        {"name": "path", "in": "query", "required": false, "schema": {"type": "string"}}
-                    ],
-                    "responses": {"200": {"description": "Virtual filesystem entries"}}
-                }
-            },
-            "/api/restore": {
-                "post": {
-                    "summary": "Restore an application from a .huskbackup file",
-                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["backup_path"], "properties": {"backup_path": {"type": "string"}}}}}},
-                    "responses": {"200": {"description": "Restore result"}}
+                    "responses": {"200": {"description": "HTML documentation with login helper"}}
                 }
             },
             "/remote/{id}": {
                 "get": {
                     "summary": "Per-container web remote desktop page",
-                    "description": "Prompts for Windows administrator credentials and streams only the selected isolated container's desktop.",
+                    "description": "Public HTML login page; it logs in through POST /api/auth/login and starts the remote display over WebSocket.",
+                    "security": [],
                     "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
                     "responses": {"200": {"description": "Remote viewer HTML"}}
+                }
+            },
+            "/api/auth/login": {
+                "post": {
+                    "summary": "Login with a listed Windows local Administrator account",
+                    "security": [],
+                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LoginRequest"}}}},
+                    "responses": {
+                        "200": {"description": "Session token", "content": {"application/json": {"schema": {"type": "object", "properties": {"ok": {"type": "boolean"}, "result": {"$ref": "#/components/schemas/LoginResponse"}}}}}},
+                        "400": {"description": "Invalid request"},
+                        "401": {"description": "Invalid Windows credentials or account not allowed"},
+                        "403": {"description": "allowed_windows_users is blank; API is not ready"},
+                        "429": {"description": "Too many login attempts"}
+                    }
+                }
+            },
+            "/api/auth/logout": {
+                "post": {
+                    "summary": "Revoke the current session token",
+                    "responses": {"200": {"description": "Logged out"}, "401": {"description": "Missing or expired session"}}
+                }
+            },
+            "/api/auth/session": {
+                "get": {
+                    "summary": "Inspect the current session",
+                    "responses": {"200": {"description": "Session details and remaining lifetime"}, "401": {"description": "Missing or expired session"}}
+                }
+            },
+            "/api/sessions": {
+                "get": {
+                    "summary": "List active interactive Windows session IDs for launch",
+                    "responses": {"200": {"description": "Active session IDs"}, "401": {"description": "Not authenticated"}}
+                }
+            },
+            "/api/settings": {
+                "get": {
+                    "summary": "Read API bind, remote base URL, and allowed users",
+                    "responses": {"200": {"description": "Settings", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Settings"}}}}}
+                }
+            },
+            "/api/settings/api-bind": {
+                "put": {
+                    "summary": "Change API listener address and optional remote base URL",
+                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {"api_bind": {"type": "string"}, "remote_base_url": {"type": "string"}}, "required": ["api_bind"]}}}},
+                    "responses": {"200": {"description": "Updated settings"}, "400": {"description": "Invalid address"}, "401": {"description": "Not authenticated"}}
+                }
+            },
+            "/api/settings/allowed-users": {
+                "get": {
+                    "summary": "Read allowed Windows users",
+                    "responses": {"200": {"description": "Allowed users", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AllowedUsers"}}}}}
+                },
+                "put": {
+                    "summary": "Replace allowed Windows users",
+                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AllowedUsersRequest"}}}},
+                    "responses": {"200": {"description": "Updated allowed users"}, "400": {"description": "Invalid account list"}, "401": {"description": "Not authenticated"}}
+                }
+            },
+            "/api/applications": {
+                "get": {
+                    "summary": "List configured sandboxes, instances, and remote URLs",
+                    "responses": {"200": {"description": "Applications and instances", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApplicationList"}}}}, "401": {"description": "Not authenticated"}}
+                },
+                "post": {
+                    "summary": "Add a sandbox profile",
+                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Profile"}}}},
+                    "responses": {"200": {"description": "Created profile"}, "400": {"description": "Invalid profile"}, "401": {"description": "Not authenticated"}, "409": {"description": "Profile or sandbox GUID already exists"}}
+                }
+            },
+            "/api/applications/{id}": {
+                "get": {
+                    "summary": "Get one sandbox profile and instance",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "responses": {"200": {"description": "Profile detail", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApplicationDetail"}}}}, "401": {"description": "Not authenticated"}, "404": {"description": "Profile not found"}}
+                },
+                "put": {
+                    "summary": "Update a sandbox profile",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Profile"}}}},
+                    "responses": {"200": {"description": "Updated profile"}, "400": {"description": "Invalid profile"}, "401": {"description": "Not authenticated"}, "404": {"description": "Profile not found"}}
+                },
+                "delete": {
+                    "summary": "Remove a stopped sandbox profile",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "responses": {"200": {"description": "Profile removed"}, "401": {"description": "Not authenticated"}, "404": {"description": "Profile not found"}, "409": {"description": "Profile is still running"}}
+                }
+            },
+            "/api/applications/{id}/launch": {
+                "post": {
+                    "summary": "Launch or switch to a sandbox",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "requestBody": {"required": false, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LaunchRequest"}}}},
+                    "responses": {"200": {"description": "Launch instance"}, "401": {"description": "Not authenticated"}, "409": {"description": "No active interactive session or profile conflict"}}
+                }
+            },
+            "/api/applications/{id}/terminate": {
+                "post": {
+                    "summary": "Terminate a running sandbox",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "responses": {"200": {"description": "Terminated"}, "401": {"description": "Not authenticated"}, "404": {"description": "No running instance"}}
+                }
+            },
+            "/api/applications/{id}/lock": {
+                "post": {
+                    "summary": "Lock an isolated sandbox (AppLock)",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "responses": {"200": {"description": "Locked"}, "401": {"description": "Not authenticated"}, "409": {"description": "Sandbox cannot be locked"}}
+                }
+            },
+            "/api/applications/{id}/unlock": {
+                "post": {
+                    "summary": "Unlock a locked isolated sandbox",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "responses": {"200": {"description": "Unlocked"}, "401": {"description": "Not authenticated"}, "409": {"description": "Sandbox is not locked"}}
+                }
+            },
+            "/api/applications/{id}/switch": {
+                "post": {
+                    "summary": "Switch the active desktop to this sandbox",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "responses": {"200": {"description": "Switched"}, "401": {"description": "Not authenticated"}, "404": {"description": "No running instance"}}
+                }
+            },
+            "/api/applications/{id}/minimize": {
+                "post": {
+                    "summary": "Minimize this sandbox to the Husk launcher",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "responses": {"200": {"description": "Minimized"}, "401": {"description": "Not authenticated"}}
+                }
+            },
+            "/api/applications/{id}/reset": {
+                "post": {
+                    "summary": "Reset sandbox data while keeping the profile",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "responses": {"200": {"description": "Reset complete"}, "401": {"description": "Not authenticated"}, "409": {"description": "Cleanup required"}}
+                }
+            },
+            "/api/applications/{id}/delete": {
+                "post": {
+                    "summary": "Delete sandbox data and optionally its dedicated user",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "requestBody": {"required": false, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DeleteRequest"}}}},
+                    "responses": {"200": {"description": "Deleted"}, "401": {"description": "Not authenticated"}}
+                }
+            },
+            "/api/applications/{id}/permitted-paths": {
+                "put": {
+                    "summary": "Replace permitted host paths",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PathsRequest"}}}},
+                    "responses": {"200": {"description": "Updated profile"}, "400": {"description": "Invalid path"}, "401": {"description": "Not authenticated"}}
+                }
+            },
+            "/api/applications/{id}/network": {
+                "put": {
+                    "summary": "Replace network policy and endpoints",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/NetworkRequest"}}}},
+                    "responses": {"200": {"description": "Updated profile"}, "400": {"description": "Invalid network policy"}, "401": {"description": "Not authenticated"}}
+                }
+            },
+            "/api/applications/{id}/identity": {
+                "put": {
+                    "summary": "Change identity mode for an isolated profile",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/IdentityRequest"}}}},
+                    "responses": {"200": {"description": "Updated profile"}, "400": {"description": "Invalid identity change"}, "401": {"description": "Not authenticated"}}
+                }
+            },
+            "/api/applications/{id}/backup": {
+                "post": {
+                    "summary": "Create a single-file VFS and identity backup",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "requestBody": {"required": false, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/BackupRequest"}}}},
+                    "responses": {"200": {"description": "Backup summary", "content": {"application/json": {"schema": {"type": "object", "properties": {"backup": {"$ref": "#/components/schemas/BackupSummary"}}}}}}, "401": {"description": "Not authenticated"}, "409": {"description": "Stop the sandbox before backup"}}
+                }
+            },
+            "/api/restore": {
+                "post": {
+                    "summary": "Restore a sandbox from a .huskbackup file",
+                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RestoreRequest"}}}},
+                    "responses": {"200": {"description": "Restored profile; VFS applies on next launch"}, "400": {"description": "Invalid backup"}, "401": {"description": "Not authenticated"}, "409": {"description": "Sandbox is running or GUID conflict"}}
+                }
+            },
+            "/api/applications/{id}/vfs": {
+                "get": {
+                    "summary": "List a directory in the isolated sandbox virtual filesystem as JSON",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}, {"name": "path", "in": "query", "required": false, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "Directory entries", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/VfsList"}}}}, "401": {"description": "Not authenticated"}, "403": {"description": "VFS denied or not an isolated profile"}}
+                },
+                "delete": {
+                    "summary": "Delete a file or directory from the sandbox VFS",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}, {"name": "path", "in": "query", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "Deleted"}, "401": {"description": "Not authenticated"}, "403": {"description": "VFS denied"}}
+                }
+            },
+            "/api/applications/{id}/vfs/file": {
+                "get": {
+                    "summary": "Read a UTF-8 text file from the sandbox VFS",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}, {"name": "path", "in": "query", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "Text content", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/VfsContent"}}}}, "401": {"description": "Not authenticated"}, "403": {"description": "VFS denied"}}
+                },
+                "put": {
+                    "summary": "Write a UTF-8 text file to the sandbox VFS",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}, {"name": "path", "in": "query", "required": true, "schema": {"type": "string"}}],
+                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/VfsWriteRequest"}}}},
+                    "responses": {"200": {"description": "Saved"}, "401": {"description": "Not authenticated"}, "403": {"description": "VFS denied"}}
+                }
+            },
+            "/api/applications/{id}/vfs/import": {
+                "post": {
+                    "summary": "Import a host file into the sandbox VFS",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/VfsImportRequest"}}}},
+                    "responses": {"200": {"description": "Imported"}, "401": {"description": "Not authenticated"}, "403": {"description": "VFS denied"}}
+                }
+            },
+            "/api/applications/{id}/vfs/browser": {
+                "post": {
+                    "summary": "Open the sandbox VFS directory in local Explorer++",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "requestBody": {"required": false, "content": {"application/json": {"schema": {"type": "object", "properties": {"path": {"type": "string"}}}}}},
+                    "responses": {"200": {"description": "Explorer++ launched"}, "401": {"description": "Not authenticated"}, "409": {"description": "No active interactive session"}}
+                }
+            },
+            "/api/applications/{id}/remote/url": {
+                "get": {
+                    "summary": "Return the canonical copyable VNC remote URL",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "responses": {"200": {"description": "Remote URL", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RemoteUrl"}}}}, "401": {"description": "Not authenticated"}, "404": {"description": "Profile not found"}}
                 }
             },
             "/api/applications/{id}/remote/start": {
                 "post": {
                     "summary": "Start a per-container remote display session",
-                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
-                    "responses": {"200": {"description": "Remote display token"}, "401": {"description": "Missing or invalid Windows administrator credentials"}}
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "responses": {"200": {"description": "Remote token, desktop, interval, and URL"}, "401": {"description": "Not authenticated"}, "409": {"description": "Sandbox is not running and unlocked"}}
                 }
             },
             "/api/applications/{id}/remote/ws": {
                 "get": {
                     "summary": "WebSocket RFB-style desktop stream",
-                    "description": "Upgrade with ?token=<remote-token>. Server sends binary FramebufferUpdate messages: 4-byte update header, then rectangles x,y,width,height, custom encoding HUZ1, payload length, and zlib-compressed RGB24 pixels (changed 64x64 tiles). Client sends text JSON batches of mouse/keyboard/wheel/text events on the same socket.",
-                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "token", "in": "query", "required": true, "schema": {"type": "string"}}],
-                    "responses": {"101": {"description": "Switching Protocols"}, "401": {"description": "Missing or invalid remote token"}}
+                    "security": [],
+                    "description": "Upgrade with ?token=<remote-token> (or Authorization: Bearer <remote-token>). Server sends binary FramebufferUpdate messages using custom encoding HUZ1 with zlib RGB24 tiles; client sends JSON input batches. The stream disconnects after 30 minutes without remote input.",
+                    "parameters": [
+                        {"$ref": "#/components/parameters/ProfileId"},
+                        {"name": "token", "in": "query", "required": true, "schema": {"type": "string"}}
+                    ],
+                    "responses": {"101": {"description": "Switching Protocols"}, "401": {"description": "Invalid or expired remote token"}}
                 }
             },
             "/api/applications/{id}/remote/clipboard": {
                 "get": {
                     "summary": "Read the selected container's clipboard text",
-                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
-                    "responses": {"200": {"description": "Clipboard text"}, "401": {"description": "Missing or invalid remote token"}}
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "description": "Accepts either a husk session Bearer token or the remote display Bearer token.",
+                    "responses": {"200": {"description": "Clipboard text"}, "401": {"description": "Invalid token"}}
                 }
             },
             "/api/applications/{id}/remote/end": {
                 "post": {
-                    "summary": "End a per-container remote display session",
-                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
-                    "responses": {"200": {"description": "Remote session ended"}, "401": {"description": "Missing or invalid remote token"}}
-                }
-            },
-            "/api/rpc": {
-                "post": {
-                    "summary": "Invoke any management RPC method",
-                    "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["method"], "properties": {"method": {"type": "string"}, "params": {"type": "object"}, "session_id": {"type": "integer"}}}}}},
-                    "responses": {"200": {"description": "RPC response"}}
+                    "summary": "End the selected container's remote display session",
+                    "parameters": [{"$ref": "#/components/parameters/ProfileId"}],
+                    "description": "Accepts either a husk session Bearer token or the remote display Bearer token.",
+                    "responses": {"200": {"description": "Remote session ended"}, "401": {"description": "Invalid token"}}
                 }
             }
         }
@@ -389,7 +834,7 @@ const connectBtn = document.getElementById('connect');
 const disconnectBtn = document.getElementById('disconnect');
 const remoteStatus = document.getElementById('remote-status');
 const stage = document.getElementById('stage');
-let ws = null, token = '', running = false, connecting = false, flushing = false, pending = [], frames = 0;
+let ws = null, token = '', sessionToken = '', running = false, connecting = false, flushing = false, pending = [], frames = 0;
 let decoding = false, frameQueue = [], imageData = null;
 const extended = new Set(['Insert','Delete','Home','End','PageUp','PageDown','ArrowLeft','ArrowRight','ArrowUp','ArrowDown','NumLock','NumpadEnter','NumpadDivide','NumpadMultiply','NumpadSubtract','NumpadAdd','ControlRight','AltRight']);
 const vkMap = {Backspace:8,Tab:9,Enter:13,ShiftLeft:16,ShiftRight:16,ControlLeft:17,ControlRight:17,AltLeft:18,AltRight:18,Pause:19,CapsLock:20,Escape:27,Space:32,PageUp:33,PageDown:34,End:35,Home:36,ArrowLeft:37,ArrowUp:38,ArrowRight:39,ArrowDown:40,Insert:45,Delete:46,Digit0:48,Digit1:49,Digit2:50,Digit3:51,Digit4:52,Digit5:53,Digit6:54,Digit7:55,Digit8:56,Digit9:57,KeyA:65,KeyB:66,KeyC:67,KeyD:68,KeyE:69,KeyF:70,KeyG:71,KeyH:72,KeyI:73,KeyJ:74,KeyK:75,KeyL:76,KeyM:77,KeyN:78,KeyO:79,KeyP:80,KeyQ:81,KeyR:82,KeyS:83,KeyT:84,KeyU:85,KeyV:86,KeyW:87,KeyX:88,KeyY:89,KeyZ:90,MetaLeft:91,MetaRight:92,ContextMenu:93,Numpad0:96,Numpad1:97,Numpad2:98,Numpad3:99,Numpad4:100,Numpad5:101,Numpad6:102,Numpad7:103,Numpad8:104,Numpad9:105,NumpadMultiply:106,NumpadAdd:107,NumpadSubtract:109,NumpadDecimal:110,NumpadDivide:111,F1:112,F2:113,F3:114,F4:115,F5:116,F6:117,F7:118,F8:119,F9:120,F10:121,F11:122,F12:123,NumLock:144,ScrollLock:145,Semicolon:186,Equal:187,Comma:188,Minus:189,Period:190,Slash:191,Backquote:192,BracketLeft:219,Backslash:220,BracketRight:221,Quote:222};
@@ -425,12 +870,6 @@ function setConnecting(value) {
   connectBtn.disabled = value;
   username.disabled = value;
   password.disabled = value;
-}
-function basicAuthorization(user, secret) {
-  const bytes = new TextEncoder().encode(user + ':' + secret);
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return 'Basic ' + btoa(binary);
 }
 function queueEvent(event) {
   if (!running || !ws || ws.readyState !== 1) return;
@@ -570,7 +1009,11 @@ async function start() {
   setConnecting(true);
   setStatus('Connecting…');
   try {
-    const response = await fetch(api + '/start', {method:'POST', headers:{'Authorization': basicAuthorization(user, secret), 'Content-Type':'application/json'}, body:'{}'});
+    const loginResponse = await fetch('/api/auth/login', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({username:user, password:secret})});
+    const login = await loginResponse.json();
+    if (!loginResponse.ok || !login.ok) throw new Error((login.error && login.error.message) || ('HTTP ' + loginResponse.status));
+    sessionToken = login.result.token;
+    const response = await fetch(api + '/start', {method:'POST', headers:{'Authorization':'Bearer ' + sessionToken, 'Content-Type':'application/json'}, body:'{}'});
     const data = await response.json();
     if (!response.ok || !data.ok) throw new Error((data.error && data.error.message) || ('HTTP ' + response.status));
     token = data.result.token;
@@ -585,9 +1028,11 @@ async function start() {
 }
 async function stop(sendEnd) {
   const oldToken = token;
+  const oldSession = sessionToken;
   const oldSocket = ws;
   ws = null;
   token = '';
+  sessionToken = '';
   setConnecting(false);
   if (running) setRunning(false);
   frameQueue = [];
@@ -596,6 +1041,9 @@ async function stop(sendEnd) {
   if (sendEnd && oldToken) {
     try { await fetch(api + '/end', {method:'POST', headers:{'Authorization':'Bearer ' + oldToken}}); } catch (error) {}
   }
+  if (oldSession) {
+    try { await fetch('/api/auth/logout', {method:'POST', headers:{'Authorization':'Bearer ' + oldSession}}); } catch (error) {}
+  }
   statusEl.textContent = 'Disconnected';
 }
 form.addEventListener('submit', event => { event.preventDefault(); start(); });
@@ -603,6 +1051,9 @@ disconnectBtn.addEventListener('click', () => stop(true));
 window.addEventListener('beforeunload', () => {
   if (ws && token) {
     fetch(api + '/end', {method:'POST', headers:{'Authorization':'Bearer ' + token}, keepalive:true});
+  }
+  if (sessionToken) {
+    fetch('/api/auth/logout', {method:'POST', headers:{'Authorization':'Bearer ' + sessionToken}, keepalive:true});
   }
 });
 canvas.addEventListener('mousemove', event => { if (!running) return; const p = norm(event); queueEvent({type:'mousemove', x:p.x, y:p.y}); });
@@ -643,22 +1094,21 @@ canvas.addEventListener('keyup', event => {
     template.replace("__PROFILE__", &id_json)
 }
 
-fn remote_token(request: &HttpRequest) -> Result<&str, HttpResponse> {
-    bearer_token(request).ok_or_else(|| {
-        error_response(
-            401,
-            "auth_required",
-            "Provide a remote display token as a Bearer token.",
-        )
-    })
-}
-
 fn handle_remote_route(
     core: &Arc<Mutex<ServiceCore>>,
     request: &HttpRequest,
     profile_id: &str,
     operation: &str,
 ) -> HttpResponse {
+    if request.method == "GET" && operation == "url" {
+        return call_rpc(
+            core,
+            request,
+            "remote_url",
+            json!({"profile_id": profile_id}),
+            None,
+        );
+    }
     if request.method == "POST" && operation == "start" {
         return call_rpc(
             core,
@@ -675,30 +1125,57 @@ fn handle_remote_route(
             "remote WebSocket upgrades must use the GET /remote/ws endpoint",
         );
     }
-    if operation == "clipboard" && request.method == "GET" {
-        let token = match remote_token(request) {
-            Ok(token) => token,
-            Err(response) => return response,
+    let is_clipboard = operation == "clipboard" && request.method == "GET";
+    let is_end = operation == "end" && request.method == "POST";
+    if is_clipboard || is_end {
+        let Some(token) = bearer_token(request) else {
+            return error_response(
+                401,
+                "auth_required",
+                "Provide a session token or remote display token as a Bearer token.",
+            );
         };
         let Ok(mut guard) = core.lock() else {
             return error_response(500, "internal", "service lock poisoned");
         };
-        return match guard.remote_clipboard_request(profile_id, token) {
-            Ok(text) => json_response(200, &json!({"ok": true, "text": text})),
-            Err(error) => {
-                error_response(status_for_error(error.code), "remote_error", &error.message)
+        let remote_token = if guard.validate_api_session(token, now_ms()).is_ok() {
+            let resolved = match guard.resolve_remote_profile_id(profile_id) {
+                Ok(id) => id,
+                Err(error) => {
+                    return error_response(
+                        status_for_error(error.code),
+                        "remote_error",
+                        &error.message,
+                    );
+                }
+            };
+            match guard
+                .remote_sessions
+                .iter()
+                .find(|(_, session)| session.profile_id == resolved)
+                .map(|(token, _)| token.clone())
+            {
+                Some(token) => token,
+                None => {
+                    return error_response(
+                        409,
+                        "conflict",
+                        "no active remote session exists for this container",
+                    );
+                }
             }
+        } else {
+            token.to_string()
         };
-    }
-    if operation == "end" && request.method == "POST" {
-        let token = match remote_token(request) {
-            Ok(token) => token,
-            Err(response) => return response,
-        };
-        let Ok(mut guard) = core.lock() else {
-            return error_response(500, "internal", "service lock poisoned");
-        };
-        return match guard.remote_end_request(profile_id, token) {
+        if is_clipboard {
+            return match guard.remote_clipboard_request(profile_id, &remote_token) {
+                Ok(text) => json_response(200, &json!({"ok": true, "text": text})),
+                Err(error) => {
+                    error_response(status_for_error(error.code), "remote_error", &error.message)
+                }
+            };
+        }
+        return match guard.remote_end_request(profile_id, &remote_token) {
             Ok(()) => json_response(200, &json!({"ok": true})),
             Err(error) => {
                 error_response(status_for_error(error.code), "remote_error", &error.message)
@@ -1001,11 +1478,38 @@ fn swagger_html() -> String {
 </head>
 <body>
 <div id="swagger-ui"></div>
-<p style="font-family:sans-serif;padding:0 16px">Offline: the OpenAPI document is available at <a href="{OPENAPI_PATH}">{OPENAPI_PATH}</a>. Swagger UI assets load from unpkg when online. Authenticate with a Windows local administrator username and password using <code>Authorize</code> (HTTP Basic).</p>
+<div style="font-family:sans-serif;padding:0 16px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+  <span>Login with a listed Windows local Administrator:</span>
+  <input id="login-user" placeholder="Windows username">
+  <input id="login-pass" type="password" placeholder="Windows password">
+  <button id="login-btn" type="button">Login</button>
+  <span id="login-status"></span>
+</div>
+<p style="font-family:sans-serif;padding:0 16px">Offline: the OpenAPI document is available at <a href="{OPENAPI_PATH}">{OPENAPI_PATH}</a>. Swagger UI assets load from unpkg when online. Login requires <code>allowed_windows_users</code> to be nonblank. Tokens expire after 5 minutes idle or 6 hours maximum.</p>
 <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
 <script>
 window.addEventListener('load', function () {{
   window.ui = SwaggerUIBundle({{ url: '{OPENAPI_PATH}', dom_id: '#swagger-ui', persistAuthorization: true }});
+  document.getElementById('login-btn').addEventListener('click', async function () {{
+    const status = document.getElementById('login-status');
+    status.textContent = 'Logging in...';
+    try {{
+      const response = await fetch('/api/auth/login', {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{
+          username: document.getElementById('login-user').value.trim(),
+          password: document.getElementById('login-pass').value
+        }})
+      }});
+      const data = await response.json();
+      if (!response.ok || !data.ok) throw new Error((data.error && data.error.message) || ('HTTP ' + response.status));
+      window.ui.preauthorizeApiKey('sessionAuth', data.result.token);
+      status.textContent = 'Logged in';
+    }} catch (error) {{
+      status.textContent = error.message;
+    }}
+  }});
 }});
 </script>
 </body>
@@ -1053,24 +1557,6 @@ fn bearer_token(request: &HttpRequest) -> Option<&str> {
         .filter(|token| !token.is_empty())
 }
 
-fn basic_credentials(request: &HttpRequest) -> Option<(String, String)> {
-    use base64::Engine as _;
-    let value = header(request, "authorization")?;
-    let (scheme, encoded) = value.split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("basic") {
-        return None;
-    }
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encoded.trim())
-        .ok()?;
-    let decoded = String::from_utf8(decoded).ok()?;
-    let (username, password) = decoded.split_once(':')?;
-    if username.trim().is_empty() {
-        return None;
-    }
-    Some((username.to_string(), password.to_string()))
-}
-
 fn parse_json_body(body: &[u8]) -> Result<Value, HttpResponse> {
     if body.is_empty() {
         return Ok(json!({}));
@@ -1084,34 +1570,127 @@ fn parse_json_body(body: &[u8]) -> Result<Value, HttpResponse> {
     })
 }
 
-fn authorize_api(
-    core: &mut ServiceCore,
-    username: &str,
-    password: &str,
-) -> Result<(), HttpResponse> {
+fn account_name(account: &str, domain: &str) -> String {
+    if domain.is_empty() || domain == "." {
+        account.to_string()
+    } else {
+        format!("{domain}\\{account}")
+    }
+}
+
+fn session_payload(token: Option<&str>, info: &ApiSessionInfo) -> Value {
+    let mut value = json!({
+        "account": info.account,
+        "domain": info.domain,
+        "username": account_name(&info.account, &info.domain),
+        "idle_timeout_seconds": crate::service::API_SESSION_IDLE_MS / 1000,
+        "max_lifetime_seconds": crate::service::API_SESSION_MAX_MS / 1000,
+        "expires_at_ms": info.expires_at,
+        "last_used_at_ms": info.last_used_at,
+    });
+    if let Some(token) = token {
+        value["token"] = json!(token);
+    }
+    value
+}
+
+fn lock_authorized<'a>(
+    core: &'a Arc<Mutex<ServiceCore>>,
+    request: &HttpRequest,
+) -> Result<
+    (
+        std::sync::MutexGuard<'a, ServiceCore>,
+        String,
+        ApiSessionInfo,
+    ),
+    HttpResponse,
+> {
+    let Some(token) = bearer_token(request) else {
+        return Err(error_response(
+            401,
+            "auth_required",
+            "Provide a session token as Bearer; login with POST /api/auth/login first.",
+        ));
+    };
+    let Ok(mut guard) = core.lock() else {
+        return Err(error_response(500, "internal", "service lock poisoned"));
+    };
+    match guard.validate_api_session(token, now_ms()) {
+        Ok(info) => Ok((guard, token.to_string(), info)),
+        Err(error) => Err(error_response(401, "session_expired", &error.message)),
+    }
+}
+
+fn api_login(core: &Arc<Mutex<ServiceCore>>, request: &HttpRequest) -> HttpResponse {
+    let body = match parse_json_body(&request.body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let Some(username) = body
+        .get("username")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return error_response(400, "invalid", "username is required");
+    };
+    let Some(password) = body.get("password").and_then(Value::as_str) else {
+        return error_response(400, "invalid", "password is required");
+    };
+    let Ok(mut guard) = core.lock() else {
+        return error_response(500, "internal", "service lock poisoned");
+    };
+    if guard.config.allowed_windows_users.is_empty() {
+        return error_response(
+            403,
+            "not_configured",
+            "No Windows users are configured for API access. Add at least one local Administrator account in Sandbox -> Allowed Windows users first.",
+        );
+    }
     let now = now_ms();
-    if let Err(remaining) = core.limiter.check(AuthPurpose::Management, now) {
-        return Err(json_response(
+    if let Err(remaining) = guard.limiter.check(AuthPurpose::Management, now) {
+        return json_response(
             429,
             &json!({"ok": false, "error": {"code": "rate_limited", "message": format!("Too many attempts. Try again in {remaining} seconds."), "retry_after_seconds": remaining}}),
-        ));
+        );
     }
-    match core.verify_windows_credentials(username, password) {
-        Ok(_) => {
-            core.limiter.record_success(AuthPurpose::Management);
-            Ok(())
+    match guard.verify_api_credentials(username, password) {
+        Ok(user) => {
+            guard.limiter.record_success(AuthPurpose::Management);
+            let (token, info) = match guard.create_api_session(&user, now) {
+                Ok(session) => session,
+                Err(error) => {
+                    return error_response(
+                        status_for_error(error.code),
+                        "internal",
+                        &error.message,
+                    );
+                }
+            };
+            let _ = guard.record_audit(
+                crate::audit::AuditEvent::new(
+                    crate::audit::AuditEventKind::AuthSuccess,
+                    account_name(&user.account, &user.domain),
+                    "ok",
+                )
+                .detail("HTTP API session login"),
+            );
+            json_response(
+                200,
+                &json!({"ok": true, "result": session_payload(Some(&token), &info)}),
+            )
         }
         Err(auth::AuthError::InvalidCredentials | auth::AuthError::NotAuthorized) => {
-            let cooldown = core.limiter.record_failure(AuthPurpose::Management, now);
-            let _ = core.record_audit(
+            let cooldown = guard.limiter.record_failure(AuthPurpose::Management, now);
+            let _ = guard.record_audit(
                 crate::audit::AuditEvent::new(
                     crate::audit::AuditEventKind::AuthFailure,
-                    core.owner_sid.clone(),
+                    guard.owner_sid.clone(),
                     "failed",
                 )
-                .detail("HTTP API Windows authentication failed"),
+                .detail("HTTP API session login failed"),
             );
-            Err(match cooldown {
+            match cooldown {
                 Err(remaining) => json_response(
                     429,
                     &json!({"ok": false, "error": {"code": "rate_limited", "message": format!("Too many attempts. Try again in {remaining} seconds."), "retry_after_seconds": remaining}}),
@@ -1119,26 +1698,50 @@ fn authorize_api(
                 Ok(()) => error_response(
                     401,
                     "auth_failed",
-                    "Windows administrator credentials are incorrect or not authorized. Use an enabled local Administrator with a Windows password; Windows Hello PIN and passwordless Microsoft account passwords cannot be verified remotely.",
+                    "Windows administrator credentials are incorrect or not authorized. Use an enabled local Administrator listed in Allowed Windows users with a Windows password; Windows Hello PIN and passwordless Microsoft account passwords cannot be verified remotely.",
                 ),
-            })
+            }
         }
         Err(error) => {
-            let _ = core.record_audit(
+            let _ = guard.record_audit(
                 crate::audit::AuditEvent::new(
                     crate::audit::AuditEventKind::AuthFailure,
-                    core.owner_sid.clone(),
+                    guard.owner_sid.clone(),
                     "failed",
                 )
                 .detail(format!("HTTP API Windows credential error: {error}")),
             );
-            Err(error_response(
-                500,
-                "internal",
-                "Windows credential validation failed",
-            ))
+            error_response(500, "internal", "Windows credential validation failed")
         }
     }
+}
+
+fn api_logout(core: &Arc<Mutex<ServiceCore>>, request: &HttpRequest) -> HttpResponse {
+    let (mut guard, token, info) = match lock_authorized(core, request) {
+        Ok(authorized) => authorized,
+        Err(response) => return response,
+    };
+    guard.revoke_api_session(&token);
+    let _ = guard.record_audit(
+        crate::audit::AuditEvent::new(
+            crate::audit::AuditEventKind::AuthSuccess,
+            account_name(&info.account, &info.domain),
+            "ok",
+        )
+        .detail("HTTP API session logout"),
+    );
+    json_response(200, &json!({"ok": true, "result": {"logged_out": true}}))
+}
+
+fn api_session(core: &Arc<Mutex<ServiceCore>>, request: &HttpRequest) -> HttpResponse {
+    let (_guard, _token, info) = match lock_authorized(core, request) {
+        Ok(authorized) => authorized,
+        Err(response) => return response,
+    };
+    json_response(
+        200,
+        &json!({"ok": true, "result": session_payload(None, &info)}),
+    )
 }
 
 fn call_rpc(
@@ -1148,19 +1751,10 @@ fn call_rpc(
     mut params: Value,
     session_id: Option<u32>,
 ) -> HttpResponse {
-    let Some((username, password)) = basic_credentials(request) else {
-        return error_response(
-            401,
-            "auth_required",
-            "Provide Windows administrator credentials as HTTP Basic (username:password).",
-        );
+    let (mut guard, _token, api_session) = match lock_authorized(core, request) {
+        Ok(authorized) => authorized,
+        Err(response) => return response,
     };
-    let Ok(mut guard) = core.lock() else {
-        return error_response(500, "internal", "service lock poisoned");
-    };
-    if let Err(response) = authorize_api(&mut guard, &username, &password) {
-        return response;
-    }
     let connection_id = NEXT_API_ID.fetch_add(1, Ordering::Relaxed);
     let session = session_id
         .or_else(|| {
@@ -1188,8 +1782,8 @@ fn call_rpc(
         connection_id,
         ClientIdentity {
             user_sid: owner_sid,
-            account: "http-api".into(),
-            domain: String::new(),
+            account: api_session.account,
+            domain: api_session.domain,
             is_admin: true,
             is_elevated: false,
             is_appcontainer: false,
@@ -1249,26 +1843,43 @@ fn handle_http(core: &Arc<Mutex<ServiceCore>>, request: &HttpRequest) -> HttpRes
     if !request.path.starts_with("/api/") {
         return error_response(404, "not_found", "endpoint not found");
     }
-    if request.method == "GET" && request.path == "/api/applications" {
-        return call_rpc(core, request, "list", json!({}), None);
+    if request.method == "POST" && request.path == "/api/auth/login" {
+        return api_login(core, request);
     }
-    if request.method == "POST" && request.path == "/api/rpc" {
+    if request.method == "POST" && request.path == "/api/auth/logout" {
+        return api_logout(core, request);
+    }
+    if request.method == "GET" && request.path == "/api/auth/session" {
+        return api_session(core, request);
+    }
+    if request.method == "GET" && request.path == "/api/sessions" {
+        return call_rpc(core, request, "sessions", json!({}), None);
+    }
+    if request.method == "GET" && request.path == "/api/settings" {
+        return call_rpc(core, request, "get_settings", json!({}), None);
+    }
+    if request.path == "/api/settings/api-bind" {
+        if request.method != "PUT" {
+            return error_response(405, "method_not_allowed", "use PUT");
+        }
         let body = match parse_json_body(&request.body) {
             Ok(body) => body,
             Err(response) => return response,
         };
-        let Some(method) = body.get("method").and_then(Value::as_str) else {
-            return error_response(400, "invalid", "method is required");
+        return call_rpc(core, request, "set_api_bind", body, None);
+    }
+    if request.path == "/api/settings/allowed-users" {
+        return match request.method.as_str() {
+            "GET" => call_rpc(core, request, "get_allowed_users", json!({}), None),
+            "PUT" => {
+                let body = match parse_json_body(&request.body) {
+                    Ok(body) => body,
+                    Err(response) => return response,
+                };
+                call_rpc(core, request, "set_allowed_users", body, None)
+            }
+            _ => error_response(405, "method_not_allowed", "use GET or PUT"),
         };
-        let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
-        if !params.is_object() {
-            return error_response(400, "invalid", "params must be a JSON object");
-        }
-        let session = body
-            .get("session_id")
-            .and_then(Value::as_u64)
-            .and_then(|value| u32::try_from(value).ok());
-        return call_rpc(core, request, method, params, session);
     }
     if request.method == "POST" && request.path == "/api/restore" {
         let body = match parse_json_body(&request.body) {
@@ -1277,60 +1888,270 @@ fn handle_http(core: &Arc<Mutex<ServiceCore>>, request: &HttpRequest) -> HttpRes
         };
         return call_rpc(core, request, "restore_sandbox", body, None);
     }
+    if request.path == "/api/applications" {
+        return match request.method.as_str() {
+            "GET" => call_rpc(core, request, "list", json!({}), None),
+            "POST" => {
+                let mut body = match parse_json_body(&request.body) {
+                    Ok(body) => body,
+                    Err(response) => return response,
+                };
+                let Some(object) = body.as_object_mut() else {
+                    return error_response(400, "invalid", "profile body must be a JSON object");
+                };
+                object.entry("id").or_insert_with(|| json!(""));
+                call_rpc(core, request, "add_profile", body, None)
+            }
+            _ => error_response(405, "method_not_allowed", "use GET or POST"),
+        };
+    }
     if let Some(rest) = request.path.strip_prefix("/api/applications/") {
         let mut parts = rest.split('/');
-        let id = parts.next().unwrap_or("");
-        let action = parts.next().unwrap_or("");
-        let sub_action = parts.next();
-        if id.is_empty() || action.is_empty() || parts.next().is_some() {
+        let raw_id = parts.next().unwrap_or("");
+        if raw_id.is_empty() {
             return error_response(404, "not_found", "endpoint not found");
         }
-        let id = percent_decode(id);
-        if action == "remote" {
-            let Some(operation) = sub_action else {
-                return error_response(404, "not_found", "remote operation is required");
+        let id = percent_decode(raw_id);
+        let segments: Vec<&str> = parts.collect();
+        if segments.is_empty() {
+            return match request.method.as_str() {
+                "GET" => call_rpc(
+                    core,
+                    request,
+                    "get_profile",
+                    json!({"profile_id": id}),
+                    None,
+                ),
+                "PUT" => {
+                    let mut body = match parse_json_body(&request.body) {
+                        Ok(body) => body,
+                        Err(response) => return response,
+                    };
+                    let Some(object) = body.as_object_mut() else {
+                        return error_response(
+                            400,
+                            "invalid",
+                            "profile body must be a JSON object",
+                        );
+                    };
+                    object.insert("id".into(), json!(id));
+                    call_rpc(
+                        core,
+                        request,
+                        "update_profile",
+                        json!({"profile": body}),
+                        None,
+                    )
+                }
+                "DELETE" => call_rpc(
+                    core,
+                    request,
+                    "remove_profile",
+                    json!({"profile_id": id}),
+                    None,
+                ),
+                _ => error_response(405, "method_not_allowed", "use GET, PUT, or DELETE"),
             };
-            return handle_remote_route(core, request, &id, operation);
         }
-        if sub_action.is_some() {
-            return error_response(404, "not_found", "endpoint not found");
-        }
-        let body = match parse_json_body(&request.body) {
-            Ok(body) => body,
-            Err(response) => return response,
-        };
-        match (request.method.as_str(), action) {
-            ("POST", "launch") => {
+        match (request.method.as_str(), segments.as_slice()) {
+            ("POST", ["launch"]) => {
+                let body = match parse_json_body(&request.body) {
+                    Ok(body) => body,
+                    Err(response) => return response,
+                };
                 let session = body
                     .get("session_id")
                     .and_then(Value::as_u64)
                     .and_then(|value| u32::try_from(value).ok());
-                return call_rpc(core, request, "launch", json!({"profile_id": id}), session);
+                call_rpc(core, request, "launch", json!({"profile_id": id}), session)
             }
-            ("POST", "terminate") => {
-                return call_rpc(core, request, "terminate", json!({"profile_id": id}), None);
+            ("POST", ["terminate"]) => {
+                call_rpc(core, request, "terminate", json!({"profile_id": id}), None)
             }
-            ("POST", "backup") => {
+            ("POST", ["lock"]) => call_rpc(core, request, "lock", json!({"profile_id": id}), None),
+            ("POST", ["unlock"]) => {
+                call_rpc(core, request, "unlock", json!({"profile_id": id}), None)
+            }
+            ("POST", ["switch"]) => {
+                call_rpc(core, request, "switch", json!({"profile_id": id}), None)
+            }
+            ("POST", ["minimize"]) => {
+                call_rpc(core, request, "minimize", json!({"profile_id": id}), None)
+            }
+            ("POST", ["reset"]) => call_rpc(
+                core,
+                request,
+                "reset_sandbox",
+                json!({"profile_id": id}),
+                None,
+            ),
+            ("POST", ["delete"]) => {
+                let body = match parse_json_body(&request.body) {
+                    Ok(body) => body,
+                    Err(response) => return response,
+                };
+                let mut params = json!({"profile_id": id});
+                if let Some(delete_user) = body.get("delete_user") {
+                    params["delete_user"] = delete_user.clone();
+                }
+                call_rpc(core, request, "delete_sandbox", params, None)
+            }
+            ("PUT", ["permitted-paths"]) => {
+                let body = match parse_json_body(&request.body) {
+                    Ok(body) => body,
+                    Err(response) => return response,
+                };
+                let Some(paths) = body.get("paths").filter(|value| value.is_array()) else {
+                    return error_response(400, "invalid", "paths array is required");
+                };
+                call_rpc(
+                    core,
+                    request,
+                    "set_permitted_paths",
+                    json!({"profile_id": id, "paths": paths}),
+                    None,
+                )
+            }
+            ("PUT", ["network"]) => {
+                let body = match parse_json_body(&request.body) {
+                    Ok(body) => body,
+                    Err(response) => return response,
+                };
+                let Some(object) = body.as_object() else {
+                    return error_response(400, "invalid", "network body must be a JSON object");
+                };
+                let mut params = json!({"profile_id": id});
+                for key in ["policy", "endpoints"] {
+                    if let Some(value) = object.get(key) {
+                        params[key] = value.clone();
+                    }
+                }
+                call_rpc(core, request, "set_network", params, None)
+            }
+            ("PUT", ["identity"]) => {
+                let body = match parse_json_body(&request.body) {
+                    Ok(body) => body,
+                    Err(response) => return response,
+                };
+                let Some(mode) = body.get("identity_mode") else {
+                    return error_response(400, "invalid", "identity_mode is required");
+                };
+                call_rpc(
+                    core,
+                    request,
+                    "change_identity",
+                    json!({"profile_id": id, "identity_mode": mode}),
+                    None,
+                )
+            }
+            ("POST", ["backup"]) => {
+                let body = match parse_json_body(&request.body) {
+                    Ok(body) => body,
+                    Err(response) => return response,
+                };
                 let mut params = json!({"profile_id": id});
                 if let Some(destination) = body.get("destination_path") {
                     params["destination_path"] = destination.clone();
                 }
-                return call_rpc(core, request, "backup_sandbox", params, None);
+                call_rpc(core, request, "backup_sandbox", params, None)
             }
-            ("GET", "vfs") => {
+            ("GET", ["vfs"]) => {
                 let path = query_param(&request.query, "path").unwrap_or_default();
-                return call_rpc(
+                call_rpc(
                     core,
                     request,
                     "vfs_list",
                     json!({"profile_id": id, "path": path}),
                     None,
-                );
+                )
             }
-            _ => return error_response(405, "method_not_allowed", "unsupported endpoint method"),
+            ("DELETE", ["vfs"]) => {
+                let Some(path) =
+                    query_param(&request.query, "path").filter(|path| !path.is_empty())
+                else {
+                    return error_response(400, "invalid", "path query parameter is required");
+                };
+                call_rpc(
+                    core,
+                    request,
+                    "vfs_delete",
+                    json!({"profile_id": id, "path": path}),
+                    None,
+                )
+            }
+            ("GET", ["vfs", "file"]) => {
+                let Some(path) =
+                    query_param(&request.query, "path").filter(|path| !path.is_empty())
+                else {
+                    return error_response(400, "invalid", "path query parameter is required");
+                };
+                call_rpc(
+                    core,
+                    request,
+                    "vfs_read",
+                    json!({"profile_id": id, "path": path}),
+                    None,
+                )
+            }
+            ("PUT", ["vfs", "file"]) => {
+                let Some(path) =
+                    query_param(&request.query, "path").filter(|path| !path.is_empty())
+                else {
+                    return error_response(400, "invalid", "path query parameter is required");
+                };
+                let body = match parse_json_body(&request.body) {
+                    Ok(body) => body,
+                    Err(response) => return response,
+                };
+                let Some(content) = body.get("content") else {
+                    return error_response(400, "invalid", "content is required");
+                };
+                call_rpc(
+                    core,
+                    request,
+                    "vfs_write",
+                    json!({"profile_id": id, "path": path, "content": content}),
+                    None,
+                )
+            }
+            ("POST", ["vfs", "import"]) => {
+                let body = match parse_json_body(&request.body) {
+                    Ok(body) => body,
+                    Err(response) => return response,
+                };
+                let (Some(path), Some(source_path)) = (
+                    body.get("path").and_then(Value::as_str),
+                    body.get("source_path").and_then(Value::as_str),
+                ) else {
+                    return error_response(400, "invalid", "path and source_path are required");
+                };
+                call_rpc(
+                    core,
+                    request,
+                    "vfs_import",
+                    json!({"profile_id": id, "path": path, "source_path": source_path}),
+                    None,
+                )
+            }
+            ("POST", ["vfs", "browser"]) => {
+                let body = match parse_json_body(&request.body) {
+                    Ok(body) => body,
+                    Err(response) => return response,
+                };
+                let mut params = json!({"profile_id": id});
+                if let Some(path) = body.get("path") {
+                    params["path"] = path.clone();
+                }
+                call_rpc(core, request, "open_vfs_browser", params, None)
+            }
+            ("GET", ["remote", operation]) | ("POST", ["remote", operation]) => {
+                handle_remote_route(core, request, &id, operation)
+            }
+            _ => error_response(405, "method_not_allowed", "unsupported endpoint method"),
         }
+    } else {
+        error_response(404, "not_found", "endpoint not found")
     }
-    error_response(404, "not_found", "endpoint not found")
 }
 
 fn serve_connection(mut stream: TcpStream, core: Arc<Mutex<ServiceCore>>) {
@@ -1442,6 +2263,7 @@ mod tests {
         let temp = TempDir::new(tag);
         let store = Store::new(&temp.0);
         let mut core = ServiceCore::new("S-1-5-21-1".into(), store).unwrap();
+        core.config.allowed_windows_users = vec!["Admin".into()];
         core.use_test_credentials(&[
             ("Admin", "correct horse battery", true),
             ("Guest", "guest password", false),
@@ -1449,19 +2271,42 @@ mod tests {
         (temp, Arc::new(Mutex::new(core)))
     }
 
-    fn basic(user: &str, password: &str) -> String {
-        use base64::Engine as _;
-        format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
+    fn login(core: &Arc<Mutex<ServiceCore>>, username: &str, password: &str) -> HttpResponse {
+        handle_http(
+            core,
+            &request(
+                "POST",
+                "/api/auth/login",
+                &[("Content-Type", "application/json")],
+                &format!(
+                    "{{\"username\":{},\"password\":{}}}",
+                    serde_json::to_string(username).unwrap(),
+                    serde_json::to_string(password).unwrap()
+                ),
+            ),
         )
     }
 
-    fn request(method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> HttpRequest {
+    fn session_token(core: &Arc<Mutex<ServiceCore>>) -> String {
+        let response = login(core, "Admin", "correct horse battery");
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        body["result"]["token"].as_str().unwrap().to_string()
+    }
+
+    fn bearer(token: &str) -> String {
+        format!("Bearer {token}")
+    }
+
+    fn request(method: &str, target: &str, headers: &[(&str, &str)], body: &str) -> HttpRequest {
+        let (path, query) = target
+            .split_once('?')
+            .map(|(path, query)| (path.to_string(), query.to_string()))
+            .unwrap_or_else(|| (target.to_string(), String::new()));
         HttpRequest {
             method: method.into(),
-            path: path.into(),
-            query: String::new(),
+            path,
+            query,
             headers: headers
                 .iter()
                 .map(|(key, value)| ((*key).into(), (*value).into()))
@@ -1476,15 +2321,52 @@ mod tests {
         let response = handle_http(&core, &request("GET", OPENAPI_PATH, &[], ""));
         assert_eq!(response.status, 200);
         let spec: Value = serde_json::from_slice(&response.body).unwrap();
-        assert!(spec["paths"]["/api/applications"].is_object());
-        assert!(spec["components"]["securitySchemes"]["basicAuth"].is_object());
+        assert!(spec["components"]["securitySchemes"]["sessionAuth"].is_object());
+        assert!(spec["components"]["parameters"]["ProfileId"].is_object());
+        for path in [
+            "/api/auth/login",
+            "/api/auth/logout",
+            "/api/auth/session",
+            "/api/applications",
+            "/api/applications/{id}",
+            "/api/applications/{id}/launch",
+            "/api/applications/{id}/terminate",
+            "/api/applications/{id}/lock",
+            "/api/applications/{id}/unlock",
+            "/api/applications/{id}/switch",
+            "/api/applications/{id}/minimize",
+            "/api/applications/{id}/reset",
+            "/api/applications/{id}/delete",
+            "/api/applications/{id}/permitted-paths",
+            "/api/applications/{id}/network",
+            "/api/applications/{id}/identity",
+            "/api/applications/{id}/backup",
+            "/api/restore",
+            "/api/applications/{id}/vfs",
+            "/api/applications/{id}/vfs/file",
+            "/api/applications/{id}/vfs/import",
+            "/api/applications/{id}/vfs/browser",
+            "/api/applications/{id}/remote/url",
+            "/api/applications/{id}/remote/start",
+            "/api/applications/{id}/remote/ws",
+            "/api/applications/{id}/remote/clipboard",
+            "/api/applications/{id}/remote/end",
+            "/api/settings",
+            "/api/settings/api-bind",
+            "/api/settings/allowed-users",
+            "/api/sessions",
+        ] {
+            assert!(
+                spec["paths"][path].is_object(),
+                "missing OpenAPI path {path}"
+            );
+        }
+        assert!(spec["components"]["schemas"]["Profile"].is_object());
         let docs = handle_http(&core, &request("GET", DOCS_PATH, &[], ""));
         assert_eq!(docs.status, 200);
-        assert!(
-            String::from_utf8(docs.body)
-                .unwrap()
-                .contains("SwaggerUIBundle")
-        );
+        let docs = String::from_utf8(docs.body).unwrap();
+        assert!(docs.contains("SwaggerUIBundle"));
+        assert!(docs.contains("/api/auth/login"));
     }
 
     #[test]
@@ -1497,8 +2379,10 @@ mod tests {
         assert!(html.contains("\"example\""));
         assert!(html.contains("id=\"username\""));
         assert!(html.contains("id=\"password\""));
+        assert!(html.contains("/api/auth/login"));
         assert!(!html.contains("#token="));
         for (method, path) in [
+            ("GET", "/api/applications/example/remote/url"),
             ("GET", "/api/applications/example/remote/clipboard"),
             ("POST", "/api/applications/example/remote/end"),
             ("POST", "/api/applications/example/remote/start"),
@@ -1517,90 +2401,238 @@ mod tests {
     }
 
     #[test]
-    fn api_requires_windows_basic_authentication_and_exposes_list() {
+    fn api_requires_allowed_list_and_session_token() {
         let (_temp, core) = core("auth");
-        let unauthorized = handle_http(&core, &request("GET", "/api/applications", &[], ""));
-        assert_eq!(unauthorized.status, 401);
-        let bearer = basic("Admin", "correct horse battery");
-        let bearer = bearer.replacen("Basic ", "Bearer ", 1);
+        {
+            let mut guard = core.lock().unwrap();
+            guard.config.allowed_windows_users.clear();
+        }
+        let not_configured = login(&core, "Admin", "correct horse battery");
+        assert_eq!(not_configured.status, 403);
+        let body: Value = serde_json::from_slice(&not_configured.body).unwrap();
+        assert_eq!(body["error"]["code"], "not_configured");
+
+        {
+            let mut guard = core.lock().unwrap();
+            guard.config.allowed_windows_users = vec!["Admin".into()];
+        }
+        assert_eq!(
+            handle_http(&core, &request("GET", "/api/applications", &[], "")).status,
+            401
+        );
+        use base64::Engine as _;
+        let basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("Admin:correct horse battery")
+        );
         assert_eq!(
             handle_http(
                 &core,
-                &request(
-                    "GET",
-                    "/api/applications",
-                    &[("Authorization", &bearer)],
-                    "",
-                ),
+                &request("GET", "/api/applications", &[("Authorization", &basic)], "")
             )
             .status,
             401
         );
-        let wrong = basic("Admin", "wrong password");
-        assert_eq!(
-            handle_http(
-                &core,
-                &request("GET", "/api/applications", &[("Authorization", &wrong)], "",),
-            )
-            .status,
-            401
-        );
-        let guest = basic("Guest", "guest password");
-        assert_eq!(
-            handle_http(
-                &core,
-                &request("GET", "/api/applications", &[("Authorization", &guest)], "",),
-            )
-            .status,
-            401
-        );
-        let authorized = basic("Admin", "correct horse battery");
-        let response = handle_http(
+        assert_eq!(login(&core, "Admin", "wrong password").status, 401);
+        assert_eq!(login(&core, "Guest", "guest password").status, 401);
+
+        let response = login(&core, "Admin", "correct horse battery");
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let token = body["result"]["token"].as_str().unwrap().to_string();
+        assert_eq!(body["result"]["idle_timeout_seconds"], 300);
+        assert_eq!(body["result"]["max_lifetime_seconds"], 21600);
+        assert_eq!(body["result"]["account"], "Admin");
+
+        let authorization = bearer(&token);
+        let list = handle_http(
             &core,
             &request(
                 "GET",
                 "/api/applications",
-                &[("Authorization", &authorized)],
+                &[("Authorization", &authorization)],
                 "",
             ),
         );
-        assert_eq!(response.status, 200);
-        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(list.status, 200);
+        let body: Value = serde_json::from_slice(&list.body).unwrap();
         assert_eq!(body["ok"], true);
         assert!(body["result"]["profiles"].is_array());
 
-        // Windows password changes are observed on the next request.
-        {
-            let mut guard = core.lock().unwrap();
-            guard.use_test_credentials(&[("Admin", "changed windows password", true)]);
-        }
+        let session = handle_http(
+            &core,
+            &request(
+                "GET",
+                "/api/auth/session",
+                &[("Authorization", &authorization)],
+                "",
+            ),
+        );
+        assert_eq!(session.status, 200);
+        let body: Value = serde_json::from_slice(&session.body).unwrap();
+        assert_eq!(body["result"]["account"], "Admin");
+        assert!(body["result"].get("token").is_none());
+
+        let logout = handle_http(
+            &core,
+            &request(
+                "POST",
+                "/api/auth/logout",
+                &[("Authorization", &authorization)],
+                "",
+            ),
+        );
+        assert_eq!(logout.status, 200);
         assert_eq!(
             handle_http(
                 &core,
                 &request(
                     "GET",
                     "/api/applications",
-                    &[("Authorization", &authorized)],
+                    &[("Authorization", &authorization)],
                     "",
                 ),
             )
             .status,
             401
         );
-        let changed = basic("Admin", "changed windows password");
+    }
+
+    #[test]
+    fn allowed_user_change_revokes_sessions_no_longer_allowed() {
+        let (_temp, core) = core("allowed-session");
+        let token = session_token(&core);
+        let authorization = bearer(&token);
+        let response = handle_http(
+            &core,
+            &request(
+                "PUT",
+                "/api/settings/allowed-users",
+                &[("Authorization", &authorization)],
+                r#"{"users":["OtherAdmin"]}"#,
+            ),
+        );
+        assert_eq!(response.status, 200);
         assert_eq!(
             handle_http(
                 &core,
                 &request(
                     "GET",
                     "/api/applications",
-                    &[("Authorization", &changed)],
+                    &[("Authorization", &authorization)],
                     "",
                 ),
             )
             .status,
-            200
+            401
         );
+        assert_eq!(login(&core, "Admin", "correct horse battery").status, 401);
+    }
+
+    #[test]
+    fn api_exposes_settings_profile_crud_remote_url_and_vfs_json() {
+        let (_temp, core) = core("routes");
+        let token = session_token(&core);
+        let authorization = bearer(&token);
+        let settings = handle_http(
+            &core,
+            &request(
+                "GET",
+                "/api/settings",
+                &[("Authorization", &authorization)],
+                "",
+            ),
+        );
+        assert_eq!(settings.status, 200);
+        let body: Value = serde_json::from_slice(&settings.body).unwrap();
+        assert_eq!(body["result"]["api_ready"], true);
+        assert_eq!(body["result"]["allowed_windows_users"][0], "Admin");
+
+        let profile = json!({
+            "name": "API Test",
+            "executable": r"C:\Windows\System32\cmd.exe",
+            "app_id": "api.test",
+            "process_names": ["cmd.exe"],
+            "launch_mode": "isolated",
+            "identity_mode": "existing_user",
+            "network_policy": "block"
+        });
+        let created = handle_http(
+            &core,
+            &request(
+                "POST",
+                "/api/applications",
+                &[("Authorization", &authorization)],
+                &profile.to_string(),
+            ),
+        );
+        assert_eq!(created.status, 200);
+        let body: Value = serde_json::from_slice(&created.body).unwrap();
+        let id = body["result"]["profile"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!id.is_empty());
+        assert!(
+            body["result"]["profile"]["remote_url"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("/remote/{id}"))
+        );
+
+        let detail = handle_http(
+            &core,
+            &request(
+                "GET",
+                &format!("/api/applications/{id}"),
+                &[("Authorization", &authorization)],
+                "",
+            ),
+        );
+        assert_eq!(detail.status, 200);
+        let url = handle_http(
+            &core,
+            &request(
+                "GET",
+                &format!("/api/applications/{id}/remote/url"),
+                &[("Authorization", &authorization)],
+                "",
+            ),
+        );
+        assert_eq!(url.status, 200);
+        let body: Value = serde_json::from_slice(&url.body).unwrap();
+        assert_eq!(body["result"]["profile_id"], id);
+
+        let vfs = handle_http(
+            &core,
+            &request(
+                "GET",
+                &format!("/api/applications/{id}/vfs?path="),
+                &[("Authorization", &authorization)],
+                "",
+            ),
+        );
+        assert_eq!(vfs.status, 404);
+        let vfs_write = handle_http(
+            &core,
+            &request(
+                "PUT",
+                &format!("/api/applications/{id}/vfs/file?path=notes.txt"),
+                &[("Authorization", &authorization)],
+                r#"{"content":"hello"}"#,
+            ),
+        );
+        assert_eq!(vfs_write.status, 404);
+        let missing_path = handle_http(
+            &core,
+            &request(
+                "DELETE",
+                &format!("/api/applications/{id}/vfs"),
+                &[("Authorization", &authorization)],
+                "",
+            ),
+        );
+        assert_eq!(missing_path.status, 400);
     }
 
     #[test]
@@ -1640,6 +2672,7 @@ mod tests {
                     session_id: 1,
                     desktop_name: desktop,
                     expires_at: u64::MAX,
+                    last_activity_at: now_ms(),
                 },
             );
         }

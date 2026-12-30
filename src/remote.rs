@@ -8,10 +8,55 @@
 use std::io::Write;
 
 pub const REMOTE_TOKEN_TTL_MS: u64 = 60 * 60 * 1000;
+pub const REMOTE_IDLE_TIMEOUT_MS: u64 = 30 * 60 * 1000;
 pub const REMOTE_FRAME_INTERVAL_MS: u64 = 80;
 pub const REMOTE_PAGE_PATH: &str = "/remote";
 pub const REMOTE_TILE_SIZE: usize = 64;
 pub const REMOTE_ENCODING_ZLIB_RGB: u32 = 0x4855_5A31;
+
+pub fn remote_url(api_bind: &str, remote_base_url: &str, profile_id: &str) -> String {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+    let segment = remote_url_segment(profile_id);
+    let base = remote_base_url.trim().trim_end_matches('/');
+    if !base.is_empty() {
+        return format!("{base}/remote/{segment}");
+    }
+    if let Ok(addr) = api_bind.parse::<SocketAddr>() {
+        let mut ip = addr.ip();
+        if ip.is_unspecified() {
+            ip = UdpSocket::bind("0.0.0.0:0")
+                .and_then(|socket| {
+                    socket.connect("192.0.2.1:80")?;
+                    Ok(socket.local_addr()?.ip())
+                })
+                .ok()
+                .filter(
+                    |ip| matches!(ip, IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified()),
+                )
+                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        }
+        return format!(
+            "http://{}/remote/{segment}",
+            SocketAddr::new(ip, addr.port())
+        );
+    }
+    format!("http://{}/remote/{segment}", api_bind.trim_end_matches('/'))
+}
+
+fn remote_url_segment(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
 
 /// Builds an RFB-style FramebufferUpdate message:
 /// `[0, 0, numRects u16]` followed by rectangles

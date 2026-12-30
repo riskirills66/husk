@@ -27,7 +27,9 @@ four files side by side; the service only accepts a UI process whose image is th
 ### Service identities
 
 - **`husk.exe`** runs in the interactive session unprivileged, normally as the designated owner;
-  any local Administrator may also run it unless `allowed_windows_users` restricts the list. It uses
+  any local Administrator may also run it unless `allowed_windows_users` restricts the list. API
+  and remote-viewer login always require an explicit `allowed_windows_users` entry; a blank list
+  disables API login while local UAC still permits any local Administrator. It uses
   `\\.\pipe\husk-ui`. The pipe DACL denies AppContainer SIDs and allows SYSTEM, Administrators,
   Interactive Users, the owner SID, and resolved SIDs for listed allowed users; the service
   additionally checks that the client is the owner or a local Administrator (optionally
@@ -183,12 +185,19 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
   account SID or cross machine-bound DPAPI scope.
 - **Local HTTP API:** while `huskd` is running, OpenAPI is served at
   `http://127.0.0.1:8765/openapi.json` and Swagger UI at `http://127.0.0.1:8765/docs` (Swagger
-  assets load from unpkg when online). `/health` and the docs routes are unauthenticated; `/api/*`
-  requires Windows local administrator credentials as HTTP Basic (`Authorization: Basic
-  base64(username:password)`) and validates them live against Windows on every request, sharing
-  the management rate limiter. `/api/rpc` accepts `{"method":..., "params":...}` for management
-  methods. In the launcher, **Sandbox → Allowed Windows users...** edits
-  `allowed_windows_users` (blank allows any local Administrator).
+  assets load from unpkg when online). `/health`, `/openapi.json`, `/docs`, and `/remote/<id>` are
+  unauthenticated; every `/api/*` route except `POST /api/auth/login` requires `Authorization:
+  Bearer <session-token>`. Login accepts a JSON `{"username","password"}` body, requires a
+  nonblank `allowed_windows_users` list and an enabled local Administrator listed in it, validates
+  live against Windows with `LogonUserW`, shares the management rate limiter, and returns a random
+  session token. Sessions expire after 5 minutes idle or 6 hours maximum; `POST /api/auth/logout`
+  revokes one and `GET /api/auth/session` reports the current session. Tokens are memory-only and
+  service restart clears them. The OpenAPI document covers profile CRUD, launch/terminate/lock/
+  unlock/switch/minimize, reset/delete, permitted paths, network, identity, backup/restore,
+  JSON VFS list/read/write/import/delete, local Explorer++ launch, settings, remote URL/display,
+  and auth. In the launcher, **Sandbox → Allowed Windows users...** edits
+  `allowed_windows_users` (blank leaves API/remote login unavailable while UAC still allows any
+  local Administrator).
   In the launcher, **Sandbox → Remote / API settings...** edits the listener address
   (`"api_bind"` in `%ProgramData%\Husk\config.json`, default `127.0.0.1:8765`) and the optional
   public VNC URL base (`"remote_base_url"`, for example `https://vnc.example.com`), applying
@@ -200,8 +209,12 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
   `http://127.0.0.1:8765/remote/<application-id>` (the unique display name also works, for example
   `/remote/saldo_monitor`; use `http://<lan-ip>:8765/remote/<application-id>` after setting
   `api_bind`). The launcher's **Copy VNC URL** toolbar button and right-click action copy the
-  selected profile's URL (`<remote_base_url>/remote/<profile-id>`, or `http://<api_bind>/remote/<profile-id>` when no public base is set) to the clipboard. Enter a Windows local administrator username and password; the page opens a WebSocket
-  stream (`/api/applications/<id>/remote/ws?token=...`). The viewer shows one sign-in screen, then
+  selected profile's URL (`<remote_base_url>/remote/<profile-id>`, or
+  `http://<api_bind>/remote/<profile-id>` when no public base is set) to the clipboard; the same
+  URL is returned by `GET /api/applications/<id>/remote/url` and in application list/detail JSON.
+  Enter a Windows local Administrator username and password from `allowed_windows_users`; the page
+  logs in through `/api/auth/login` and opens a WebSocket stream
+  (`/api/applications/<id>/remote/ws?token=...`). The viewer shows one sign-in screen, then
   the remote desktop fills the browser viewport; there are no clipboard buttons because Ctrl+V works
   through the shared Windows clipboard. Framing carries RFB-style binary
   updates with lossless zlib-compressed RGB pixels (64x64 changed tiles, or a full frame initially
@@ -211,8 +224,9 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
   (WinSta0 has one active desktop), so use it from another device or expect the host display to
   show the container; only one container can be remoted at a time. Minimizing the sandbox or
   switching to another desktop pauses the stream with a status message in the viewer; restoring
-  the container desktop resumes frames automatically. Clipboard support is text-only through the
-  shared Windows clipboard (Ctrl+C/Ctrl+V inside the remote desktop); no host/default desktop
+  the container desktop resumes frames automatically. Thirty minutes without remote input
+  disconnects the stream. Clipboard support is text-only through the shared Windows clipboard
+  (Ctrl+C/Ctrl+V inside the remote desktop); no host/default desktop
   endpoint exists.
 
 ## Explorer++ VFS browser
@@ -255,11 +269,14 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
   checks the backup copy and future-schema refusal; no automated live restore test exists.
 - **Changed or lost Windows administrator password**: local launcher actions use UAC approval and
   still work with Windows Hello/PIN or a passwordless Microsoft account. The remote viewer and
-  HTTP API require an enabled local Administrator with a real Windows password; use that
-  account's username and password, and update the password in Windows directly (Husk stores no
-  Windows password). If an account is no longer in `allowed_windows_users` or the local
+  HTTP API require an enabled local Administrator with a real Windows password that is listed in
+  `allowed_windows_users`; use that account's username and password, and update the password in
+  Windows directly (Husk stores no Windows password). Changing a Windows password does not revoke
+  an already issued API session; it ends within 5 minutes idle or 6 hours maximum, or immediately
+  via logout/restart. If an account is no longer in `allowed_windows_users` or the local
   Administrators group, approve UAC with the owner/another allowed administrator and edit
-  **Sandbox → Allowed Windows users...**. There is no Husk password backdoor.
+  **Sandbox → Allowed Windows users...**; saving the list revokes sessions no longer allowed.
+  There is no Husk password backdoor.
 
 ## Destructive commands
 

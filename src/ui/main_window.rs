@@ -27,12 +27,13 @@ use windows_sys::Win32::UI::Controls::{
     InitCommonControlsEx, LVCOLUMNW, LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIS_FOCUSED,
     LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETITEMRECT,
     LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_GETTOPINDEX, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
-    LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE,
-    LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVN_ITEMCHANGED, LVNI_SELECTED,
-    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_REPORT, LVS_SHOWSELALWAYS,
-    LVS_SINGLESEL, LVSIL_SMALL, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, NMHDR,
-    NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW, ODS_DISABLED, ODS_FOCUS, ODS_GRAYED, ODS_SELECTED,
-    ODT_BUTTON,
+    LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST,
+    LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVN_ITEMCHANGED,
+    LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_REPORT,
+    LVS_SHOWSELALWAYS, LVS_SINGLESEL, LVSIL_SMALL, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK,
+    NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW, ODS_DISABLED, ODS_FOCUS, ODS_GRAYED,
+    ODS_SELECTED, ODT_BUTTON, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW,
+    TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_MENU,
@@ -41,24 +42,26 @@ use windows_sys::Win32::UI::Shell::{
     BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, AppendMenuW, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX,
-    BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_OWNERDRAW, BS_PUSHBUTTON, BringWindowToTop,
-    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CW_USEDEFAULT,
-    CallWindowProcW, CreateMenu, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, DrawMenuBar, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_PASSWORD, ES_READONLY, ES_WANTRETURN, EnableMenuItem, GWL_STYLE, GWLP_USERDATA,
-    GWLP_WNDPROC, GetCursorPos, GetMenu, GetMessageW, GetSubMenu, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, IDYES, IsDialogMessageW, IsIconic, KillTimer, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
-    MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MINMAXINFO,
-    MessageBoxW, PostQuitMessage, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow,
-    SetMenu, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage, WM_CLEAR, WM_CLOSE,
-    WM_COMMAND, WM_CONTEXTMENU, WM_COPY, WM_CTLCOLORSTATIC, WM_CUT, WM_DESTROY, WM_DPICHANGED,
-    WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT, WM_GETMINMAXINFO, WM_KEYDOWN, WM_NOTIFY, WM_PAINT,
-    WM_PASTE, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WM_UNDO, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_GROUP, WS_OVERLAPPEDWINDOW,
-    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    AdjustWindowRectEx, AppendMenuW, BM_GETCHECK, BM_GETSTATE, BM_SETCHECK, BN_CLICKED,
+    BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_OWNERDRAW, BS_PUSHBUTTON, BST_FOCUS,
+    BST_PUSHED, BringWindowToTop, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE,
+    CBS_DROPDOWNLIST, CW_USEDEFAULT, CallWindowProcW, CreateMenu, CreatePopupMenu, CreateWindowExW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, DrawMenuBar, EN_CHANGE, ES_AUTOHSCROLL,
+    ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, ES_WANTRETURN, EnableMenuItem,
+    GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GWLP_USERDATA, GWLP_WNDPROC, GetClassNameW, GetClientRect,
+    GetCursorPos, GetDlgCtrlID, GetMenu, GetMessageW, GetSubMenu, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, IDYES, IsDialogMessageW, IsIconic, IsWindowVisible,
+    KillTimer, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND,
+    MB_TOPMOST, MB_YESNO, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MINMAXINFO, MessageBoxW, PostQuitMessage, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW,
+    SetForegroundWindow, SetMenu, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage,
+    WM_CLEAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPY, WM_CTLCOLORSTATIC, WM_CUT, WM_DESTROY,
+    WM_DPICHANGED, WM_DRAWITEM, WM_ENABLE, WM_ERASEBKGND, WM_GETFONT, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_NCPAINT, WM_NOTIFY, WM_PAINT, WM_PASTE, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE,
+    WM_TIMER, WM_UNDO, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT,
+    WS_EX_DLGMODALFRAME, WS_GROUP, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::model::{IdentityMode, Instance, InstanceState, LaunchMode, NetworkPolicy, Profile};
@@ -377,19 +380,66 @@ fn create_main_controls(hwnd: HWND, app: &mut AppState) {
         10,
         10,
     );
-    win::set_font_role(status, win::FontRole::Title);
-    win::child(
-        hwnd,
-        "STATIC",
-        "Select an application to view details.",
-        WS_CHILD | WS_VISIBLE | SS_NOPREFIX | SS_EDITCONTROL,
-        0,
-        IDC_DETAILS,
-        0,
-        0,
-        10,
-        10,
-    );
+    win::set_font_role(status, win::FontRole::Body);
+    for (label_id, text) in [
+        (IDC_DETAIL_NAME_LABEL, "Name"),
+        (IDC_DETAIL_STATE_LABEL, "State"),
+        (IDC_DETAIL_ISOLATION_LABEL, "Isolation"),
+        (IDC_DETAIL_NETWORK_LABEL, "Network"),
+        (IDC_DETAIL_EXECUTABLE_LABEL, "Executable"),
+        (IDC_DETAIL_PATHS_LABEL, "Paths"),
+        (IDC_DETAIL_SANDBOX_LABEL, "Sandbox ID"),
+        (IDC_DETAIL_URL_LABEL, "URL"),
+    ] {
+        let control = win::child(
+            hwnd,
+            "STATIC",
+            text,
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX | SS_ENDELLIPSIS | SS_CENTERIMAGE,
+            0,
+            label_id,
+            0,
+            0,
+            10,
+            10,
+        );
+        win::set_font_role(control, win::FontRole::Small);
+    }
+    for (value_id, text, mono) in [
+        (
+            IDC_DETAIL_NAME,
+            "Select an application to view details.",
+            false,
+        ),
+        (IDC_DETAIL_STATE, "", false),
+        (IDC_DETAIL_ISOLATION, "", false),
+        (IDC_DETAIL_NETWORK, "", false),
+        (IDC_DETAIL_EXECUTABLE, "", false),
+        (IDC_DETAIL_PATHS, "", false),
+        (IDC_DETAIL_SANDBOX, "", true),
+        (IDC_DETAIL_URL, "", true),
+    ] {
+        let control = win::child(
+            hwnd,
+            "STATIC",
+            text,
+            WS_CHILD | WS_VISIBLE | SS_NOPREFIX | SS_ENDELLIPSIS | SS_CENTERIMAGE,
+            0,
+            value_id,
+            0,
+            0,
+            10,
+            10,
+        );
+        win::set_font_role(
+            control,
+            if mono {
+                win::FontRole::Mono
+            } else {
+                win::FontRole::Small
+            },
+        );
+    }
     let disclaimer = win::child(
         hwnd,
         "STATIC",
@@ -664,7 +714,14 @@ fn layout_main(hwnd: HWND) {
                 icon_size,
                 icon_size,
             );
-            toolbar_x += width + gap;
+            win::place(
+                label,
+                slot_x,
+                rects.toolbar_y + icon_size + label_gap,
+                slot_w,
+                label_h,
+            );
+            slot_x += slot_w + gap;
         }
     }
 
@@ -812,6 +869,44 @@ fn clear_list_row_height(list: HWND) {
             SendMessageW(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, 0);
             ImageList_Destroy(old);
         }
+    }
+}
+
+fn resize_application_columns(list: HWND, width: i32) {
+    if list.is_null() {
+        return;
+    }
+    let s = |value: i32| win::dpi_scale(list, value);
+    let fixed: [(i32, i32); 7] = [
+        (COLUMN_NAME, s(88)),
+        (COLUMN_PUBLISHER, s(80)),
+        (COLUMN_ISOLATION, s(68)),
+        (COLUMN_IDENTITY, s(66)),
+        (COLUMN_NETWORK, s(52)),
+        (COLUMN_STATE, s(72)),
+        (COLUMN_ACTIONS, s(54)),
+    ];
+    let fixed_total: i32 = fixed.iter().map(|(_, column_width)| *column_width).sum();
+    for (column, column_width) in fixed {
+        // SAFETY: list is live and column is a valid report-view column index.
+        unsafe {
+            SendMessageW(
+                list,
+                LVM_SETCOLUMNWIDTH,
+                column as usize,
+                column_width as isize,
+            );
+        }
+    }
+    let executable = (width - fixed_total).max(s(96));
+    // SAFETY: list is live and COLUMN_EXECUTABLE is a valid report-view column index.
+    unsafe {
+        SendMessageW(
+            list,
+            LVM_SETCOLUMNWIDTH,
+            COLUMN_EXECUTABLE as usize,
+            executable as isize,
+        );
     }
 }
 
@@ -991,10 +1086,36 @@ fn draw_action_button(lparam: LPARAM) -> LRESULT {
         }
         SetBkMode(item.hDC, TRANSPARENT as i32);
         SetTextColor(item.hDC, foreground);
-        let mut text_rect = item.rcItem;
-        if pressed {
-            text_rect.top += 1;
-            text_rect.bottom += 1;
+        if let Some(icon) = button_icon(item.CtlID as i32) {
+            let width = item.rcItem.right - item.rcItem.left;
+            let height = item.rcItem.bottom - item.rcItem.top;
+            let icon_size = (width.min(height) * 50 / 100).max(8);
+            let center_x = (item.rcItem.left + item.rcItem.right) / 2;
+            let center_y = (item.rcItem.top + item.rcItem.bottom) / 2;
+            win::draw_icon(item.hDC, icon, center_x, center_y, icon_size, foreground);
+        } else {
+            let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as isize;
+            let old_font = if font != 0 {
+                SelectObject(item.hDC, font as _)
+            } else {
+                SelectObject(
+                    item.hDC,
+                    win::ui_font(win::dpi_for_window(item.hwndItem), win::FontRole::Strong) as _,
+                )
+            };
+            let mut text_rect = item.rcItem;
+            if pressed {
+                text_rect.top += 1;
+                text_rect.bottom += 1;
+            }
+            DrawTextW(
+                item.hDC,
+                text_wide.as_ptr(),
+                -1,
+                &mut text_rect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            SelectObject(item.hDC, old_font);
         }
         if item.itemState & ODS_FOCUS != 0 && !disabled {
             let mut focus = item.rcItem;
@@ -2773,6 +2894,31 @@ fn install_subclass(
     }
 }
 
+fn install_edit_subclass(hwnd: HWND) {
+    install_subclass(hwnd, edit_subclass_proc);
+}
+
+fn install_combo_subclass(hwnd: HWND) {
+    install_subclass(hwnd, combo_subclass_proc);
+}
+
+fn install_button_subclass(hwnd: HWND) {
+    install_subclass(hwnd, dialog_button_subclass_proc);
+}
+
+unsafe fn call_subclass_previous(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: GWLP_USERDATA holds the original control procedure stored at subclass install.
+    let previous = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if previous == 0 {
+        return win::default_proc(hwnd, msg, wparam, lparam);
+    }
+    // SAFETY: previous is the original control window procedure.
+    let procedure: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+        unsafe { std::mem::transmute(previous) };
+    // SAFETY: forwarding the message to the original window procedure.
+    unsafe { CallWindowProcW(Some(procedure), hwnd, msg, wparam, lparam) }
+}
+
 unsafe extern "system" fn edit_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -3182,7 +3328,8 @@ fn checkbox(parent: HWND, text: &str, id: i32, x: i32, y: i32, width: i32, heigh
 }
 
 fn combo(parent: HWND, id: i32, x: i32, y: i32, width: i32, height: i32, items: &[&str]) -> HWND {
-    let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32;
+    let style =
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_BORDER | CBS_DROPDOWNLIST as u32;
     let hwnd = win::child(parent, "COMBOBOX", "", style, 0, id, x, y, width, height);
     for item in items {
         let item_wide = crate::wide(item);
@@ -3428,9 +3575,9 @@ fn run_settings_dialog(
         hwnd,
         "Cancel",
         DLG_CANCEL,
-        s(444),
-        s(276),
-        s(90),
+        s(360),
+        s(284),
+        s(88),
         s(28),
         false,
     );
@@ -3586,9 +3733,9 @@ fn run_allowed_users_dialog(parent: HWND, client: *mut UiClient, current: &str) 
         hwnd,
         "Cancel",
         DLG_CANCEL,
-        s(444),
-        s(240),
-        s(90),
+        s(360),
+        s(238),
+        s(88),
         s(28),
         false,
     );
@@ -3706,8 +3853,8 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         hwnd,
         PF_EXECUTABLE,
         s(16),
-        s(74),
-        s(632),
+        s(92),
+        s(620),
         s(22),
         false,
         false,
@@ -3716,10 +3863,10 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         hwnd,
         "Browse…",
         PF_BROWSE,
-        s(656),
-        s(73),
+        s(644),
         s(92),
-        s(24),
+        s(100),
+        s(22),
         false,
     );
 
@@ -3806,9 +3953,9 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         s(120),
         &["Allow", "Block", "Restrict"],
     );
-    checkbox(hwnd, APPLOCK, PF_APPLOCK, s(408), s(198), s(100), s(22));
-    label(hwnd, IDLE_TIMEOUT_MINUTES, s(508), s(200), s(130), s(18));
-    edit(hwnd, PF_TIMEOUT, s(640), s(198), s(68), s(22), false, false);
+    checkbox(hwnd, APPLOCK, PF_APPLOCK, s(390), s(260), s(100), s(22));
+    field_label(hwnd, IDLE_TIMEOUT_MINUTES, s(500), s(264), s(124), s(16));
+    edit(hwnd, PF_TIMEOUT, s(632), s(260), s(72), s(22), false, false);
 
     section_label(
         hwnd,
@@ -3913,8 +4060,8 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         "Cancel",
         DLG_CANCEL,
         s(656),
-        s(496),
-        s(92),
+        s(510),
+        s(88),
         s(26),
         false,
     );
@@ -4240,7 +4387,7 @@ fn run_destructive_dialog(
         "Cancel",
         DLG_CANCEL,
         s(372),
-        s(196),
+        s(166),
         s(92),
         s(28),
         false,
@@ -4353,8 +4500,8 @@ fn run_identity_dialog(parent: HWND, client: *mut UiClient, profile: &Profile) -
         0,
     )
     .ok()?;
-    label(hwnd, CHANGE_IDENTITY_MODE, s(16), s(16), s(428), s(22));
-    label(
+    section_label(hwnd, CHANGE_IDENTITY_MODE, s(16), s(14), s(444), s(18));
+    hint_label(
         hwnd,
         "Existing sandbox data is preserved without migrating, merging, or deleting it.",
         s(16),
@@ -4397,9 +4544,9 @@ fn run_identity_dialog(parent: HWND, client: *mut UiClient, profile: &Profile) -
         hwnd,
         "Cancel",
         DLG_CANCEL,
-        s(332),
-        s(190),
-        s(92),
+        s(356),
+        s(186),
+        s(88),
         s(28),
         false,
     );
@@ -4795,6 +4942,65 @@ mod tests {
         unsafe {
             DestroyWindow(list);
             DestroyWindow(parent);
+        }
+    }
+
+    #[test]
+    fn dialog_theme_applies_flat_inputs_and_buttons() {
+        let class = "HuskDialogThemeTest";
+        win::register_class(
+            class,
+            Some(windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW),
+        )
+        .unwrap();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                crate::wide(class).as_ptr(),
+                crate::wide("theme test").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                400,
+                300,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                win::module_handle(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        let edit = edit(hwnd, PF_EXECUTABLE, 10, 10, 200, 22, false, false);
+        let btn = button(hwnd, "Save", DLG_OK, 10, 40, 80, 26, true);
+        let label = section_label(hwnd, "Application", 10, 70, 200, 16);
+        assert!(!edit.is_null() && !btn.is_null() && !label.is_null());
+        apply_modern_dialog_theme(hwnd, 100);
+        let ex_style = unsafe {
+            GetWindowLongPtrW(
+                edit,
+                windows_sys::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
+            )
+        } as u32;
+        assert_eq!(
+            ex_style & windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_CLIENTEDGE,
+            0
+        );
+        assert_ne!(unsafe { GetWindowLongPtrW(edit, GWLP_USERDATA) }, 0);
+        assert_ne!(unsafe { GetWindowLongPtrW(btn, GWLP_USERDATA) }, 0);
+        let dc = unsafe { GetDC(hwnd) };
+        assert!(!dc.is_null());
+        assert!(
+            win::dialog_theme_proc(
+                hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_CTLCOLORDLG,
+                dc as usize,
+                0,
+            )
+            .is_some()
+        );
+        unsafe {
+            ReleaseDC(hwnd, dc);
+            DestroyWindow(hwnd);
         }
     }
 }

@@ -568,9 +568,11 @@ pub(crate) mod win {
 
     use windows_sys::Win32::Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
-        DEFAULT_GUI_FONT, DEFAULT_PITCH, EnumFontFamiliesExW, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD,
-        GetDC, GetStockObject, HDC, LOGFONTW, OUT_DEFAULT_PRECIS, ReleaseDC, SetBkMode,
+        BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
+        DEFAULT_CHARSET, DEFAULT_GUI_FONT, DEFAULT_PITCH, EndPaint, EnumFontFamiliesExW,
+        FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, FillRect, FrameRect, GetDC, GetStockObject,
+        GetWindowDC, HDC, LOGFONTW, OPAQUE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, RDW_FRAME,
+        RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, ReleaseDC, SetBkColor, SetBkMode,
         SetTextColor, TEXTMETRICW, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::{
@@ -613,6 +615,540 @@ pub(crate) mod win {
     pub const THEME_SUCCESS: COLORREF = rgb(22, 101, 52);
     pub const THEME_DISABLED_TEXT: COLORREF = rgb(148, 163, 184);
     pub const THEME_DISABLED_BG: COLORREF = rgb(237, 239, 242);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum IconKind {
+        Play,
+        Stop,
+        Plus,
+        Backup,
+        Restore,
+        Trash,
+        More,
+    }
+
+    #[repr(C)]
+    struct GdiplusStartupInput {
+        version: u32,
+        debug_event_callback: *mut core::ffi::c_void,
+        suppress_background_thread: i32,
+        suppress_external_codecs: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PointF {
+        x: f32,
+        y: f32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct GdiplusApi {
+        startup: unsafe extern "system" fn(
+            *mut usize,
+            *const GdiplusStartupInput,
+            *mut core::ffi::c_void,
+        ) -> i32,
+        create_from_hdc: unsafe extern "system" fn(HDC, *mut *mut core::ffi::c_void) -> i32,
+        delete_graphics: unsafe extern "system" fn(*mut core::ffi::c_void) -> i32,
+        set_smoothing_mode: unsafe extern "system" fn(*mut core::ffi::c_void, i32) -> i32,
+        create_pen: unsafe extern "system" fn(u32, f32, i32, *mut *mut core::ffi::c_void) -> i32,
+        set_pen_start_cap: unsafe extern "system" fn(*mut core::ffi::c_void, i32) -> i32,
+        set_pen_end_cap: unsafe extern "system" fn(*mut core::ffi::c_void, i32) -> i32,
+        set_pen_line_join: unsafe extern "system" fn(*mut core::ffi::c_void, i32) -> i32,
+        delete_pen: unsafe extern "system" fn(*mut core::ffi::c_void) -> i32,
+        create_path: unsafe extern "system" fn(i32, *mut *mut core::ffi::c_void) -> i32,
+        add_path_line2:
+            unsafe extern "system" fn(*mut core::ffi::c_void, *const PointF, i32) -> i32,
+        add_path_arc:
+            unsafe extern "system" fn(*mut core::ffi::c_void, f32, f32, f32, f32, f32, f32) -> i32,
+        close_path_figure: unsafe extern "system" fn(*mut core::ffi::c_void) -> i32,
+        delete_path: unsafe extern "system" fn(*mut core::ffi::c_void) -> i32,
+        draw_path: unsafe extern "system" fn(
+            *mut core::ffi::c_void,
+            *mut core::ffi::c_void,
+            *mut core::ffi::c_void,
+        ) -> i32,
+        fill_path: unsafe extern "system" fn(
+            *mut core::ffi::c_void,
+            *mut core::ffi::c_void,
+            *mut core::ffi::c_void,
+        ) -> i32,
+        create_solid_fill: unsafe extern "system" fn(u32, *mut *mut core::ffi::c_void) -> i32,
+        fill_ellipse: unsafe extern "system" fn(
+            *mut core::ffi::c_void,
+            *mut core::ffi::c_void,
+            f32,
+            f32,
+            f32,
+            f32,
+        ) -> i32,
+        delete_brush: unsafe extern "system" fn(*mut core::ffi::c_void) -> i32,
+    }
+
+    static GDIPLUS_API: std::sync::LazyLock<Option<GdiplusApi>> =
+        std::sync::LazyLock::new(load_gdiplus);
+
+    fn load_gdiplus() -> Option<GdiplusApi> {
+        // SAFETY: gdiplus.dll is an optional OS component loaded at runtime so no newer import is
+        // linked into the executable; all resolved signatures match the GDI+ flat API.
+        unsafe {
+            let module: HMODULE = LoadLibraryW(crate::wide("gdiplus.dll").as_ptr());
+            if module.is_null() {
+                return None;
+            }
+            macro_rules! load {
+                ($name:literal, $ty:ty) => {{
+                    let procedure = GetProcAddress(module, windows_sys::s!($name))?;
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(procedure)
+                }};
+            }
+            let api = GdiplusApi {
+                startup: load!(
+                    "GdiplusStartup",
+                    unsafe extern "system" fn(
+                        *mut usize,
+                        *const GdiplusStartupInput,
+                        *mut core::ffi::c_void,
+                    ) -> i32
+                ),
+                create_from_hdc: load!(
+                    "GdipCreateFromHDC",
+                    unsafe extern "system" fn(HDC, *mut *mut core::ffi::c_void) -> i32
+                ),
+                delete_graphics: load!(
+                    "GdipDeleteGraphics",
+                    unsafe extern "system" fn(*mut core::ffi::c_void) -> i32
+                ),
+                set_smoothing_mode: load!(
+                    "GdipSetSmoothingMode",
+                    unsafe extern "system" fn(*mut core::ffi::c_void, i32) -> i32
+                ),
+                create_pen: load!(
+                    "GdipCreatePen1",
+                    unsafe extern "system" fn(u32, f32, i32, *mut *mut core::ffi::c_void) -> i32
+                ),
+                set_pen_start_cap: load!(
+                    "GdipSetPenStartCap",
+                    unsafe extern "system" fn(*mut core::ffi::c_void, i32) -> i32
+                ),
+                set_pen_end_cap: load!(
+                    "GdipSetPenEndCap",
+                    unsafe extern "system" fn(*mut core::ffi::c_void, i32) -> i32
+                ),
+                set_pen_line_join: load!(
+                    "GdipSetPenLineJoin",
+                    unsafe extern "system" fn(*mut core::ffi::c_void, i32) -> i32
+                ),
+                delete_pen: load!(
+                    "GdipDeletePen",
+                    unsafe extern "system" fn(*mut core::ffi::c_void) -> i32
+                ),
+                create_path: load!(
+                    "GdipCreatePath",
+                    unsafe extern "system" fn(i32, *mut *mut core::ffi::c_void) -> i32
+                ),
+                add_path_line2: load!(
+                    "GdipAddPathLine2",
+                    unsafe extern "system" fn(*mut core::ffi::c_void, *const PointF, i32) -> i32
+                ),
+                add_path_arc: load!(
+                    "GdipAddPathArc",
+                    unsafe extern "system" fn(
+                        *mut core::ffi::c_void,
+                        f32,
+                        f32,
+                        f32,
+                        f32,
+                        f32,
+                        f32,
+                    ) -> i32
+                ),
+                close_path_figure: load!(
+                    "GdipClosePathFigure",
+                    unsafe extern "system" fn(*mut core::ffi::c_void) -> i32
+                ),
+                delete_path: load!(
+                    "GdipDeletePath",
+                    unsafe extern "system" fn(*mut core::ffi::c_void) -> i32
+                ),
+                draw_path: load!(
+                    "GdipDrawPath",
+                    unsafe extern "system" fn(
+                        *mut core::ffi::c_void,
+                        *mut core::ffi::c_void,
+                        *mut core::ffi::c_void,
+                    ) -> i32
+                ),
+                fill_path: load!(
+                    "GdipFillPath",
+                    unsafe extern "system" fn(
+                        *mut core::ffi::c_void,
+                        *mut core::ffi::c_void,
+                        *mut core::ffi::c_void,
+                    ) -> i32
+                ),
+                create_solid_fill: load!(
+                    "GdipCreateSolidFill",
+                    unsafe extern "system" fn(u32, *mut *mut core::ffi::c_void) -> i32
+                ),
+                fill_ellipse: load!(
+                    "GdipFillEllipse",
+                    unsafe extern "system" fn(
+                        *mut core::ffi::c_void,
+                        *mut core::ffi::c_void,
+                        f32,
+                        f32,
+                        f32,
+                        f32,
+                    ) -> i32
+                ),
+                delete_brush: load!(
+                    "GdipDeleteBrush",
+                    unsafe extern "system" fn(*mut core::ffi::c_void) -> i32
+                ),
+            };
+            let input = GdiplusStartupInput {
+                version: 1,
+                debug_event_callback: std::ptr::null_mut(),
+                suppress_background_thread: 0,
+                suppress_external_codecs: 0,
+            };
+            let mut token = 0usize;
+            if (api.startup)(&mut token, &input, std::ptr::null_mut()) != 0 {
+                return None;
+            }
+            Some(api)
+        }
+    }
+
+    fn gdiplus() -> Option<&'static GdiplusApi> {
+        GDIPLUS_API.as_ref()
+    }
+
+    unsafe fn stroke_path(
+        api: &GdiplusApi,
+        graphics: *mut core::ffi::c_void,
+        pen: *mut core::ffi::c_void,
+        points: &[PointF],
+    ) {
+        let mut path = std::ptr::null_mut();
+        // SAFETY: graphics and pen are live GDI+ objects; points lives for the call.
+        unsafe {
+            if (api.create_path)(0, &mut path) != 0 || path.is_null() {
+                return;
+            }
+            let _ = (api.add_path_line2)(path, points.as_ptr(), points.len() as i32);
+            let _ = (api.draw_path)(graphics, pen, path);
+            (api.delete_path)(path);
+        }
+    }
+
+    unsafe fn fill_polygon(
+        api: &GdiplusApi,
+        graphics: *mut core::ffi::c_void,
+        brush: *mut core::ffi::c_void,
+        points: &[PointF],
+    ) {
+        let mut path = std::ptr::null_mut();
+        // SAFETY: graphics and brush are live GDI+ objects; points lives for the call.
+        unsafe {
+            if (api.create_path)(0, &mut path) != 0 || path.is_null() {
+                return;
+            }
+            let _ = (api.add_path_line2)(path, points.as_ptr(), points.len() as i32);
+            let _ = (api.close_path_figure)(path);
+            let _ = (api.fill_path)(graphics, brush, path);
+            (api.delete_path)(path);
+        }
+    }
+
+    pub fn draw_icon(hdc: HDC, kind: IconKind, cx: i32, cy: i32, size: i32, color: COLORREF) {
+        let Some(api) = gdiplus() else {
+            return;
+        };
+        let size = size.max(8) as f32;
+        let ox = cx as f32 - size / 2.0;
+        let oy = cy as f32 - size / 2.0;
+        let x = |value: f32| ox + value * size;
+        let y = |value: f32| oy + value * size;
+        let red = color & 0xFF;
+        let green = (color >> 8) & 0xFF;
+        let blue = (color >> 16) & 0xFF;
+        let argb = 0xFF00_0000 | (red << 16) | (green << 8) | blue;
+        let mut graphics = std::ptr::null_mut();
+        // SAFETY: hdc is a live device context supplied by WM_DRAWITEM; all GDI+ objects are
+        // created and deleted in this function.
+        unsafe {
+            if (api.create_from_hdc)(hdc, &mut graphics) != 0 || graphics.is_null() {
+                return;
+            }
+            let _ = (api.set_smoothing_mode)(graphics, 4);
+            let mut pen = std::ptr::null_mut();
+            let stroke = (size * 0.095).max(1.0);
+            let pen_ok = (api.create_pen)(argb, stroke, 2, &mut pen) == 0 && !pen.is_null();
+            if pen_ok {
+                let _ = (api.set_pen_start_cap)(pen, 2);
+                let _ = (api.set_pen_end_cap)(pen, 2);
+                let _ = (api.set_pen_line_join)(pen, 2);
+            }
+            let mut brush = std::ptr::null_mut();
+            let brush_ok = (api.create_solid_fill)(argb, &mut brush) == 0 && !brush.is_null();
+            match kind {
+                IconKind::Play => {
+                    if brush_ok {
+                        let points = [
+                            PointF {
+                                x: x(0.34),
+                                y: y(0.18),
+                            },
+                            PointF {
+                                x: x(0.82),
+                                y: y(0.50),
+                            },
+                            PointF {
+                                x: x(0.34),
+                                y: y(0.82),
+                            },
+                        ];
+                        fill_polygon(api, graphics, brush, &points);
+                    }
+                }
+                IconKind::Stop => {
+                    if brush_ok {
+                        let points = [
+                            PointF {
+                                x: x(0.28),
+                                y: y(0.28),
+                            },
+                            PointF {
+                                x: x(0.72),
+                                y: y(0.28),
+                            },
+                            PointF {
+                                x: x(0.72),
+                                y: y(0.72),
+                            },
+                            PointF {
+                                x: x(0.28),
+                                y: y(0.72),
+                            },
+                        ];
+                        fill_polygon(api, graphics, brush, &points);
+                    }
+                }
+                IconKind::Plus => {
+                    if pen_ok {
+                        let vertical = [
+                            PointF {
+                                x: x(0.50),
+                                y: y(0.20),
+                            },
+                            PointF {
+                                x: x(0.50),
+                                y: y(0.80),
+                            },
+                        ];
+                        let horizontal = [
+                            PointF {
+                                x: x(0.20),
+                                y: y(0.50),
+                            },
+                            PointF {
+                                x: x(0.80),
+                                y: y(0.50),
+                            },
+                        ];
+                        stroke_path(api, graphics, pen, &vertical);
+                        stroke_path(api, graphics, pen, &horizontal);
+                    }
+                }
+                IconKind::Backup => {
+                    if pen_ok {
+                        let shaft = [
+                            PointF {
+                                x: x(0.50),
+                                y: y(0.16),
+                            },
+                            PointF {
+                                x: x(0.50),
+                                y: y(0.58),
+                            },
+                        ];
+                        let arrow = [
+                            PointF {
+                                x: x(0.34),
+                                y: y(0.42),
+                            },
+                            PointF {
+                                x: x(0.50),
+                                y: y(0.58),
+                            },
+                            PointF {
+                                x: x(0.66),
+                                y: y(0.42),
+                            },
+                        ];
+                        let tray = [
+                            PointF {
+                                x: x(0.20),
+                                y: y(0.66),
+                            },
+                            PointF {
+                                x: x(0.20),
+                                y: y(0.82),
+                            },
+                            PointF {
+                                x: x(0.80),
+                                y: y(0.82),
+                            },
+                            PointF {
+                                x: x(0.80),
+                                y: y(0.66),
+                            },
+                        ];
+                        stroke_path(api, graphics, pen, &shaft);
+                        stroke_path(api, graphics, pen, &arrow);
+                        stroke_path(api, graphics, pen, &tray);
+                    }
+                }
+                IconKind::Restore => {
+                    if pen_ok {
+                        let mut path = std::ptr::null_mut();
+                        if (api.create_path)(0, &mut path) == 0 && !path.is_null() {
+                            let _ = (api.add_path_arc)(
+                                path,
+                                x(0.20),
+                                y(0.20),
+                                size * 0.60,
+                                size * 0.60,
+                                35.0,
+                                290.0,
+                            );
+                            let _ = (api.draw_path)(graphics, pen, path);
+                            (api.delete_path)(path);
+                        }
+                        let arrow = [
+                            PointF {
+                                x: x(0.746),
+                                y: y(0.328),
+                            },
+                            PointF {
+                                x: x(0.592),
+                                y: y(0.265),
+                            },
+                            PointF {
+                                x: x(0.746),
+                                y: y(0.328),
+                            },
+                            PointF {
+                                x: x(0.740),
+                                y: y(0.161),
+                            },
+                        ];
+                        stroke_path(api, graphics, pen, &arrow);
+                    }
+                }
+                IconKind::Trash => {
+                    if pen_ok {
+                        let lid = [
+                            PointF {
+                                x: x(0.22),
+                                y: y(0.28),
+                            },
+                            PointF {
+                                x: x(0.78),
+                                y: y(0.28),
+                            },
+                        ];
+                        let handle = [
+                            PointF {
+                                x: x(0.38),
+                                y: y(0.28),
+                            },
+                            PointF {
+                                x: x(0.42),
+                                y: y(0.17),
+                            },
+                            PointF {
+                                x: x(0.58),
+                                y: y(0.17),
+                            },
+                            PointF {
+                                x: x(0.62),
+                                y: y(0.28),
+                            },
+                        ];
+                        let body = [
+                            PointF {
+                                x: x(0.29),
+                                y: y(0.28),
+                            },
+                            PointF {
+                                x: x(0.33),
+                                y: y(0.82),
+                            },
+                            PointF {
+                                x: x(0.67),
+                                y: y(0.82),
+                            },
+                            PointF {
+                                x: x(0.71),
+                                y: y(0.28),
+                            },
+                        ];
+                        let left_rib = [
+                            PointF {
+                                x: x(0.43),
+                                y: y(0.40),
+                            },
+                            PointF {
+                                x: x(0.44),
+                                y: y(0.70),
+                            },
+                        ];
+                        let right_rib = [
+                            PointF {
+                                x: x(0.57),
+                                y: y(0.40),
+                            },
+                            PointF {
+                                x: x(0.56),
+                                y: y(0.70),
+                            },
+                        ];
+                        stroke_path(api, graphics, pen, &lid);
+                        stroke_path(api, graphics, pen, &handle);
+                        stroke_path(api, graphics, pen, &body);
+                        stroke_path(api, graphics, pen, &left_rib);
+                        stroke_path(api, graphics, pen, &right_rib);
+                    }
+                }
+                IconKind::More => {
+                    if brush_ok {
+                        let radius = size * 0.07;
+                        for center in [0.28f32, 0.50, 0.72] {
+                            let _ = (api.fill_ellipse)(
+                                graphics,
+                                brush,
+                                x(center) - radius,
+                                y(0.50) - radius,
+                                radius * 2.0,
+                                radius * 2.0,
+                            );
+                        }
+                    }
+                }
+            }
+            if pen_ok {
+                (api.delete_pen)(pen);
+            }
+            if brush_ok {
+                (api.delete_brush)(brush);
+            }
+            (api.delete_graphics)(graphics);
+        }
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum FontRole {

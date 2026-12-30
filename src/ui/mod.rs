@@ -605,10 +605,7 @@ pub(crate) mod win {
     pub const THEME_DANGER_SOFT: COLORREF = rgb(254, 226, 226);
     pub const THEME_DANGER_BORDER: COLORREF = rgb(252, 165, 165);
     pub const THEME_WARNING: COLORREF = rgb(180, 83, 9);
-    pub const THEME_WARNING_SOFT: COLORREF = rgb(254, 243, 199);
     pub const THEME_SUCCESS: COLORREF = rgb(22, 101, 52);
-    pub const THEME_SUCCESS_SOFT: COLORREF = rgb(220, 252, 231);
-    pub const THEME_NEUTRAL_SOFT: COLORREF = rgb(243, 244, 246);
     pub const THEME_DISABLED_TEXT: COLORREF = rgb(75, 85, 99);
     pub const THEME_DISABLED_BG: COLORREF = rgb(229, 231, 235);
 

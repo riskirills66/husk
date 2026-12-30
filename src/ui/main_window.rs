@@ -6,10 +6,9 @@ use std::sync::{Mutex, OnceLock};
 use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreatePen, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawFocusRect, DrawTextW, EndPaint,
-    FillRect, GetStockObject, HDC, InvalidateRect, NULL_PEN, PAINTSTRUCT, PS_SOLID, RoundRect,
-    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    BeginPaint, ClientToScreen, CreatePen, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    DeleteObject, DrawFocusRect, DrawTextW, EndPaint, FillRect, GetStockObject, InvalidateRect,
+    NULL_PEN, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_EDITCONTROL, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -23,7 +22,7 @@ use windows_sys::Win32::UI::Controls::{
     ICC_STANDARD_CLASSES, ILC_COLOR32, INITCOMMONCONTROLSEX, ImageList_Create, ImageList_Destroy,
     InitCommonControlsEx, LVCOLUMNW, LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIS_FOCUSED,
     LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETITEMRECT,
-    LVM_GETNEXTITEM, LVM_GETSUBITEMRECT, LVM_GETTOPINDEX, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
+    LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_GETTOPINDEX, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
     LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE,
     LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVN_ITEMCHANGED, LVNI_SELECTED,
     LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_REPORT, LVS_SHOWSELALWAYS,
@@ -801,96 +800,10 @@ fn instance_text_color(state: &str) -> u32 {
     }
 }
 
-fn draw_state_pill(hdc: HDC, list: HWND, row: usize, state: &str) {
-    let mut cell = RECT {
-        left: LVIR_BOUNDS as i32,
-        top: STATE_COLUMN,
-        ..Default::default()
-    };
-    // SAFETY: list is live and cell is a valid in/out RECT for LVM_GETSUBITEMRECT.
-    let ok = unsafe {
-        SendMessageW(
-            list,
-            LVM_GETSUBITEMRECT,
-            row,
-            &mut cell as *mut RECT as isize,
-        )
-    };
-    if ok == 0 || cell.right <= cell.left || cell.bottom <= cell.top {
-        return;
-    }
-    let (background, foreground) = match state {
-        "Running" => (win::THEME_SUCCESS_SOFT, win::THEME_SUCCESS),
-        "Minimized" => (win::THEME_WARNING_SOFT, win::THEME_WARNING),
-        "Terminated as unauthorized" => (win::THEME_DANGER_SOFT, win::THEME_DANGER),
-        _ => (win::THEME_NEUTRAL_SOFT, win::THEME_MUTED),
-    };
-    let text = crate::wide(state);
-    let pad_x = win::dpi_scale(list, 8);
-    let pad_y = win::dpi_scale(list, 4);
-    let list_font = unsafe { SendMessageW(list, WM_GETFONT, 0, 0) as isize };
-    // SAFETY: hdc comes from the ListView custom-draw notification; GDI objects are restored.
-    unsafe {
-        FillRect(hdc, &cell, win::solid_brush(win::THEME_SURFACE) as _);
-        let font = if list_font != 0 {
-            list_font
-        } else {
-            win::ui_font(win::dpi_for_window(list), win::FontRole::Body)
-        };
-        let old_font = SelectObject(hdc, font as _);
-        SetBkMode(hdc, TRANSPARENT as i32);
-        let mut measured = RECT::default();
-        DrawTextW(
-            hdc,
-            text.as_ptr(),
-            -1,
-            &mut measured,
-            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
-        );
-        let available = (cell.right - cell.left - 2 * pad_x).max(1);
-        let pill_width = ((measured.right - measured.left) + 2 * pad_x).min(available);
-        let pill_height = (cell.bottom - cell.top - 2 * pad_y).max(1);
-        let pill_left = cell.left + pad_x;
-        let pill = RECT {
-            left: pill_left,
-            top: cell.top + ((cell.bottom - cell.top) - pill_height) / 2,
-            right: pill_left + pill_width,
-            bottom: cell.top + ((cell.bottom - cell.top) - pill_height) / 2 + pill_height,
-        };
-        let pen = CreatePen(PS_SOLID, 1, background);
-        let old_brush = SelectObject(hdc, win::solid_brush(background) as _);
-        let old_pen = if pen.is_null() {
-            SelectObject(hdc, GetStockObject(NULL_PEN))
-        } else {
-            SelectObject(hdc, pen as _)
-        };
-        RoundRect(
-            hdc,
-            pill.left,
-            pill.top,
-            pill.right,
-            pill.bottom,
-            pill_height,
-            pill_height,
-        );
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        if !pen.is_null() {
-            DeleteObject(pen as _);
-        }
-        SetTextColor(hdc, foreground);
-        let mut text_rect = pill;
-        text_rect.left += pad_x;
-        text_rect.right -= pad_x;
-        DrawTextW(
-            hdc,
-            text.as_ptr(),
-            -1,
-            &mut text_rect,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-        );
-        SelectObject(hdc, old_font);
-    }
+fn list_item_selected(list: HWND, row: usize) -> bool {
+    // SAFETY: list is live; LVM_GETITEMSTATE returns the requested state bits.
+    let state = unsafe { SendMessageW(list, LVM_GETITEMSTATE, row, LVIS_SELECTED as isize) } as u32;
+    state & LVIS_SELECTED != 0
 }
 
 fn handle_application_custom_draw(lparam: LPARAM, app: &AppState) -> LRESULT {
@@ -904,13 +817,15 @@ fn handle_application_custom_draw(lparam: LPARAM, app: &AppState) -> LRESULT {
         return (CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT) as LRESULT;
     }
     if stage & CDDS_SUBITEM != 0 && stage & CDDS_ITEMPREPAINT != 0 {
-        if draw.nmcd.uItemState & CDIS_SELECTED == 0 {
-            if draw.iSubItem == STATE_COLUMN {
-                let row = draw.nmcd.dwItemSpec;
-                if let Some(profile) = app.profiles.get(row) {
-                    draw.clrText = instance_text_color(instance_state_for(app, &profile.id));
-                    return CDRF_NEWFONT as LRESULT;
-                }
+        let list = draw.nmcd.hdr.hwndFrom;
+        let row = draw.nmcd.dwItemSpec;
+        let selected = draw.nmcd.uItemState & CDIS_SELECTED != 0 || list_item_selected(list, row);
+        if !selected {
+            if draw.iSubItem == STATE_COLUMN
+                && let Some(profile) = app.profiles.get(row)
+            {
+                draw.clrText = instance_text_color(instance_state_for(app, &profile.id));
+                return CDRF_NEWFONT as LRESULT;
             }
             if draw.iSubItem == ACTIONS_COLUMN {
                 draw.clrText = win::THEME_ACCENT;
@@ -923,16 +838,6 @@ fn handle_application_custom_draw(lparam: LPARAM, app: &AppState) -> LRESULT {
         let list = draw.nmcd.hdr.hwndFrom;
         let row = draw.nmcd.dwItemSpec as i32;
         if row >= 0 {
-            if draw.nmcd.uItemState & CDIS_SELECTED == 0
-                && let Some(profile) = app.profiles.get(row as usize)
-            {
-                draw_state_pill(
-                    draw.nmcd.hdc,
-                    list,
-                    row as usize,
-                    instance_state_for(app, &profile.id),
-                );
-            }
             let mut item_rect = RECT {
                 left: LVIR_BOUNDS as i32,
                 ..Default::default()
@@ -955,7 +860,9 @@ fn handle_application_custom_draw(lparam: LPARAM, app: &AppState) -> LRESULT {
                     bottom: item_rect.bottom,
                 };
                 if line.top >= item_rect.top {
-                    let color = if draw.nmcd.uItemState & CDIS_SELECTED != 0 {
+                    let selected = draw.nmcd.uItemState & CDIS_SELECTED != 0
+                        || list_item_selected(list, row as usize);
+                    let color = if selected {
                         win::THEME_ACCENT_SOFT
                     } else {
                         win::THEME_LINE

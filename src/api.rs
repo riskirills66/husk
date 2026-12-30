@@ -195,7 +195,7 @@ fn write_response(stream: &mut TcpStream, response: &HttpResponse) -> io::Result
     stream.flush()
 }
 
-fn openapi_spec(bind_addr: &str) -> Value {
+fn openapi_spec(server_url: &str) -> Value {
     json!({
         "openapi": "3.0.3",
         "info": {
@@ -203,7 +203,7 @@ fn openapi_spec(bind_addr: &str) -> Value {
             "version": env!("CARGO_PKG_VERSION"),
             "description": "Management API for the Husk Windows sandbox launcher. Login with a local Administrator account listed in allowed_windows_users via POST /api/auth/login, then send the returned session token as Authorization: Bearer. Sessions expire after 5 minutes idle or 6 hours maximum. A blank allowed_windows_users list disables API login. Remote display streams only the selected isolated sandbox desktop over WebSocket; 30 minutes without remote input disconnects the stream."
         },
-        "servers": [{"url": format!("http://{bind_addr}")}],
+        "servers": [{"url": server_url}],
         "components": {
             "securitySchemes": {
                 "sessionAuth": {
@@ -1477,7 +1477,6 @@ fn swagger_html() -> String {
 <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css">
 </head>
 <body>
-<div id="swagger-ui"></div>
 <div style="font-family:sans-serif;padding:0 16px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
   <span>Login with a listed Windows local Administrator:</span>
   <input id="login-user" placeholder="Windows username">
@@ -1486,6 +1485,7 @@ fn swagger_html() -> String {
   <span id="login-status"></span>
 </div>
 <p style="font-family:sans-serif;padding:0 16px">Offline: the OpenAPI document is available at <a href="{OPENAPI_PATH}">{OPENAPI_PATH}</a>. Swagger UI assets load from unpkg when online. Login requires <code>allowed_windows_users</code> to be nonblank. Tokens expire after 5 minutes idle or 6 hours maximum.</p>
+<div id="swagger-ui"></div>
 <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
 <script>
 window.addEventListener('load', function () {{
@@ -1568,6 +1568,40 @@ fn parse_json_body(body: &[u8]) -> Result<Value, HttpResponse> {
             &format!("request body is not valid JSON: {error}"),
         )
     })
+}
+
+fn openapi_server_url(request: &HttpRequest, bind_addr: &str) -> String {
+    let scheme = header(request, "x-forwarded-proto")
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| value.eq_ignore_ascii_case("http") || value.eq_ignore_ascii_case("https"))
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "http".to_string());
+    let host = header(request, "host")
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty() && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| normalize_bind_host(bind_addr));
+    if host.starts_with("0.0.0.0") || host.starts_with("[::]") {
+        return "/".to_string();
+    }
+    format!("{scheme}://{host}")
+}
+
+fn normalize_bind_host(bind_addr: &str) -> String {
+    if let Ok(address) = bind_addr.parse::<std::net::SocketAddr>()
+        && address.ip().is_unspecified()
+    {
+        let loopback = if address.is_ipv6() {
+            "[::1]"
+        } else {
+            "127.0.0.1"
+        };
+        return format!("{loopback}:{}", address.port());
+    }
+    bind_addr.to_string()
 }
 
 fn account_name(account: &str, domain: &str) -> String {
@@ -1820,7 +1854,7 @@ fn handle_http(core: &Arc<Mutex<ServiceCore>>, request: &HttpRequest) -> HttpRes
             .ok()
             .map(|guard| guard.config.api_bind.clone())
             .unwrap_or_else(|| API_BIND_ADDR.to_string());
-        return json_response(200, &openapi_spec(&bind_addr));
+        return json_response(200, &openapi_spec(&openapi_server_url(request, &bind_addr)));
     }
     if request.method == "GET" && request.path == DOCS_PATH {
         return HttpResponse {
@@ -2367,6 +2401,32 @@ mod tests {
         let docs = String::from_utf8(docs.body).unwrap();
         assert!(docs.contains("SwaggerUIBundle"));
         assert!(docs.contains("/api/auth/login"));
+
+        {
+            let mut guard = core.lock().unwrap();
+            guard.config.api_bind = "0.0.0.0:8765".into();
+        }
+        let spec_with_host = handle_http(
+            &core,
+            &request("GET", OPENAPI_PATH, &[("Host", "192.168.1.50:8765")], ""),
+        );
+        let spec_with_host: Value = serde_json::from_slice(&spec_with_host.body).unwrap();
+        assert_eq!(
+            spec_with_host["servers"][0]["url"],
+            "http://192.168.1.50:8765"
+        );
+        let spec_without_host = handle_http(&core, &request("GET", OPENAPI_PATH, &[], ""));
+        let spec_without_host: Value = serde_json::from_slice(&spec_without_host.body).unwrap();
+        assert_eq!(
+            spec_without_host["servers"][0]["url"],
+            "http://127.0.0.1:8765"
+        );
+        let wildcard_host = handle_http(
+            &core,
+            &request("GET", OPENAPI_PATH, &[("Host", "0.0.0.0:8765")], ""),
+        );
+        let wildcard_host: Value = serde_json::from_slice(&wildcard_host.body).unwrap();
+        assert_eq!(wildcard_host["servers"][0]["url"], "/");
     }
 
     #[test]

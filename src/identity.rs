@@ -989,6 +989,208 @@ pub fn restore_dedicated_user(
     Ok(true)
 }
 
+#[cfg(not(test))]
+const PROFILE_DELETE_RETRY_ATTEMPTS: u32 = 25;
+#[cfg(test)]
+const PROFILE_DELETE_RETRY_ATTEMPTS: u32 = 3;
+#[cfg(not(test))]
+const PROFILE_DELETE_RETRY_DELAY_MS: u64 = 200;
+#[cfg(test)]
+const PROFILE_DELETE_RETRY_DELAY_MS: u64 = 0;
+
+struct ProfileDeleteFailure {
+    code: Option<i32>,
+    message: String,
+}
+
+impl ProfileDeleteFailure {
+    /// ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION: profile still in use after retries.
+    fn in_use(&self) -> bool {
+        matches!(self.code, Some(5) | Some(32))
+    }
+}
+
+/// Retries DeleteProfileW while the profile is still releasing, unloading a stale mounted
+/// hive once when Windows reports the profile in use.
+fn delete_profile_with_retry(
+    mut delete: impl FnMut() -> io::Result<()>,
+    mut unload_stale_hives: impl FnMut() -> Result<(), String>,
+) -> Result<(), ProfileDeleteFailure> {
+    let mut unload_attempted = false;
+    let mut unload_error: Option<String> = None;
+    let mut attempt = 0;
+    loop {
+        match delete() {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let code = error.raw_os_error();
+                // ERROR_FILE_NOT_FOUND means the profile was never created.
+                if code == Some(2) {
+                    return Ok(());
+                }
+                // ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION: a process or mounted hive
+                // is still releasing the profile.
+                if code != Some(5) && code != Some(32) {
+                    return Err(ProfileDeleteFailure {
+                        code,
+                        message: error.to_string(),
+                    });
+                }
+                if !unload_attempted {
+                    unload_attempted = true;
+                    if let Err(detail) = unload_stale_hives() {
+                        unload_error = Some(detail);
+                    }
+                }
+                attempt += 1;
+                if attempt >= PROFILE_DELETE_RETRY_ATTEMPTS {
+                    return Err(ProfileDeleteFailure {
+                        code,
+                        message: match unload_error {
+                            Some(detail) => format!("{error} (hive unload failed: {detail})"),
+                            None => error.to_string(),
+                        },
+                    });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(
+                    PROFILE_DELETE_RETRY_DELAY_MS,
+                ));
+            }
+        }
+    }
+}
+
+fn unload_mounted_user_hives(sid: &str) -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::{HKEY_USERS, RegUnLoadKeyW};
+    // LoadUserProfile also mounts the per-user classes hive under "<SID>_Classes".
+    let mut failures = Vec::new();
+    for name in [sid.to_string(), format!("{sid}_Classes")] {
+        let name_wide = crate::wide(&name);
+        // SAFETY: HKEY_USERS is predefined and name_wide is NUL-terminated UTF-16.
+        let status = unsafe { RegUnLoadKeyW(HKEY_USERS, name_wide.as_ptr()) };
+        // ERROR_SUCCESS or ERROR_FILE_NOT_FOUND (hive not mounted) are both fine.
+        if status != 0 && status != 2 {
+            failures.push(format!("{name}: status {status}"));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+fn profile_cleanup_task_name(sid: &str) -> String {
+    format!("Husk profile cleanup {sid}")
+}
+
+fn powershell_literal(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+/// Boot-time SYSTEM cleanup: without interactive logon Windows services (BrokerInfrastructure)
+/// can keep keys in the hive open, so RegUnLoadKey and DeleteProfileW fail until a restart.
+/// Removes the profile via Win32_UserProfile, then deletes this task; exits nonzero on failure
+/// so the task stays and retries at the next boot.
+fn profile_cleanup_script(sid: &str, profile_path: Option<&str>) -> String {
+    let sid_literal = powershell_literal(sid);
+    let path_literal = powershell_literal(profile_path.unwrap_or(""));
+    let task_literal = powershell_literal(&profile_cleanup_task_name(sid));
+    format!(
+        "$ErrorActionPreference = 'Stop'; $sid = '{sid_literal}'; $path = '{path_literal}'; \
+$task = '{task_literal}'; try {{ \
+$p = Get-CimInstance -ClassName Win32_UserProfile -Filter \"SID='$sid'\" -ErrorAction SilentlyContinue; \
+if ($p) {{ Remove-CimInstance -InputObject $p -ErrorAction Stop }}; \
+if ($path -and (Test-Path -LiteralPath $path)) {{ \
+Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }}; \
+if (Get-CimInstance -ClassName Win32_UserProfile -Filter \"SID='$sid'\" -ErrorAction SilentlyContinue) {{ exit 1 }}; \
+if ($path -and (Test-Path -LiteralPath $path)) {{ exit 1 }} }} catch {{ exit 1 }}; \
+& \"$env:SystemRoot\\System32\\schtasks.exe\" /Delete /TN $task /F | Out-Null; exit $LASTEXITCODE"
+    )
+}
+
+fn profile_cleanup_task_xml(sid: &str, profile_path: Option<&str>) -> String {
+    use base64::Engine as _;
+    let script = profile_cleanup_script(sid, profile_path);
+    let utf16: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
+  <RegistrationInfo>\n\
+    <Description>Husk uninstall: deletes the sandbox profile Windows kept loaded, then itself.</Description>\n\
+  </RegistrationInfo>\n\
+  <Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>\n\
+  <Principals><Principal id=\"System\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\n\
+  <Settings>\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n\
+    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>\n\
+    <Enabled>true</Enabled>\n\
+  </Settings>\n\
+  <Actions Context=\"System\">\n\
+    <Exec>\n\
+      <Command>%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe</Command>\n\
+      <Arguments>-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}</Arguments>\n\
+    </Exec>\n\
+  </Actions>\n\
+</Task>"
+    )
+}
+
+fn schedule_profile_cleanup_at_restart(sid: &str, user_name: Option<&str>) -> Result<(), String> {
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let temp_dir = std::path::Path::new(&system_root).join("Temp");
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|error| format!("cannot create {}: {error}", temp_dir.display()))?;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let xml_path = temp_dir.join(format!("husk-profile-{}-{unique}.xml", std::process::id()));
+    let profile_path = user_name.map(|name| {
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        format!(r"{drive}\Users\{name}")
+    });
+    let xml = profile_cleanup_task_xml(sid, profile_path.as_deref());
+    // Task Scheduler expects the UTF-16 file to match the XML declaration encoding.
+    let mut bytes = Vec::with_capacity(2 + xml.len() * 2);
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in xml.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    std::fs::write(&xml_path, bytes)
+        .map_err(|error| format!("cannot write {}: {error}", xml_path.display()))?;
+    let system32 = std::path::Path::new(&system_root).join("System32");
+    let schtasks = system32.join("schtasks.exe");
+    let task_name = profile_cleanup_task_name(sid);
+    let output = std::process::Command::new(&schtasks)
+        .current_dir(&system32)
+        .arg("/Create")
+        .arg("/TN")
+        .arg(&task_name)
+        .arg("/XML")
+        .arg(&xml_path)
+        .arg("/F")
+        .output();
+    let _ = std::fs::remove_file(&xml_path);
+    let output = output.map_err(|error| format!("cannot run schtasks.exe: {error}"))?;
+    if !output.status.success() {
+        let mut detail = String::new();
+        detail.push_str(&String::from_utf8_lossy(&output.stdout));
+        detail.push_str(&String::from_utf8_lossy(&output.stderr));
+        return Err(format!(
+            "cannot create startup task {task_name}: {} {}",
+            output.status,
+            detail.trim()
+        ));
+    }
+    Ok(())
+}
+
 /// Removes the dedicated user's Windows profile directory when possible.
 pub fn delete_dedicated_profile(profile: &Profile) -> Result<(), IdentityError> {
     let has_account = profile.dedicated_user_name.is_some() || profile.dedicated_user_sid.is_some();
@@ -1001,26 +1203,49 @@ pub fn delete_dedicated_profile(profile: &Profile) -> Result<(), IdentityError> 
         ));
     };
     let sid_wide = crate::wide(sid);
+    // RegUnLoadKey (used by the retry path) needs both privileges enabled on the token.
     let _restore = crate::privilege::enable(windows_sys::Win32::Security::SE_RESTORE_NAME).ok();
-    // SAFETY: sid_wide is a NUL-terminated UTF-16 SID string; null profile path means default.
-    let ok = unsafe {
-        windows_sys::Win32::UI::Shell::DeleteProfileW(
-            sid_wide.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-        )
-    };
-    if ok == 0 {
-        let error = io::Error::last_os_error();
-        // ERROR_FILE_NOT_FOUND means the profile was never created; anything else is a failure.
-        if error.raw_os_error() != Some(2) {
-            return Err(IdentityError::internal(format!(
-                "DeleteProfileW failed for {}: {error}",
-                profile.id
-            )));
+    let _backup = crate::privilege::enable(windows_sys::Win32::Security::SE_BACKUP_NAME).ok();
+    let result = delete_profile_with_retry(
+        || {
+            // SAFETY: sid_wide is a NUL-terminated UTF-16 SID string; null profile path means
+            // default.
+            let ok = unsafe {
+                windows_sys::Win32::UI::Shell::DeleteProfileW(
+                    sid_wide.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            };
+            if ok != 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        },
+        || unload_mounted_user_hives(sid),
+    );
+    match result {
+        Ok(()) => Ok(()),
+        Err(failure) if failure.in_use() => {
+            schedule_profile_cleanup_at_restart(sid, profile.dedicated_user_name.as_deref())
+                .map_err(|schedule_error| {
+                    IdentityError::internal(format!(
+                        "DeleteProfileW failed for {sid}: {}; {schedule_error}",
+                        failure.message
+                    ))
+                })?;
+            crate::debug_log(&format!(
+                "identity: profile {sid} is held by Windows ({}); scheduled deletion at next restart",
+                failure.message
+            ));
+            Ok(())
         }
+        Err(failure) => Err(IdentityError::internal(format!(
+            "DeleteProfileW failed for {sid}: {}",
+            failure.message
+        ))),
     }
-    Ok(())
 }
 
 /// Removes the dedicated user account and its stored secret (used by delete_sandbox).
@@ -1207,6 +1432,116 @@ pub fn resolve_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_delete_retries_sharing_violation_after_unloading_hive() {
+        let mut calls = 0;
+        let mut unloads = 0;
+        let result = delete_profile_with_retry(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(io::Error::from_raw_os_error(32))
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                unloads += 1;
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(calls, 3);
+        assert_eq!(unloads, 1);
+    }
+
+    #[test]
+    fn profile_delete_accepts_missing_profile_and_stops_on_other_errors() {
+        let result = delete_profile_with_retry(
+            || Err(io::Error::from_raw_os_error(2)),
+            || panic!("missing profile must not trigger an unload"),
+        );
+        assert!(result.is_ok());
+
+        let mut calls = 0;
+        let mut unloads = 0;
+        let result = delete_profile_with_retry(
+            || {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(87))
+            },
+            || {
+                unloads += 1;
+                Ok(())
+            },
+        );
+        let error = result.unwrap_err();
+        assert_eq!(error.code, Some(87));
+        assert!(error.message.contains("os error 87"), "{}", error.message);
+        assert!(!error.in_use());
+        assert_eq!(calls, 1);
+        assert_eq!(unloads, 0);
+    }
+
+    #[test]
+    fn profile_delete_reports_unload_failure_when_retries_run_out() {
+        let mut calls = 0;
+        let result = delete_profile_with_retry(
+            || {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(32))
+            },
+            || Err("S-1-5-21-1: status 1314".into()),
+        );
+        let error = result.unwrap_err();
+        assert_eq!(error.code, Some(32));
+        assert!(error.in_use());
+        assert!(error.message.contains("os error 32"), "{}", error.message);
+        assert!(
+            error.message.contains("hive unload failed"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("status 1314"), "{}", error.message);
+        assert_eq!(calls, PROFILE_DELETE_RETRY_ATTEMPTS);
+    }
+
+    #[test]
+    fn profile_cleanup_task_deletes_profile_at_boot_as_system() {
+        let sid = "S-1-5-21-4153932597-2160185156-2261945016-1008";
+        let path = r"C:\Users\HuskSbxf5b60afe";
+        let script = profile_cleanup_script(sid, Some(path));
+        assert!(script.contains(sid));
+        assert!(script.contains(path));
+        assert!(script.contains("Win32_UserProfile"));
+        assert!(script.contains("Remove-CimInstance"));
+        assert!(script.contains("/Delete /TN $task /F"));
+        let xml = profile_cleanup_task_xml(sid, Some(path));
+        assert!(xml.contains("<BootTrigger>"));
+        assert!(xml.contains("<UserId>S-1-5-18</UserId>"));
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("powershell.exe"));
+        let utf16: Vec<u8> = script
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+        assert!(xml.contains(&format!("-EncodedCommand {encoded}")));
+        assert_eq!(
+            profile_cleanup_task_name(sid),
+            format!("Husk profile cleanup {sid}")
+        );
+    }
+
+    #[test]
+    fn profile_cleanup_script_escapes_single_quotes() {
+        let script = profile_cleanup_script("S-1-5-21-1'-2", Some(r"C:\Users\o'brien"));
+        assert!(script.contains("S-1-5-21-1''-2"));
+        assert!(script.contains(r"C:\Users\o''brien"));
+        assert!(script.contains("Husk profile cleanup S-1-5-21-1''-2"));
+    }
 
     #[test]
     fn dedicated_user_naming_is_husk_sbx_eight_hex() {

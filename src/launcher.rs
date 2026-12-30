@@ -6,6 +6,7 @@ use crate::model::{IdentityMode, InstanceState, LaunchMode, LaunchRecord, Profil
 
 pub const DEFAULT_DESKTOP: &str = r"WinSta0\Default";
 pub const GRACEFUL_TERMINATE_TIMEOUT_MS: u64 = 3_000;
+const JOB_TERMINATE_DRAIN_TIMEOUT_MS: u64 = 5_000;
 
 /// Where the application identity token comes from at launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,6 +367,13 @@ impl LaunchedProcess {
         // SAFETY: job is an open job handle; termination kills the whole tree.
         let terminated = unsafe { TerminateJobObject(self.job.raw(), 1) != 0 };
         crate::network::remove_profile_filters(&self.wfp_filter_ids);
+        // TerminateJobObject returns before the killed processes finish exiting; the identity
+        // drop unloads the dedicated profile, so wait for the job to drain first.
+        let deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(JOB_TERMINATE_DRAIN_TIMEOUT_MS);
+        while self.tree_running() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         terminated
     }
 }
@@ -2309,6 +2317,45 @@ mod tests {
         assert_eq!(
             terminate_tree_decision(3, true, GRACEFUL_TERMINATE_TIMEOUT_MS + 500),
             TerminationDecision::TerminateJob
+        );
+    }
+
+    #[test]
+    fn terminate_tree_waits_for_job_processes_to_exit() {
+        use std::os::windows::io::{AsRawHandle, IntoRawHandle};
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        let child = std::process::Command::new("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let job = create_job(&JobPlan::isolated()).unwrap();
+        // SAFETY: child handle is open and job is a valid job handle.
+        assert_ne!(
+            unsafe { AssignProcessToJobObject(job.raw(), child.as_raw_handle() as HANDLE) },
+            0
+        );
+        let pid = child.id();
+        let process = unsafe { OwnedHandle::from_raw(child.into_raw_handle() as HANDLE) }.unwrap();
+        let launched = LaunchedProcess {
+            pid,
+            job,
+            process,
+            appcontainer_package_sid: None,
+            wfp_filter_ids: Vec::new(),
+            identity: None,
+        };
+        assert!(launched.tree_running());
+        assert!(launched.terminate_tree(0));
+        assert!(!launched.tree_running());
+        // SAFETY: process handle is still owned and the process has exited.
+        assert_eq!(
+            unsafe { WaitForSingleObject(launched.process.raw(), 0) },
+            WAIT_OBJECT_0
         );
     }
 

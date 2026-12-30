@@ -41,3 +41,29 @@
 - Depends on: T1.1, T2.1
 - Verify: `cargo test --lib launcher && cargo clippy --all-targets -- -D warnings` → all launcher tests pass including new pure-helper tests for shim filename selection (PE machine `0x14c` vs `0x8664`), runtime DLL union/dedupe and PATH append rules; no test spawns or injects a process; clippy clean
 - Notes: Implement design.md "Launch shim selection (launcher)" and "Launch-time staging and search path (launcher)". Read the configured executable's COFF machine locally (MZ, e_lfanew, `PE\0\0`, little-endian `u16` at +4; small read, no full-file read). Select `husk_registry_x86.dll` for `0x14c`, otherwise `husk_registry.dll`; pass the selected name into `inject_registry_shim` and use it in the missing-shim error: `"{name} is missing; isolated launch fails closed"`. Keep the direct remote-`LoadLibraryW` injection for x64 targets (the launcher is x64); for an x86 executable resolve `LoadLibraryW` inside the target by reading its PEB32 module list and PE export table (handle forwarded exports, initializing the suspended target's loader without running application code), then call it with CreateRemoteThread at the resolved address; cover the path with pure-helper tests only — the live 32-bit launch is a manual hand-check, never a test that spawns and injects a process. In `launch_isolated`: union `detect_protected_runtime_dlls(&profile.executable)` into a clone of `profile.runtime_dlls` (profile entries first, case-insensitive dedupe) before calling `stage_runtime_dlls`; after staging returns a map, append `package_root\.husk-runtime\dlls` to the merged environment's `PATH` (pure helper: match `PATH` case-insensitively, append with `;` only if not already present, create the entry if missing) before building the environment block passed to `CreateProcessAsUser`. Do not change the profile model, `stage_runtime_dlls`, or `sandbox.rs`. Add the static-scan `shortcut:` comment from design.md where detection is merged.
+
+## Execution log — 2026-12-31
+
+| Lane | Tasks | Commits (merged) |
+|---|---|---|
+| B | T2.1 → T2.2 | `c351614`, `e9ddfeb` |
+| A | T1.1 | `5ecc4e8` |
+| C | T3.1 | `1ec018d` |
+
+- Base `1e0003d`; merged in spec-check order B → A → C with no conflicts.
+- Dispatcher verification re-run on each lane branch: `cargo test --lib sandbox::tests` → 26
+  passed; `cargo test -p husk-registry` → 13 passed and x86 build produced
+  `target/i686-pc-windows-msvc/debug/husk_registry.dll`; `bash scripts/build-installer.sh` →
+  `Installer: target/release/HuskSetup.exe`; `cargo test --lib launcher` → 17 passed.
+- Merged tree `bash scripts/check_gate.sh` → `all checks passed` (157+ lib tests, 9 acceptance
+  tests ignored as elevated-host, 30 bun tests).
+- Deviation recorded: a 32-bit shim cannot create a thread in a 64-bit child; that child is
+  terminated and the create fails closed. R2 and design.md were updated to state this limit.
+- Defender incident: an earlier T2.1/T3.1 unit test spawned a suspended `SysWOW64\cmd.exe` and
+  injected a DLL; Windows Defender quarantined the test binary as process injection and left three
+  suspended cmd.exe children (dispatcher terminated them). Both live injection tests were removed
+  before merge; cross-bitness injection is verified by pure helper tests plus a manual 32-bit
+  launch hand-check.
+- Skipped by design: elevated acceptance tests (`HUSK_ACCEPTANCE=1`), and the live isolated
+  32-bit application launch hand-check (needs an elevated installed service; noted as manual).
+- Version bumped 0.3.1 → 0.4.0 (feature).

@@ -14,7 +14,7 @@ file, network, or child-process actions.
 ## Layout
 
 Husk is a Windows-only, x64, dependency-free-of-hypervisor launcher. One install directory holds
-four files side by side; the service only accepts a UI process whose image is the canonical
+five files side by side; the service only accepts a UI process whose image is the canonical
 `husk.exe` beside the running `huskd.exe`:
 
 | File | Role |
@@ -22,7 +22,8 @@ four files side by side; the service only accepts a UI process whose image is th
 | `husk.exe` | Unprivileged UI process for the owner or an allowed administrator. Connects to the management pipe; privileged actions elevate a short-lived helper through UAC. |
 | `huskd.exe` | SCM service `huskd` (display name `Husk Sandbox Launcher`). Runs as LocalSystem. |
 | `husk-session.exe` | Per-session helper started by `huskd` as SYSTEM in an interactive session. |
-| `husk_registry.dll` | Injected HKCU registry proxy shim for isolated applications. |
+| `husk_registry.dll` | Injected 64-bit HKCU registry proxy shim for isolated applications. |
+| `husk_registry_x86.dll` | Injected 32-bit build of the same shim for 32-bit isolated applications and children. |
 
 ### Service identities
 
@@ -113,7 +114,7 @@ uninstaller shortcuts.
    # output: dist\HuskSetup.exe
    ```
    The script builds the workspace binaries first and then embeds `husk.exe`, `huskd.exe`,
-   `husk-session.exe`, and `husk_registry.dll` into `HuskSetup.exe`. Keep the installed four files
+   `husk-session.exe`, `husk_registry.dll`, and `husk_registry_x86.dll` into `HuskSetup.exe`. Keep the installed five files
    beside each other; the service only accepts the canonical installed `husk.exe` beside
    `huskd.exe`.
 3. Double-click `target\release\HuskSetup.exe`, approve the UAC prompt, and confirm the install
@@ -158,8 +159,8 @@ Rollback sequence for a bad release:
    ```powershell
    & 'C:\Program Files\Husk\huskd.exe' stop
    ```
-2. Put back the previous release's `husk.exe`, `huskd.exe`, `husk-session.exe`, and
-   `husk_registry.dll` together in the same install directory.
+2. Put back the previous release's `husk.exe`, `huskd.exe`, `husk-session.exe`,
+   `husk_registry.dll`, and `husk_registry_x86.dll` together in the same install directory.
 3. If the bad release changed `config.json` incompatibly, restore `config.json.bak` over the live
    file while the service is stopped. It is a one-deep backup of the previous contents.
 4. Re-register and start the restored release, validating the config first:

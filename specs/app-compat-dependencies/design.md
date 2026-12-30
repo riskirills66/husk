@@ -130,10 +130,13 @@ removed together with the other installed files.
   32-bit child on this x64 Windows host; otherwise the child is 64-bit.
 - Child shim name: 32-bit child → `husk_registry_x86.dll`; 64-bit child → `husk_registry.dll`,
   resolved relative to the directory of the currently loaded shim module (`shim_module_path`).
-- Same-bitness child injection keeps today's direct `LoadLibraryW` path. Cross-bitness child
-  injection (both directions) resolves `LoadLibraryW` inside the child, then calls it with the
-  chosen shim path. Failure to load terminates the child and makes the parent's create call fail
-  (existing `finish_child_process` fail-closed behavior).
+- Same-bitness child injection keeps today's direct `LoadLibraryW` path. Cross-bitness injection
+  by a 64-bit shim into a 32-bit child resolves `LoadLibraryW` inside the child (after a one-byte
+  `ret` loader-init thread for a suspended target), then calls it with the chosen shim path.
+  Failure to load terminates the child and makes the parent's create call fail (existing
+  `finish_child_process` fail-closed behavior). A 32-bit shim cannot create a thread in a 64-bit
+  child; that child is terminated and the create fails closed (R3); lifting this needs a 64-bit
+  helper process and is not in scope.
 - Synthetic handle encoding must be pointer-width independent:
   - tag is the top 16 bits: registry `0x4855`, find handle `0x4857`;
   - id occupies the remaining bits (`usize::MAX >> 16`);
@@ -220,6 +223,10 @@ removed together with the other installed files.
   fails → shim `DllMain` returns 0 → launch fails closed with "failed to load". The x86 build is
   clippy-checked in the gate; live 32-bit app verification is a documented hand-check because
   elevated isolation is required.
+- **Cross-bitness loader initialization runs the target's static-import initialization before the
+  shim is loaded** (a one-byte `ret` thread completes loader initialization; the target's
+  application code does not run). Consequence: hooks cover the process after injection, not
+  static-import DLL initialization. Rollback: revert the shim/launcher commits.
 - **Automated tests must not inject into other processes.** Consequence: a cargo test that spawned
   `SysWOW64\cmd.exe` and injected a DLL was quarantined by Windows Defender as suspicious behavior.
   Mitigation: unit tests cover pure helpers (architecture selection, PE/export parsing, union, PATH);

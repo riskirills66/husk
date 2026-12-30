@@ -26,6 +26,10 @@ network policy, and isolated desktop while the original installation stays untou
 - **Per-sandbox filesystem** — apps run from their original install path; writes are overlaid into
   per-sandbox storage, reads fall through to the real directory, and permitted folders are mounted
   read-only.
+- **Runtime dependency compatibility** — launch-time dependency detection covers static,
+  delay-loaded, and transitive DLLs without an AppContainer read ACE, stages only those into
+  per-sandbox storage, and puts the staged directory on the module search path; a 32-bit
+  compatibility shim (`husk_registry_x86.dll`) matches 32-bit applications and children.
 - **Registry compatibility** — an injected `husk_registry.dll` shim and per-sandbox broker expose a
   private `HKCU` view (and minimal Perflib compatibility) without granting host registry writes.
 - **Per-sandbox networking** — Windows Filtering Platform rules keyed to the sandbox package SID
@@ -88,7 +92,8 @@ flowchart LR
 | `husk.exe` | Unprivileged management UI; privileged actions elevate through UAC. |
 | `huskd.exe` | LocalSystem service: config store, authorization, launch orchestration, WFP, monitoring, audit, API. |
 | `husk-session.exe` | Per-session SYSTEM helper: sandbox desktops, input lock, idle tracking, registry brokers, remote capture. |
-| `husk_registry.dll` | Injected compatibility shim for Win32 `HKCU` APIs in sandboxed processes and their children. |
+| `husk_registry.dll` | Injected 64-bit compatibility shim for Win32 `HKCU`/VFS APIs in sandboxed processes and their children. |
+| `husk_registry_x86.dll` | Injected 32-bit build of the compatibility shim, selected by the target executable's PE machine. |
 | Sandboxed process | Runs under the selected identity with AppContainer, Low integrity, job object, and desktop isolation. |
 
 ## Build from source

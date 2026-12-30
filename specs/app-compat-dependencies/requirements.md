@@ -40,9 +40,11 @@ application's code runs, and SHALL leave 64-bit launches using the 64-bit shim.
 
 ### R2 — Architecture-matched child injection
 
-WHEN an isolated application starts a child process of either architecture
+WHEN an isolated process starts a child process of either architecture and the creating process can
+load a shim built for that child's architecture
 THE SYSTEM SHALL inject the compatibility shim matching the child's architecture before the child
-runs.
+runs; a 32-bit process cannot create a thread in a 64-bit child, so that child is terminated and
+the create fails per R3.
 
 ### R3 — Fail closed when the shim cannot load
 

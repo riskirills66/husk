@@ -62,12 +62,42 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   redirects `LoadLibrary*`, `CreateFileW`, and file-attribute lookups to those copies; the shim
   also serves a minimal zero-object `HKEY_PERFORMANCE_DATA\Global` block and hides service `Performance`
   keys so .NET Framework SQL static initialization skips unavailable performance counters instead
-  of failing inside the AppContainer. **Why — Windows framework files such as .NET Framework 3.5
+  of failing inside the AppContainer. Since 0.4.0 detection also follows delay-load imports,
+  imports of install-tree DLLs, and imports of protected DLLs, and `launch_isolated` unions the
+  detected set with `Profile.runtime_dlls` on every launch (profile entries first), so an updated
+  application is re-detected without editing config; the staged `.husk-runtime\dlls` directory is
+  appended to the process `PATH` so name-based loader resolution finds staged copies for the
+  process and children. Detection stays a static walk capped at 4096 PE files; readable system
+  DLLs are not recursed. **Why — Windows framework files such as .NET Framework 3.5
   `mscorwks.dll` can lack an `ALL APPLICATION PACKAGES` ACE, and modifying system file or registry
-  ACLs is forbidden. **Trap — Do not grant package SIDs on Windows system files or registry keys,
-  do not mirror the runtime directory by copying or hard-linking unselected files (hard-linking
-  system files fails with access denied), and do not copy every runtime DLL; selection must remain
-  ACL-driven and only selected DLLs may be copied.
+  ACLs is forbidden; relying on static exe imports and a hand-saved list missed delay-loaded and
+  plugin dependencies and went stale after updates. **Trap — Do not grant package SIDs on Windows
+  system files or registry keys, do not mirror the runtime directory by copying or hard-linking
+  unselected files (hard-linking system files fails with access denied), and do not copy every
+  runtime DLL; selection must remain ACL-driven and only selected DLLs may be copied. Do not write
+  detected paths back into the profile.
+
+- **Decision — A second, 32-bit compatibility shim is built, installed, and injected by
+  architecture** (`crates/husk-registry/src/lib.rs`, `src/launcher.rs`, `installer/src/main.rs`,
+  `scripts/build-installer.sh`, `scripts/check_gate.sh`). `husk_registry.dll` stays the x64 build;
+  `husk_registry_x86.dll` is the same crate built with `--target i686-pc-windows-msvc`, embedded by
+  the installer, and covered by the gate's x86 clippy step. Launch selects the shim by the
+  executable's PE machine (`0x14c` → x86). A suspended WOW64 target has no loader module list
+  until its loader initializes, so the injector runs a one-byte `ret` thread to complete loader
+  initialization without executing application code, then reads the target's PEB32 module list and
+  PE export table through `ReadProcessMemory` to resolve the target's own `LoadLibraryW`, which it
+  calls through `CreateRemoteThread`; the same technique is used by the shim when injecting a
+  cross-bitness child. Synthetic registry/find handles derive their tag and id from `usize::BITS`
+  so one code path is correct on both widths. **Why — the shim was x64-only, so 32-bit apps could
+  not launch in an isolated profile and 64-bit apps could not start 32-bit helpers. **Trap — Do
+  not add executables to the install directory for this, do not write executable shellcode into a
+  target process or choose `LoadLibraryW` from the injector's address space for a cross-bitness
+  target, and do not spawn-and-inject a process from a cargo test: Windows Defender quarantines
+  that pattern as process injection, so pure helpers are unit-tested and the live 32-bit launch is
+  a manual hand-check. A 32-bit shim cannot create a thread in a 64-bit child; that child is
+  terminated and the create fails closed. Loader initialization for a 32-bit target may run its
+  static imports' `DllMain` before the shim is loaded; the registry shim's hooks therefore cover
+  the process after injection, not the static imports' initial initialization.
 
 - **Decision — Each isolated instance gets its own desktop
   `WinSta0\HuskSandbox-<profile-guid>-<instance-number>` on interactive `WinSta0`, with an ACL

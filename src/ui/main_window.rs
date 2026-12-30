@@ -588,7 +588,7 @@ fn main_rects(hwnd: HWND) -> MainRects {
         left: margin,
         top: status_top,
         right: (retry.left - gap).max(margin),
-        bottom: status_bottom,
+        bottom: status_top + status_h,
     };
     let list_top = if status_visible {
         status_bottom + section_gap
@@ -675,6 +675,12 @@ fn layout_main(hwnd: HWND) {
         return;
     }
     let rects = main_rects(hwnd);
+    let status_hwnd = win::hwnd_from_id(hwnd, IDC_STATUS);
+    let retry_hwnd = win::hwnd_from_id(hwnd, IDC_RETRY);
+    let status_visible = !status_hwnd.is_null()
+        && (!win::get_text(status_hwnd).trim().is_empty()
+            || (!retry_hwnd.is_null() && unsafe { IsWindowVisible(retry_hwnd) } != 0));
+    show_window(status_hwnd, status_visible);
     place_control(hwnd, IDC_STATUS, rects.status);
     place_control(hwnd, IDC_RETRY, rects.retry);
     place_control(hwnd, IDC_LIST, rects.list);
@@ -1138,6 +1144,15 @@ fn instance_text_color(state: &str) -> u32 {
     }
 }
 
+fn instance_row_color(state: &str) -> u32 {
+    match state {
+        "Running" => win::THEME_SUCCESS_SOFT,
+        "Minimized" => win::THEME_WARNING_SOFT,
+        "Terminated as unauthorized" => win::THEME_DANGER_TINT,
+        _ => win::THEME_SURFACE,
+    }
+}
+
 fn list_item_selected(list: HWND, row: usize) -> bool {
     // SAFETY: list is live; LVM_GETITEMSTATE returns the requested state bits.
     let state = unsafe { SendMessageW(list, LVM_GETITEMSTATE, row, LVIS_SELECTED as isize) } as u32;
@@ -1167,8 +1182,8 @@ fn handle_application_custom_draw(lparam: LPARAM, app: &AppState) -> LRESULT {
             }
             if draw.iSubItem == ACTIONS_COLUMN {
                 draw.clrText = win::THEME_ACCENT;
-                return CDRF_NEWFONT as LRESULT;
             }
+            return CDRF_NEWFONT as LRESULT;
         }
         return CDRF_DODEFAULT as LRESULT;
     }
@@ -2666,7 +2681,7 @@ fn create_dialog(
     height: i32,
     background: i32,
 ) -> Result<HWND, String> {
-    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_CLIPCHILDREN;
+    let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
     let ex_style = WS_EX_DLGMODALFRAME;
     let mut window_rect = RECT {
         left: 0,
@@ -2733,8 +2748,48 @@ fn styled_label(
     hwnd
 }
 
+fn shrink_label_to_text(hwnd: HWND, x: i32, y: i32, max_width: i32, height: i32) {
+    if hwnd.is_null() || max_width <= 0 {
+        return;
+    }
+    let text = win::get_text(hwnd);
+    if text.trim().is_empty() {
+        return;
+    }
+    let wide = crate::wide(&text);
+    // SAFETY: hwnd is a live STATIC; GetDC/font selection are balanced and released.
+    let measured = unsafe {
+        let hdc = GetDC(hwnd);
+        if hdc.is_null() {
+            return;
+        }
+        let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as isize;
+        let old_font = if font != 0 {
+            SelectObject(hdc, font as _)
+        } else {
+            std::ptr::null_mut()
+        };
+        let mut rect = RECT::default();
+        DrawTextW(
+            hdc,
+            wide.as_ptr(),
+            -1,
+            &mut rect,
+            DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX,
+        );
+        if !old_font.is_null() {
+            SelectObject(hdc, old_font);
+        }
+        ReleaseDC(hwnd, hdc);
+        rect.right
+    };
+    if measured > 0 {
+        win::place(hwnd, x, y, measured.min(max_width) + 2, height);
+    }
+}
+
 fn section_label(parent: HWND, text: &str, x: i32, y: i32, width: i32, height: i32) -> HWND {
-    styled_label(
+    let hwnd = styled_label(
         parent,
         text,
         0,
@@ -2742,13 +2797,28 @@ fn section_label(parent: HWND, text: &str, x: i32, y: i32, width: i32, height: i
         y,
         width,
         height,
-        win::FontRole::Strong,
-        win::THEME_TEXT,
-    )
+        win::FontRole::Section,
+        win::THEME_HEADING,
+    );
+    shrink_label_to_text(hwnd, x, y, width, height);
+    win::add_dialog_divider(parent, x, y + height + 2, width);
+    hwnd
 }
 
 fn field_label(parent: HWND, text: &str, x: i32, y: i32, width: i32, height: i32) -> HWND {
-    section_label(parent, text, x, y, width, height)
+    let hwnd = styled_label(
+        parent,
+        text,
+        0,
+        x,
+        y,
+        width,
+        height,
+        win::FontRole::Body,
+        win::THEME_LABEL,
+    );
+    shrink_label_to_text(hwnd, x, y, width, height);
+    hwnd
 }
 
 fn body_label(parent: HWND, text: &str, x: i32, y: i32, width: i32, height: i32) -> HWND {
@@ -2788,7 +2858,7 @@ fn error_label(
     height: i32,
     warning: bool,
 ) -> HWND {
-    styled_label(
+    let hwnd = styled_label(
         parent,
         "",
         id,
@@ -2802,7 +2872,14 @@ fn error_label(
         } else {
             win::THEME_DANGER
         },
-    )
+    );
+    if !hwnd.is_null() {
+        // SAFETY: hwnd is a freshly created STATIC control; hidden until text is set.
+        unsafe {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+    hwnd
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2833,7 +2910,7 @@ fn button(
         height,
     );
     if !hwnd.is_null() {
-        win::set_font_role(hwnd, win::FontRole::Strong);
+        win::set_font_role(hwnd, win::FontRole::Body);
     }
     hwnd
 }
@@ -3027,9 +3104,10 @@ fn paint_dialog_button(hwnd: HWND) {
     // SAFETY: BM_GETSTATE returns the button's current visual state bits.
     let state = unsafe { SendMessageW(hwnd, BM_GETSTATE, 0, 0) } as u32;
     let pressed = state & BST_PUSHED != 0;
+    let focused = state & BST_FOCUS != 0;
     // SAFETY: hwnd is live and has a valid control ID.
     let primary = unsafe { GetDlgCtrlID(hwnd) } == DLG_OK;
-    let (fill, border, foreground) = if disabled {
+    let (fill, mut border, foreground) = if disabled {
         (
             win::THEME_DISABLED_BG,
             win::THEME_LINE,
@@ -3050,10 +3128,19 @@ fn paint_dialog_button(hwnd: HWND) {
     } else {
         (win::THEME_SURFACE, win::THEME_BORDER, win::THEME_TEXT)
     };
+    if disabled {
+        border = win::THEME_LINE;
+    } else if focused {
+        border = if primary {
+            win::THEME_ACCENT_PRESSED
+        } else {
+            win::THEME_ACCENT
+        };
+    }
     let text = win::get_text(hwnd);
     let text_wide = crate::wide(&text);
     let inset = win::dpi_scale(hwnd, 1);
-    let radius = win::dpi_scale(hwnd, 12);
+    let radius = win::dpi_scale(hwnd, 8);
     // SAFETY: BeginPaint/EndPaint bracket a live PAINTSTRUCT; GDI objects are restored/deleted.
     unsafe {
         let mut paint: PAINTSTRUCT = std::mem::zeroed();
@@ -3113,14 +3200,6 @@ fn paint_dialog_button(hwnd: HWND) {
         );
         if !old_font.is_null() {
             SelectObject(hdc, old_font);
-        }
-        if state & BST_FOCUS != 0 && !disabled {
-            let mut focus = button_rect;
-            focus.left += win::dpi_scale(hwnd, 4);
-            focus.top += win::dpi_scale(hwnd, 3);
-            focus.right -= win::dpi_scale(hwnd, 4);
-            focus.bottom -= win::dpi_scale(hwnd, 3);
-            DrawFocusRect(hdc, &focus);
         }
         EndPaint(hwnd, &paint);
     }
@@ -3372,7 +3451,7 @@ fn combo_select(hwnd: HWND, index: usize) {
 }
 
 fn show_dialog_error(hwnd: HWND, error_id: i32, message: &str) {
-    win::set_text(win::hwnd_from_id(hwnd, error_id), message);
+    set_dialog_status_text(hwnd, error_id, message);
 }
 
 fn pick_file(parent: HWND, title: &str, filter: &str) -> Option<String> {
@@ -3510,11 +3589,11 @@ fn run_settings_dialog(
         SETTINGS_CLASS,
         "Remote / API settings",
         s(560),
-        s(324),
+        s(284),
         0,
     )
     .ok()?;
-    section_label(hwnd, "Remote API", s(16), s(12), s(528), s(18));
+    section_label(hwnd, "Remote API", s(16), s(10), s(528), s(18));
     field_label(
         hwnd,
         "API listener address (IP:port)",
@@ -3581,12 +3660,37 @@ fn run_settings_dialog(
         s(28),
         false,
     );
-    apply_modern_dialog_theme(hwnd, s(272));
+    apply_modern_dialog_theme(hwnd, s(232));
+    configure_dialog_status(
+        hwnd,
+        s(226),
+        &[DialogStatusSpec {
+            id: DLG_ERROR,
+            x: s(16),
+            width: s(528),
+            height: s(34),
+        }],
+        &[
+            DialogButtonSpec {
+                id: DLG_OK,
+                x: s(456),
+                width: s(88),
+            },
+            DialogButtonSpec {
+                id: DLG_CANCEL,
+                x: s(360),
+                width: s(88),
+            },
+        ],
+        s(28),
+        s(12),
+    );
     let state = Box::into_raw(Box::new(SettingsDialogState {
         client,
         result: None,
     }));
     win::set_user_data(hwnd, state as isize);
+    win::show(hwnd);
     win::modal_loop(hwnd, parent);
     let state = unsafe { Box::from_raw(state) };
     state.result
@@ -3598,12 +3702,12 @@ unsafe extern "system" fn settings_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(result) = win::dialog_theme_proc(hwnd, msg, wparam, lparam) {
+        return result;
+    }
     let pointer = win::user_data(hwnd) as *mut SettingsDialogState;
     if pointer.is_null() {
         return win::default_proc(hwnd, msg, wparam, lparam);
-    }
-    if let Some(result) = win::dialog_theme_proc(hwnd, msg, wparam, lparam) {
-        return result;
     }
     match msg {
         WM_COMMAND => {
@@ -3695,11 +3799,11 @@ fn run_allowed_users_dialog(parent: HWND, client: *mut UiClient, current: &str) 
         ALLOWED_USERS_CLASS,
         "Allowed Windows users",
         s(560),
-        s(276),
+        s(234),
         0,
     )
     .ok()?;
-    section_label(hwnd, "Access control", s(16), s(12), s(528), s(18));
+    section_label(hwnd, "Access control", s(16), s(10), s(528), s(18));
     field_label(
         hwnd,
         "Allowed Windows users (comma-separated)",
@@ -3739,12 +3843,37 @@ fn run_allowed_users_dialog(parent: HWND, client: *mut UiClient, current: &str) 
         s(28),
         false,
     );
-    apply_modern_dialog_theme(hwnd, s(226));
+    apply_modern_dialog_theme(hwnd, s(182));
+    configure_dialog_status(
+        hwnd,
+        s(176),
+        &[DialogStatusSpec {
+            id: DLG_ERROR,
+            x: s(16),
+            width: s(528),
+            height: s(34),
+        }],
+        &[
+            DialogButtonSpec {
+                id: DLG_OK,
+                x: s(456),
+                width: s(88),
+            },
+            DialogButtonSpec {
+                id: DLG_CANCEL,
+                x: s(360),
+                width: s(88),
+            },
+        ],
+        s(28),
+        s(12),
+    );
     let state = Box::into_raw(Box::new(AllowedUsersDialogState {
         client,
         result: None,
     }));
     win::set_user_data(hwnd, state as isize);
+    win::show(hwnd);
     win::modal_loop(hwnd, parent);
     let state = unsafe { Box::from_raw(state) };
     state.result
@@ -3756,12 +3885,12 @@ unsafe extern "system" fn allowed_users_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(result) = win::dialog_theme_proc(hwnd, msg, wparam, lparam) {
+        return result;
+    }
     let pointer = win::user_data(hwnd) as *mut AllowedUsersDialogState;
     if pointer.is_null() {
         return win::default_proc(hwnd, msg, wparam, lparam);
-    }
-    if let Some(result) = win::dialog_theme_proc(hwnd, msg, wparam, lparam) {
-        return result;
     }
     match msg {
         WM_COMMAND => {
@@ -3841,19 +3970,19 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
     } else {
         ADD_APPLICATION
     };
-    let hwnd = create_dialog(parent, PROFILE_CLASS, title, s(760), s(548), 0).ok()?;
-    section_label(hwnd, "Application", s(16), s(10), s(728), s(16));
-    field_label(hwnd, "Application name", s(16), s(28), s(350), s(16));
-    edit(hwnd, PF_NAME, s(16), s(46), s(350), s(22), false, false);
-    field_label(hwnd, "Application identifier", s(390), s(28), s(354), s(16));
-    edit(hwnd, PF_APP_ID, s(390), s(46), s(354), s(22), false, false);
+    let hwnd = create_dialog(parent, PROFILE_CLASS, title, s(760), s(516), 0).ok()?;
+    section_label(hwnd, "Application", s(16), s(8), s(728), s(18));
+    field_label(hwnd, "Application name", s(16), s(30), s(350), s(16));
+    edit(hwnd, PF_NAME, s(16), s(48), s(350), s(22), false, false);
+    field_label(hwnd, "Application identifier", s(390), s(30), s(354), s(16));
+    edit(hwnd, PF_APP_ID, s(390), s(48), s(354), s(22), false, false);
 
-    field_label(hwnd, "Executable", s(16), s(74), s(620), s(16));
+    field_label(hwnd, "Executable", s(16), s(76), s(620), s(16));
     edit(
         hwnd,
         PF_EXECUTABLE,
         s(16),
-        s(92),
+        s(94),
         s(620),
         s(22),
         false,
@@ -3864,18 +3993,18 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         "Browse…",
         PF_BROWSE,
         s(644),
-        s(92),
+        s(94),
         s(100),
         s(22),
         false,
     );
 
-    section_label(hwnd, "Process matching", s(16), s(120), s(728), s(16));
+    section_label(hwnd, "Process matching", s(16), s(126), s(728), s(18));
     field_label(
         hwnd,
         "Process names (one per line)",
         s(16),
-        s(138),
+        s(148),
         s(350),
         s(16),
     );
@@ -3883,9 +4012,9 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         hwnd,
         PF_PROCESS_NAMES,
         s(16),
-        s(156),
+        s(166),
         s(350),
-        s(36),
+        s(34),
         false,
         true,
     );
@@ -3893,11 +4022,11 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         hwnd,
         "Helper rules (process name, or name = full path)",
         s(390),
-        s(138),
+        s(148),
         s(354),
         s(16),
     );
-    edit(hwnd, PF_HELPERS, s(390), s(156), s(354), s(36), false, true);
+    edit(hwnd, PF_HELPERS, s(390), s(166), s(354), s(34), false, true);
 
     section_label(hwnd, "Isolation & network", s(16), s(198), s(728), s(16));
     field_label(hwnd, "Launch mode", s(16), s(216), s(96), s(16));
@@ -3906,7 +4035,7 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         "Isolated",
         PF_MODE_ISOLATED,
         s(112),
-        s(234),
+        s(250),
         s(92),
         s(22),
         true,
@@ -3916,18 +4045,18 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         LAUNCHER_ONLY,
         PF_MODE_LAUNCHER,
         s(210),
-        s(234),
+        s(250),
         s(156),
         s(22),
         false,
     );
-    field_label(hwnd, "Identity mode", s(390), s(216), s(100), s(16));
+    field_label(hwnd, "Identity mode", s(390), s(232), s(100), s(16));
     radio(
         hwnd,
         "Dedicated user",
         PF_ID_DEDICATED,
         s(496),
-        s(234),
+        s(250),
         s(112),
         s(22),
         true,
@@ -3937,18 +4066,18 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         SHARED_IDENTITY,
         PF_ID_SHARED,
         s(616),
-        s(234),
+        s(250),
         s(128),
         s(22),
         false,
     );
 
-    field_label(hwnd, "Network policy", s(16), s(264), s(100), s(16));
+    field_label(hwnd, "Network policy", s(16), s(278), s(100), s(16));
     combo(
         hwnd,
         PF_NETWORK,
         s(120),
-        s(260),
+        s(276),
         s(160),
         s(120),
         &["Allow", "Block", "Restrict"],
@@ -3961,15 +4090,15 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         hwnd,
         "Sandbox files & runtime",
         s(16),
-        s(288),
+        s(308),
         s(728),
-        s(16),
+        s(18),
     );
     field_label(
         hwnd,
         "Permitted files/directories (mounted read-only, one per line)",
         s(16),
-        s(306),
+        s(330),
         s(350),
         s(28),
     );
@@ -3977,7 +4106,7 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         hwnd,
         PF_PERMITTED,
         s(16),
-        s(334),
+        s(358),
         s(246),
         s(40),
         false,
@@ -3988,7 +4117,7 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         "Add file…",
         PF_PERMITTED_ADD_FILE,
         s(270),
-        s(334),
+        s(358),
         s(96),
         s(19),
         false,
@@ -3998,7 +4127,7 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         "Add folder…",
         PF_PERMITTED_ADD_FOLDER,
         s(270),
-        s(355),
+        s(379),
         s(96),
         s(19),
         false,
@@ -4008,7 +4137,7 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         hwnd,
         "Network endpoints (protocol,address,port per line)",
         s(390),
-        s(306),
+        s(330),
         s(354),
         s(28),
     );
@@ -4016,7 +4145,7 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         hwnd,
         PF_ENDPOINTS,
         s(390),
-        s(334),
+        s(358),
         s(354),
         s(40),
         false,
@@ -4027,7 +4156,7 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         hwnd,
         "Protected runtime DLLs (one per line, copied into sandbox)",
         s(16),
-        s(380),
+        s(406),
         s(620),
         s(16),
     );
@@ -4036,36 +4165,68 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         "Detect DLLs",
         PF_DETECT_DLLS,
         s(644),
-        s(378),
+        s(404),
         s(100),
-        s(19),
+        s(20),
         false,
     );
     edit(
         hwnd,
         PF_RUNTIME_DLLS,
         s(16),
-        s(398),
+        s(424),
         s(728),
         s(34),
         false,
         true,
     );
 
-    error_label(hwnd, PF_WARNING, s(16), s(436), s(728), s(28), true);
-    error_label(hwnd, PF_ERROR, s(16), s(466), s(728), s(28), false);
-    button(hwnd, "Save", DLG_OK, s(560), s(510), s(88), s(26), true);
+    error_label(hwnd, PF_WARNING, s(16), s(460), s(728), s(28), true);
+    error_label(hwnd, PF_ERROR, s(16), s(488), s(728), s(28), false);
+    button(hwnd, "Save", DLG_OK, s(560), s(470), s(88), s(28), true);
     button(
         hwnd,
         "Cancel",
         DLG_CANCEL,
         s(656),
-        s(510),
+        s(470),
         s(88),
-        s(26),
+        s(28),
         false,
     );
-    apply_modern_dialog_theme(hwnd, s(500));
+    apply_modern_dialog_theme(hwnd, s(464));
+    configure_dialog_status(
+        hwnd,
+        s(458),
+        &[
+            DialogStatusSpec {
+                id: PF_WARNING,
+                x: s(16),
+                width: s(728),
+                height: s(28),
+            },
+            DialogStatusSpec {
+                id: PF_ERROR,
+                x: s(16),
+                width: s(728),
+                height: s(28),
+            },
+        ],
+        &[
+            DialogButtonSpec {
+                id: DLG_OK,
+                x: s(560),
+                width: s(88),
+            },
+            DialogButtonSpec {
+                id: DLG_CANCEL,
+                x: s(656),
+                width: s(88),
+            },
+        ],
+        s(28),
+        s(12),
+    );
 
     apply_profile_form_to_controls(hwnd, &form);
     let state = Box::into_raw(Box::new(ProfileDialogState {
@@ -4075,6 +4236,7 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
     }));
     win::set_user_data(hwnd, state as isize);
     profile_sync_controls(hwnd, unsafe { &mut (*state).form });
+    win::show(hwnd);
     win::modal_loop(hwnd, parent);
     let state = unsafe { Box::from_raw(state) };
     state.result
@@ -4169,7 +4331,7 @@ fn profile_sync_controls(hwnd: HWND, form: &mut ProfileForm) {
     let identity_enabled = form.launch_mode == Some(LaunchMode::Isolated);
     win::enable(win::hwnd_from_id(hwnd, PF_ID_DEDICATED), identity_enabled);
     win::enable(win::hwnd_from_id(hwnd, PF_ID_SHARED), identity_enabled);
-    win::set_text(win::hwnd_from_id(hwnd, PF_WARNING), &form.warning_text());
+    set_dialog_status_text(hwnd, PF_WARNING, &form.warning_text());
     win::enable(win::hwnd_from_id(hwnd, DLG_OK), form.save_enabled());
 }
 
@@ -4179,12 +4341,12 @@ unsafe extern "system" fn profile_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(result) = win::dialog_theme_proc(hwnd, msg, wparam, lparam) {
+        return result;
+    }
     let pointer = win::user_data(hwnd) as *mut ProfileDialogState;
     if pointer.is_null() {
         return win::default_proc(hwnd, msg, wparam, lparam);
-    }
-    if let Some(result) = win::dialog_theme_proc(hwnd, msg, wparam, lparam) {
-        return result;
     }
     match msg {
         WM_COMMAND => {
@@ -4355,7 +4517,7 @@ fn run_destructive_dialog(
         DestructiveKind::Delete => DELETE_SANDBOX_DATA,
     };
     let hwnd = create_dialog(parent, DESTRUCTIVE_CLASS, title, s(480), s(208), 0).ok()?;
-    section_label(hwnd, title, s(16), s(14), s(448), s(18));
+    section_label(hwnd, title, s(16), s(10), s(448), s(18));
     body_label(
         hwnd,
         &format!(
@@ -4392,7 +4554,32 @@ fn run_destructive_dialog(
         s(28),
         false,
     );
-    apply_modern_dialog_theme(hwnd, s(156));
+    let content_bottom = if has_checkbox { s(104) } else { s(76) };
+    apply_modern_dialog_theme(hwnd, content_bottom + s(6));
+    configure_dialog_status(
+        hwnd,
+        content_bottom,
+        &[DialogStatusSpec {
+            id: DLG_ERROR,
+            x: s(16),
+            width: s(448),
+            height: s(34),
+        }],
+        &[
+            DialogButtonSpec {
+                id: DLG_OK,
+                x: s(224),
+                width: s(140),
+            },
+            DialogButtonSpec {
+                id: DLG_CANCEL,
+                x: s(372),
+                width: s(92),
+            },
+        ],
+        s(28),
+        s(12),
+    );
     let state = Box::into_raw(Box::new(DestructiveState {
         client,
         profile_id: profile.id.clone(),
@@ -4401,6 +4588,7 @@ fn run_destructive_dialog(
         result: None,
     }));
     win::set_user_data(hwnd, state as isize);
+    win::show(hwnd);
     win::modal_loop(hwnd, parent);
     let state = unsafe { Box::from_raw(state) };
     state.result
@@ -4412,12 +4600,12 @@ unsafe extern "system" fn destructive_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(result) = win::dialog_theme_proc(hwnd, msg, wparam, lparam) {
+        return result;
+    }
     let pointer = win::user_data(hwnd) as *mut DestructiveState;
     if pointer.is_null() {
         return win::default_proc(hwnd, msg, wparam, lparam);
-    }
-    if let Some(result) = win::dialog_theme_proc(hwnd, msg, wparam, lparam) {
-        return result;
     }
     match msg {
         WM_COMMAND => {
@@ -4496,7 +4684,7 @@ fn run_identity_dialog(parent: HWND, client: *mut UiClient, profile: &Profile) -
         IDENTITY_CLASS,
         CHANGE_IDENTITY_MODE,
         s(460),
-        s(224),
+        s(182),
         0,
     )
     .ok()?;
@@ -4550,13 +4738,38 @@ fn run_identity_dialog(parent: HWND, client: *mut UiClient, profile: &Profile) -
         s(28),
         false,
     );
-    apply_modern_dialog_theme(hwnd, s(176));
+    apply_modern_dialog_theme(hwnd, s(130));
+    configure_dialog_status(
+        hwnd,
+        s(124),
+        &[DialogStatusSpec {
+            id: DLG_ERROR,
+            x: s(16),
+            width: s(444),
+            height: s(34),
+        }],
+        &[
+            DialogButtonSpec {
+                id: DLG_OK,
+                x: s(260),
+                width: s(88),
+            },
+            DialogButtonSpec {
+                id: DLG_CANCEL,
+                x: s(356),
+                width: s(88),
+            },
+        ],
+        s(28),
+        s(12),
+    );
     let state = Box::into_raw(Box::new(IdentityState {
         client,
         profile_id: profile.id.clone(),
         result: None,
     }));
     win::set_user_data(hwnd, state as isize);
+    win::show(hwnd);
     win::modal_loop(hwnd, parent);
     let state = unsafe { Box::from_raw(state) };
     state.result
@@ -4568,12 +4781,12 @@ unsafe extern "system" fn identity_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(result) = win::dialog_theme_proc(hwnd, msg, wparam, lparam) {
+        return result;
+    }
     let pointer = win::user_data(hwnd) as *mut IdentityState;
     if pointer.is_null() {
         return win::default_proc(hwnd, msg, wparam, lparam);
-    }
-    if let Some(result) = win::dialog_theme_proc(hwnd, msg, wparam, lparam) {
-        return result;
     }
     match msg {
         WM_COMMAND => {

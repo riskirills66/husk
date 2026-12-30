@@ -604,6 +604,8 @@ pub(crate) mod win {
     pub const THEME_BORDER: COLORREF = rgb(209, 213, 219);
     pub const THEME_LINE: COLORREF = rgb(229, 231, 235);
     pub const THEME_TEXT: COLORREF = rgb(17, 24, 39);
+    pub const THEME_HEADING: COLORREF = rgb(15, 23, 42);
+    pub const THEME_LABEL: COLORREF = rgb(75, 85, 99);
     pub const THEME_MUTED: COLORREF = rgb(107, 114, 128);
     pub const THEME_ACCENT: COLORREF = rgb(37, 99, 235);
     pub const THEME_ACCENT_PRESSED: COLORREF = rgb(30, 64, 175);
@@ -613,6 +615,9 @@ pub(crate) mod win {
     pub const THEME_DANGER_BORDER: COLORREF = rgb(252, 165, 165);
     pub const THEME_WARNING: COLORREF = rgb(180, 83, 9);
     pub const THEME_SUCCESS: COLORREF = rgb(22, 101, 52);
+    pub const THEME_SUCCESS_SOFT: COLORREF = rgb(240, 253, 244);
+    pub const THEME_WARNING_SOFT: COLORREF = rgb(255, 251, 235);
+    pub const THEME_DANGER_TINT: COLORREF = rgb(254, 242, 242);
     pub const THEME_DISABLED_TEXT: COLORREF = rgb(148, 163, 184);
     pub const THEME_DISABLED_BG: COLORREF = rgb(237, 239, 242);
 
@@ -1156,6 +1161,7 @@ pub(crate) mod win {
         Strong = 1,
         Small = 2,
         Mono = 3,
+        Section = 4,
     }
 
     impl FontRole {
@@ -1164,6 +1170,7 @@ pub(crate) mod win {
                 1 => Self::Strong,
                 2 => Self::Small,
                 3 => Self::Mono,
+                4 => Self::Section,
                 _ => Self::Body,
             }
         }
@@ -1173,6 +1180,7 @@ pub(crate) mod win {
                 Self::Body => (FW_NORMAL, 12),
                 Self::Strong => (FW_SEMIBOLD, 12),
                 Self::Small | Self::Mono => (FW_NORMAL, 11),
+                Self::Section => (FW_SEMIBOLD, 14),
             }
         }
     }
@@ -1182,6 +1190,7 @@ pub(crate) mod win {
     static FONT_ROLES: OnceLock<Mutex<HashMap<isize, u8>>> = OnceLock::new();
     static WINDOWS_BUILD: OnceLock<u32> = OnceLock::new();
     static LABEL_COLORS: OnceLock<Mutex<HashMap<isize, COLORREF>>> = OnceLock::new();
+    type DividerList = Vec<(i32, i32, i32)>;
     static DIALOG_FOOTERS: OnceLock<Mutex<HashMap<isize, i32>>> = OnceLock::new();
     static FOCUSED_INPUT: AtomicIsize = AtomicIsize::new(0);
 
@@ -1665,6 +1674,29 @@ pub(crate) mod win {
             .insert(hwnd as isize, y);
     }
 
+    pub fn add_dialog_divider(hwnd: HWND, x: i32, y: i32, width: i32) {
+        if hwnd.is_null() || width <= 0 {
+            return;
+        }
+        DIALOG_DIVIDERS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(hwnd as isize)
+            .or_default()
+            .push((x, y, width));
+    }
+
+    fn dialog_dividers(hwnd: HWND) -> DividerList {
+        DIALOG_DIVIDERS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&(hwnd as isize))
+            .cloned()
+            .unwrap_or_default()
+    }
+
     fn dialog_footer(hwnd: HWND) -> Option<i32> {
         let footers = DIALOG_FOOTERS.get_or_init(|| Mutex::new(HashMap::new()));
         footers
@@ -1706,6 +1738,17 @@ pub(crate) mod win {
                                 bottom: top + 1,
                             };
                             FillRect(hdc, &line, solid_brush(THEME_LINE) as _);
+                        }
+                        for (x, y, width) in dialog_dividers(hwnd) {
+                            if width > 0 {
+                                let line = RECT {
+                                    left: x,
+                                    top: y,
+                                    right: x + width,
+                                    bottom: y + 1,
+                                };
+                                FillRect(hdc, &line, solid_brush(THEME_LINE) as _);
+                            }
                         }
                         EndPaint(hwnd, &paint);
                     }

@@ -193,7 +193,9 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   in `AppState`. **Applications** and **Sandbox** menus
   plus the context menu remain and use the same command IDs and enable/disable rules. **Why — the
   previous tall margins and details pane wasted most of the default window, while the list alone
-  hid operational context and actions. **Trap — Keep every toolbar/menu/context command backed by
+  hid operational context and actions. List rows carry a subtle state tint (`#F0FDF4` running
+  green, `#FFFBEB` minimized amber, `#FEF2F2` unauthorized red, white stopped) while selected rows
+  keep the normal selection highlight. **Trap — Keep every toolbar/menu/context command backed by
   the same gated service call and keep the retry path; do not reintroduce a parallel grid of
   unrelated controls.
 - **Decision — All custom dialogs share one theme path** (`src/ui/mod.rs` `dialog_theme_proc`,
@@ -201,11 +203,20 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   the white dialog surface, handles `WM_CTLCOLOR*`/`WM_PAINT`/`WM_ERASEBKGND` centrally, strips
   `WS_EX_CLIENTEDGE`, paints a flat 1px input border (`#D1D5DB`, accent `#2563EB` on focus),
   sets `EM_SETMARGINS`, paints flat push buttons (blue primary `IDOK`, outlined secondary), and
-  draws a 1px `#E5E7EB` footer divider. **Why — the previous dialogs mixed gray class background
-  with classic 3D edits and stock buttons, and each WndProc had its own color handling. **Trap —
-  Keep `BS_DEFPUSHBUTTON` style on primary buttons (the button subclass only paints; it forwards
-  all non-paint messages so `IsDialogMessageW` Enter/Esc behavior stays intact) and use the
-  `field_label`/`section_label`/`hint_label`/`error_label` helpers instead of raw STATIC creation.
+  draws a 1px `#E5E7EB` footer divider. Dialogs are created hidden, themed before first paint,
+  and `error_label` status controls start hidden; `configure_dialog_status` collapses the footer
+  up when they are empty and expands the dialog only when status text is set. Section
+  labels use tight measured widths so no wide STATIC rectangle can paint a band. Section headers
+  use a dedicated 10.5pt semibold `FontRole::Section` heading color with a 1px `#E5E7EB` bottom
+  divider, field labels use 9pt regular `#4B5563`, while checkbox/radio labels keep 9pt `#111827`.
+  **Why — the
+  previous dialogs mixed gray class background with classic 3D edits and stock buttons, and each
+  WndProc had its own color handling; early paint before user-data setup also let default gray
+  `WM_CTLCOLORSTATIC` brushes stick behind labels. **Trap — Keep `BS_DEFPUSHBUTTON` style on
+  primary buttons (the button subclass only paints; it forwards all non-paint messages so
+  `IsDialogMessageW` Enter/Esc behavior stays intact), call `win::dialog_theme_proc` before any
+  null-state guard, and use the `field_label`/`section_label`/`hint_label`/`error_label` helpers
+  instead of raw STATIC creation.
 
 - **Decision — Virtual filesystem management is performed in Explorer++, with no duplicate built-in
   VFS window** (`src/sandbox.rs`, `src/service.rs`, `src/ui/main_window.rs`). The toolbar and context

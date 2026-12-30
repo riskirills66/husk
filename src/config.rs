@@ -344,6 +344,20 @@ mod tests {
             store.save_config(&bad_bind),
             Err(ConfigError::Validation(_))
         ));
+
+        let mut bad_base = Config::new("S-1-5-21-42".into());
+        bad_base.remote_base_url = "vnc.example.com".into();
+        assert!(matches!(
+            store.save_config(&bad_base),
+            Err(ConfigError::Validation(_))
+        ));
+        bad_base.remote_base_url = "https://vnc.example.com/path".into();
+        assert!(matches!(
+            store.save_config(&bad_base),
+            Err(ConfigError::Validation(_))
+        ));
+        bad_base.remote_base_url = "https://vnc.example.com".into();
+        assert!(store.save_config(&bad_base).is_ok());
     }
 
     #[test]

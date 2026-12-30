@@ -369,6 +369,42 @@ fn default_api_bind() -> String {
     "127.0.0.1:8765".to_string()
 }
 
+pub fn validate_remote_base_url(value: &str) -> Result<(), String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(());
+    }
+    let Some(rest) = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))
+    else {
+        return Err(
+            "remote base URL must start with http:// or https://, for example https://vnc.example.com"
+                .into(),
+        );
+    };
+    if rest.is_empty()
+        || rest
+            .contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '@'))
+    {
+        return Err(
+            "remote base URL must be scheme://host[:port] without credentials, query, or fragment"
+                .into(),
+        );
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err("remote base URL must include a host".into());
+    }
+    if authority.starts_with(':') || authority.ends_with(':') {
+        return Err("remote base URL has an invalid port".into());
+    }
+    if rest.len() != authority.len() && !rest[authority.len() + 1..].trim_matches('/').is_empty() {
+        return Err("remote base URL must not include a path".into());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     pub schema_version: u32,
@@ -382,6 +418,8 @@ pub struct Config {
     #[serde(default = "default_api_bind")]
     pub api_bind: String,
     #[serde(default)]
+    pub remote_base_url: String,
+    #[serde(default)]
     pub removed_profiles: Vec<RemovedProfile>,
 }
 
@@ -394,6 +432,7 @@ impl Config {
             permitted_read_only_resources: Vec::new(),
             system_components_version: default_system_components_version(),
             api_bind: default_api_bind(),
+            remote_base_url: String::new(),
             removed_profiles: Vec::new(),
         }
     }
@@ -420,6 +459,7 @@ impl Config {
                 "api_bind must be an IP address and port, for example 127.0.0.1:8765".into(),
             );
         }
+        validate_remote_base_url(&self.remote_base_url)?;
         for profile in &self.profiles {
             profile.validate()?;
         }

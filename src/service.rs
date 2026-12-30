@@ -982,6 +982,7 @@ impl ServiceCore {
                 "owner": self.owner_sid,
                 "has_password": self.store.auth_path().is_file(),
                 "api_bind": self.config.api_bind,
+                "remote_base_url": self.config.remote_base_url,
                 "profiles": self.config.profiles,
                 "instances": self.instances,
             }),
@@ -993,6 +994,7 @@ impl ServiceCore {
             request.id,
             json!({
                 "api_bind": self.config.api_bind,
+                "remote_base_url": self.config.remote_base_url,
                 "profiles": self.config.profiles,
                 "instances": self.instances,
             }),
@@ -2131,22 +2133,37 @@ impl ServiceCore {
                 "API bind must be IP:port, for example 127.0.0.1:8765",
             );
         }
-        let previous = self.config.api_bind.clone();
-        if address != previous {
+        let base_url = request
+            .params
+            .get("remote_base_url")
+            .and_then(Value::as_str)
+            .map(|value| value.trim().trim_end_matches('/').to_string())
+            .unwrap_or_else(|| self.config.remote_base_url.clone());
+        let previous_address = self.config.api_bind.clone();
+        let previous_base_url = self.config.remote_base_url.clone();
+        if address != previous_address || base_url != previous_base_url {
             self.config.api_bind = address.clone();
+            self.config.remote_base_url = base_url.clone();
             if let Err(error) = self.config.validate() {
-                self.config.api_bind = previous;
+                self.config.api_bind = previous_address;
+                self.config.remote_base_url = previous_base_url;
                 return Response::error(request.id, ErrorCode::Invalid, error);
             }
             let event = AuditEvent::new(AuditEventKind::ProfileChange, self.actor(), "ok")
-                .detail("API bind address updated");
+                .detail("API bind or remote URL base updated");
             if let Err(error) = self.persist_config(event) {
-                self.config.api_bind = previous;
+                self.config.api_bind = previous_address;
+                self.config.remote_base_url = previous_base_url;
                 return Self::error_response(request.id, error);
             }
-            crate::api::request_api_rebind(&address);
+            if address != previous_address {
+                crate::api::request_api_rebind(&address);
+            }
         }
-        Response::ok(request.id, json!({"api_bind": address}))
+        Response::ok(
+            request.id,
+            json!({"api_bind": address, "remote_base_url": self.config.remote_base_url}),
+        )
     }
 
     fn handle_set_network(
@@ -5275,6 +5292,34 @@ mod tests {
         assert!(updated.ok, "{:?}", updated.error);
         assert_eq!(core.config.api_bind, "127.0.0.1:9999");
         assert_eq!(store.load_config().unwrap().api_bind, "127.0.0.1:9999");
+        let invalid_base = core.handle_request(
+            1,
+            &Request::new(
+                6,
+                "set_api_bind",
+                json!({"api_bind": "127.0.0.1:9999", "remote_base_url": "vnc.example.com"}),
+            ),
+            now + 4,
+        );
+        assert_eq!(invalid_base.error.unwrap().code, ErrorCode::Invalid);
+        let named = core.handle_request(
+            1,
+            &Request::new(
+                7,
+                "set_api_bind",
+                json!({
+                    "api_bind": "127.0.0.1:9999",
+                    "remote_base_url": "https://vnc.example.com/",
+                }),
+            ),
+            now + 5,
+        );
+        assert!(named.ok, "{:?}", named.error);
+        assert_eq!(core.config.remote_base_url, "https://vnc.example.com");
+        assert_eq!(
+            store.load_config().unwrap().remote_base_url,
+            "https://vnc.example.com"
+        );
     }
 
     #[test]

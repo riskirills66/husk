@@ -179,14 +179,17 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
   requires the sandbox administrator password as `Authorization: Bearer <password>` and shares the
   management rate limiter. `/api/rpc` accepts `{"method":..., "params":...}` for management methods.
   In the launcher, **Sandbox → Remote / API settings...** edits the listener address
-  (`"api_bind"` in `%ProgramData%\Husk\config.json`, default `127.0.0.1:8765`) and applies it
-  immediately. Set a specific LAN IP or `0.0.0.0:8765` only on a trusted network/VPN or behind a
-  TLS reverse proxy, because HTTP carries the admin password/token.
+  (`"api_bind"` in `%ProgramData%\Husk\config.json`, default `127.0.0.1:8765`) and the optional
+  public VNC URL base (`"remote_base_url"`, for example `https://vnc.example.com`), applying
+  listener changes immediately. The public base is used only when copying or displaying the VNC
+  URL; point that domain/TLS reverse proxy at the API listener. Set a specific LAN IP or
+  `0.0.0.0:8765` only on a trusted network/VPN or behind a TLS reverse proxy, because HTTP carries
+  the admin password/token.
 - **Per-container web remote viewer:** open
   `http://127.0.0.1:8765/remote/<application-id>` (the unique display name also works, for example
   `/remote/saldo_monitor`; use `http://<lan-ip>:8765/remote/<application-id>` after setting
   `api_bind`). The launcher's **Copy VNC URL** toolbar button and right-click action copy the
-  selected profile's URL (`http://<api_bind>/remote/<profile-id>`) to the clipboard. Enter the sandbox administrator password; the page opens a WebSocket
+  selected profile's URL (`<remote_base_url>/remote/<profile-id>`, or `http://<api_bind>/remote/<profile-id>` when no public base is set) to the clipboard. Enter the sandbox administrator password; the page opens a WebSocket
   stream (`/api/applications/<id>/remote/ws?token=...`) carrying RFB-style binary framebuffer
   updates with lossless zlib-compressed RGB pixels (64x64 changed tiles, or a full frame initially
   or when most tiles change) and sends mouse, keyboard, wheel, Unicode text, and clipboard text

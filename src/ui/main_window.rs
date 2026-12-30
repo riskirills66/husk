@@ -108,12 +108,14 @@ const IDENTITY_DEDICATED: i32 = 60;
 const IDENTITY_SHARED: i32 = 61;
 
 const SETTINGS_BIND: i32 = 80;
+const SETTINGS_BASE: i32 = 81;
 
 struct AppState {
     client: Option<UiClient>,
     owner: String,
     has_password: bool,
     api_bind: String,
+    remote_base_url: String,
     profiles: Vec<Profile>,
     instances: Vec<Instance>,
     grant_expires_at: Option<u64>,
@@ -129,6 +131,7 @@ impl AppState {
             owner: String::new(),
             has_password: false,
             api_bind: "127.0.0.1:8765".to_string(),
+            remote_base_url: String::new(),
             profiles: Vec::new(),
             instances: Vec::new(),
             grant_expires_at: None,
@@ -536,6 +539,10 @@ fn connect_and_load(hwnd: HWND, app: &mut AppState) {
         .as_str()
         .unwrap_or("127.0.0.1:8765")
         .to_string();
+    app.remote_base_url = hello["remote_base_url"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
     app.profiles = serde_json::from_value(hello["profiles"].clone()).unwrap_or_default();
     app.instances = serde_json::from_value(hello["instances"].clone()).unwrap_or_default();
     app.loading = false;
@@ -563,6 +570,10 @@ fn reload(hwnd: HWND, app: &mut AppState) {
             app.api_bind = value["api_bind"]
                 .as_str()
                 .unwrap_or("127.0.0.1:8765")
+                .to_string();
+            app.remote_base_url = value["remote_base_url"]
+                .as_str()
+                .unwrap_or_default()
                 .to_string();
             app.profiles = serde_json::from_value(value["profiles"].clone()).unwrap_or_default();
             app.instances = serde_json::from_value(value["instances"].clone()).unwrap_or_default();
@@ -595,12 +606,18 @@ fn poll_service(hwnd: HWND, app: &mut AppState) {
                 .as_str()
                 .unwrap_or("127.0.0.1:8765")
                 .to_string();
+            let remote_base_url = value["remote_base_url"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
             if profiles != app.profiles
                 || instances != app.instances
                 || api_bind != app.api_bind
+                || remote_base_url != app.remote_base_url
                 || app.error.is_some()
             {
                 app.api_bind = api_bind;
+                app.remote_base_url = remote_base_url;
                 app.profiles = profiles;
                 app.instances = instances;
                 app.error = None;
@@ -784,7 +801,7 @@ fn update_selection_details(hwnd: HWND, app: &AppState) {
                 },
                 profile.sandbox_guid.as_deref().unwrap_or("not allocated"),
                 state,
-                remote_url(&app.api_bind, &profile.id),
+                remote_url(&app.api_bind, &app.remote_base_url, &profile.id),
             )
         } else {
             "Select an application to view details.".to_string()
@@ -906,9 +923,13 @@ struct ContextMenuEntry {
     separator_before: bool,
 }
 
-fn remote_url(api_bind: &str, profile_id: &str) -> String {
+fn remote_url(api_bind: &str, remote_base_url: &str, profile_id: &str) -> String {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
     let segment = remote_url_segment(profile_id);
+    let base = remote_base_url.trim().trim_end_matches('/');
+    if !base.is_empty() {
+        return format!("{base}/remote/{segment}");
+    }
     let Ok(addr) = api_bind.parse::<SocketAddr>() else {
         return format!("http://{}/remote/{segment}", api_bind.trim_end_matches('/'));
     };
@@ -1409,7 +1430,7 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
                 );
                 return;
             }
-            let url = remote_url(&app.api_bind, &profile.id);
+            let url = remote_url(&app.api_bind, &app.remote_base_url, &profile.id);
             if copy_text_to_clipboard(hwnd, &url) {
                 message_box(
                     hwnd,
@@ -1583,16 +1604,27 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
             }
             if let Some(client) = app.client.as_mut() {
                 let client_ptr: *mut UiClient = client;
-                if let Some(value) = run_settings_dialog(hwnd, client_ptr, &app.api_bind) {
+                if let Some(value) =
+                    run_settings_dialog(hwnd, client_ptr, &app.api_bind, &app.remote_base_url)
+                {
                     app.api_bind = value["api_bind"]
                         .as_str()
                         .unwrap_or(&app.api_bind)
                         .to_string();
+                    app.remote_base_url = value["remote_base_url"]
+                        .as_str()
+                        .unwrap_or(&app.remote_base_url)
+                        .to_string();
+                    let base = if app.remote_base_url.is_empty() {
+                        format!("http://{}", app.api_bind)
+                    } else {
+                        app.remote_base_url.clone()
+                    };
                     message_box(
                         hwnd,
                         &format!(
-                            "API listener address is now {}.\n\nThe remote viewer is available at /remote/<application-id> on that address. Use a LAN IP or 0.0.0.0 only on a trusted network/VPN.",
-                            app.api_bind
+                            "API listener address is now {}.\nCopied VNC URLs use: {}/remote/<application-id>",
+                            app.api_bind, base
                         ),
                         "Husk",
                         MB_OK | MB_ICONINFORMATION,
@@ -2267,7 +2299,12 @@ struct SettingsDialogState {
 
 const SETTINGS_CLASS: &str = "HuskSettingsDialog";
 
-fn run_settings_dialog(parent: HWND, client: *mut UiClient, current: &str) -> Option<Value> {
+fn run_settings_dialog(
+    parent: HWND,
+    client: *mut UiClient,
+    current: &str,
+    current_base_url: &str,
+) -> Option<Value> {
     register_dialog_class(SETTINGS_CLASS, settings_wndproc).ok()?;
     let s = |value: i32| win::dpi_scale(parent, value);
     let hwnd = create_dialog(
@@ -2275,7 +2312,7 @@ fn run_settings_dialog(parent: HWND, client: *mut UiClient, current: &str) -> Op
         SETTINGS_CLASS,
         "Remote / API settings",
         s(560),
-        s(260),
+        s(320),
         0,
     )
     .ok()?;
@@ -2304,16 +2341,43 @@ fn run_settings_dialog(parent: HWND, client: *mut UiClient, current: &str) -> Op
         s(16),
         s(74),
         s(520),
-        s(70),
+        s(50),
     );
-    label_id(hwnd, "", DLG_ERROR, s(16), s(148), s(520), s(44));
-    button(hwnd, "Save", DLG_OK, s(340), s(212), s(90), s(28), true);
+    label(
+        hwnd,
+        "Public VNC URL base (optional)",
+        s(16),
+        s(130),
+        s(520),
+        s(20),
+    );
+    edit(
+        hwnd,
+        SETTINGS_BASE,
+        s(16),
+        s(152),
+        s(520),
+        s(24),
+        false,
+        false,
+    );
+    win::set_text(win::hwnd_from_id(hwnd, SETTINGS_BASE), current_base_url);
+    label(
+        hwnd,
+        "Example: https://vnc.example.com. Leave blank to use the listener address. Used only for copied VNC URLs; point the domain or TLS reverse proxy at this API listener.",
+        s(16),
+        s(180),
+        s(520),
+        s(44),
+    );
+    label_id(hwnd, "", DLG_ERROR, s(16), s(232), s(520), s(40));
+    button(hwnd, "Save", DLG_OK, s(340), s(276), s(90), s(28), true);
     button(
         hwnd,
         "Cancel",
         DLG_CANCEL,
         s(444),
-        s(212),
+        s(276),
         s(90),
         s(28),
         false,
@@ -2346,11 +2410,15 @@ unsafe extern "system" fn settings_wndproc(
                     DLG_OK => {
                         let state = unsafe { &mut *pointer };
                         let api_bind = win::get_text(win::hwnd_from_id(hwnd, SETTINGS_BIND));
+                        let remote_base_url = win::get_text(win::hwnd_from_id(hwnd, SETTINGS_BASE));
                         match unsafe {
                             client_request(
                                 state.client,
                                 "set_api_bind",
-                                json!({"api_bind": api_bind}),
+                                json!({
+                                    "api_bind": api_bind,
+                                    "remote_base_url": remote_base_url,
+                                }),
                             )
                         } {
                             Ok(value) => {
@@ -3421,14 +3489,22 @@ mod tests {
     #[test]
     fn remote_url_uses_configured_bind_and_escapes_profile_id() {
         assert_eq!(
-            remote_url("127.0.0.1:8765", "aaa62c51-83d4-40b8-8022-e3ad7ed23f13"),
+            remote_url("127.0.0.1:8765", "", "aaa62c51-83d4-40b8-8022-e3ad7ed23f13"),
             "http://127.0.0.1:8765/remote/aaa62c51-83d4-40b8-8022-e3ad7ed23f13"
         );
         assert_eq!(
-            remote_url("192.168.1.50:9000", "a/b"),
+            remote_url("192.168.1.50:9000", "", "a/b"),
             "http://192.168.1.50:9000/remote/a%2Fb"
         );
-        let unspecified = remote_url("0.0.0.0:8765", "profile");
+        assert_eq!(
+            remote_url(
+                "127.0.0.1:8765",
+                "https://vnc.example.com/",
+                "aaa62c51-83d4-40b8-8022-e3ad7ed23f13"
+            ),
+            "https://vnc.example.com/remote/aaa62c51-83d4-40b8-8022-e3ad7ed23f13"
+        );
+        let unspecified = remote_url("0.0.0.0:8765", "", "profile");
         assert!(unspecified.starts_with("http://"));
         assert!(unspecified.ends_with(":8765/remote/profile"));
     }

@@ -1,6 +1,6 @@
 # Application compatibility: architecture and runtime dependencies — tasks
 
-> Base: `3159bb8` on `master`. Every lane starts from that commit. Each lane owner runs
+> Base: the commit that adds this spec on `master` (`b371368`). Every lane starts from that commit. Each lane owner runs
 > `bash scripts/check_gate.sh` in its own worktree before reporting (scripts are LF via
 > `.gitattributes`); per-task `Verify:` is the smallest check for the task. Do not commit under
 > `specs/`, bump versions, or push from a lane.

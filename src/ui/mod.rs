@@ -36,7 +36,6 @@ pub const IDLE_TIMEOUT_MINUTES: &str = "Idle timeout (minutes)";
 pub const ALLOW: &str = "Allow";
 pub const BLOCK: &str = "Block";
 pub const RESTRICT: &str = "Restrict";
-pub const VIRTUAL_FILESYSTEM: &str = "Virtual filesystem";
 pub const PERMITTED_DIRECTORIES: &str = "Permitted files and directories";
 pub const RESET_SANDBOX_DATA: &str = "Reset sandbox data";
 pub const DELETE_SANDBOX_DATA: &str = "Delete sandbox data";

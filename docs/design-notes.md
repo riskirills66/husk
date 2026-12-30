@@ -176,7 +176,7 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 - **Decision — The main window uses a native Alt-accessible menu bar with a Revo-style action
   toolbar and selection details panel** (`src/ui/main_window.rs`). The application list has
   Publisher, Executable, Isolation, Identity, Network, State, and Actions columns; a compact toolbar
-  exposes Add, Launch, Terminate, Virtual filesystem, Backup, Restore, and Remove; the bottom details
+  exposes Add, Launch, Terminate, Explorer++ VFS, Backup, Restore, and Remove; the bottom details
   pane summarizes the selected app's executable, identity, network policy, AppLock, paths, runtime
   DLLs, sandbox ID, and state. **Applications** and **Sandbox** menus plus the context menu remain
   and use the same command IDs and enable/disable rules. **Why — the previous grid consumed too
@@ -185,17 +185,19 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   Keep every toolbar/menu/context command backed by the same gated service call and keep the retry
   path; do not reintroduce a parallel grid of unrelated controls.
 
-- **Decision — Virtual filesystem browsing and editing run through `huskd` behind the admin grant;
-  files open in an embedded Win32 multiline editor, not an external Notepad** (`src/sandbox.rs`,
-  `src/service.rs`, `src/ui/main_window.rs`). Both identity modes resolve through the existing
-  `sandbox.json` `package_root`; the root includes the writable `app` directory, so process-written
-  config files are browsable and editable there; `vfs_read`/`vfs_write` are path-confined, edit only
-  UTF-8 text up to 128 KiB (worst-case JSON escaping fits the 1 MiB IPC frame), and save through a
-  sibling temp plus rename so a failed save leaves the original file intact. **Why — managers need to inspect
-  env/conf files in Shared identity and Dedicated user sandboxes without weakening the password
-  gate or launching a host editor outside Husk's trust boundary. **Trap — Do not bypass
-  `grants.check`, expose host paths or file contents in audit logs, write the destination in place,
-  or raise `VFS_EDIT_MAX_BYTES` past what the 1 MiB JSON frame can carry in the worst case.
+- **Decision — Virtual filesystem management is performed in Explorer++, with no duplicate built-in
+  VFS window** (`src/sandbox.rs`, `src/service.rs`, `src/ui/main_window.rs`). The toolbar and context
+  menu **Explorer++ VFS** action sends `open_vfs_browser` behind the admin grant; `huskd` validates
+  the profile's `sandbox.json` `package_root`, repairs the interactive owner's access on Husk's own
+  package storage tree, downloads/launches Explorer++ there, and returns any launch/download error
+  directly to the main window. The `vfs_list`/`vfs_read`/`vfs_write`/`vfs_import`/`vfs_delete` RPCs
+  remain path-confined, edit only UTF-8 text up to 128 KiB, and save through a sibling temp plus
+  rename for API and backup tooling. **Why — keeping a second file browser and editor in Husk
+  duplicated Explorer++ and confused users about which window owned the VFS; one Explorer++ window
+  per action is the real VFS surface, while API mutations remain behind the same service gate.
+  **Trap — Do not bypass `grants.check`, expose host paths or file contents in audit logs, write
+  the destination in place, or raise `VFS_EDIT_MAX_BYTES` past what the 1 MiB JSON frame can carry
+  in the worst case.
 
 - **Decision — One double-click desktop installer bundles the runtime as a single GUI
   `HuskSetup.exe`** (`installer/src/main.rs`, `scripts/build-installer.sh`). The installer embeds
@@ -210,21 +212,23 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   remove the embedded DLL from the installed directory.
 
 - **Decision — Explorer++ is downloaded at runtime, never embedded or redistributed**
-  (`src/explorer.rs`, `src/service.rs`, `src/ui/main_window.rs`). The VFS dialog's **Explorer++**
-  button asks `huskd` to download the pinned official `1.4.0` release zip over HTTPS with WinHTTP,
+  (`src/explorer.rs`, `src/service.rs`, `src/ui/main_window.rs`). The toolbar/context **Explorer++ VFS**
+  action asks `huskd` to download the pinned official `1.4.0` release zip over HTTPS with WinHTTP,
   verify its SHA-256 against a compiled-in hash, reject archive entries with separators/traversal,
   extract flat files with size limits, and cache them under
-  `%ProgramData%\Husk\third-party\explorerplusplus\1.4.0\<arch>`. The browser is launched on the
-  owner's default desktop as the interactive owner token (not inside the sandbox AppContainer or
-  as SYSTEM) with the validated VFS directory as its argument. Package storage ACLs include the
-  owner SID alongside SYSTEM, the sandbox identity SID, and the package SID so the owner can browse
-  both shared and dedicated VFS trees; this modifies only Husk's own AppContainer package storage,
-  never Windows OS files or ACLs. **Why — using Explorer++ from MO2-style deployments gives a
-  familiar file-manager view without vendoring GPLv3 binaries; runtime download keeps third-party
-  binaries out of Husk's distribution and the pinned hash makes a compromised mirror fail closed.
-  **Trap — Never skip the hash check, never extract non-flat or traversal archive entries, never
-  run the downloaded binary as SYSTEM, never download over HTTP, and keep the built-in VFS dialog
-  working when offline or when the download fails. `x86` is selected for x86/ARM64 targets;
+  `%ProgramData%\Husk\third-party\explorerplusplus\1.4.0\<arch>`. Before launch `huskd` re-applies
+  Husk's package-storage ACL with the owner SID (also fixing older sandboxes created before that
+  ACE existed), then launches Explorer++ on the owner's default desktop as the interactive owner
+  token (not inside the sandbox AppContainer or as SYSTEM) with the validated VFS directory as both
+  its argument and working directory. Package storage ACLs include the owner SID alongside SYSTEM,
+  the sandbox identity SID, and the package SID so the owner can browse both shared and dedicated
+  VFS trees; this modifies only Husk's own AppContainer package storage, never Windows OS files or
+  ACLs. **Why — using Explorer++ from MO2-style deployments gives a familiar file-manager view
+  without vendoring GPLv3 binaries; runtime download keeps third-party binaries out of Husk's
+  distribution and the pinned hash makes a compromised mirror fail closed. **Trap — Never skip the
+  hash check, never extract non-flat or traversal archive entries, never run the downloaded binary
+  as SYSTEM, never download over HTTP, and report download/launch failures in the main window
+  instead of falling back to a duplicate built-in browser. `x86` is selected for x86/ARM64 targets;
   the official release has no ARM64 asset.
 - **Decision — Sandbox backup and restore use a single `.huskbackup` VFS image plus profile data**
   (`src/backup.rs`, `src/service.rs`, `src/launcher.rs`, `src/ui/main_window.rs`). The image contains a

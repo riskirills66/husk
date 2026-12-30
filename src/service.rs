@@ -2619,7 +2619,10 @@ impl ServiceCore {
             .is_ok()
     }
 
-    fn sandbox_root(&self, profile: &Profile) -> Result<std::path::PathBuf, ServiceError> {
+    fn sandbox_storage(
+        &self,
+        profile: &Profile,
+    ) -> Result<(std::path::PathBuf, crate::sandbox::SandboxMetadata), ServiceError> {
         let profile_guid = sandbox::normalize_profile_guid(profile);
         let metadata = sandbox::read_sandbox_metadata(&self.store, &profile_guid)
             .map_err(|error| ServiceError::new(error.code, error.message))?
@@ -2629,7 +2632,11 @@ impl ServiceCore {
                     "sandbox storage is not initialized; launch the application once first",
                 )
             })?;
-        Ok(std::path::PathBuf::from(metadata.package_root))
+        Ok((std::path::PathBuf::from(&metadata.package_root), metadata))
+    }
+
+    fn sandbox_root(&self, profile: &Profile) -> Result<std::path::PathBuf, ServiceError> {
+        self.sandbox_storage(profile).map(|(root, _)| root)
     }
 
     fn handle_open_vfs_browser(
@@ -2661,10 +2668,22 @@ impl ServiceCore {
                 "VFS browser requires an authenticated interactive session",
             );
         };
-        let root = match self.sandbox_root(&profile) {
-            Ok(root) => root,
+        let (root, metadata) = match self.sandbox_storage(&profile) {
+            Ok(storage) => storage,
             Err(error) => return Self::error_response(request.id, error),
         };
+        if let Err(error) = sandbox::secure_storage_tree_acl(
+            &root,
+            &metadata.package_sid,
+            metadata
+                .identity_sid
+                .as_deref()
+                .filter(|sid| !sid.trim().is_empty())
+                .unwrap_or(&self.owner_sid),
+            &self.owner_sid,
+        ) {
+            return Self::error_response(request.id, ServiceError::new(error.code, error.message));
+        }
         let requested_path = request
             .params
             .get("path")
@@ -2705,11 +2724,7 @@ impl ServiceCore {
                 return Response::error(request.id, error.code, error.message);
             }
         };
-        let working_directory = installation
-            .executable
-            .parent()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| root.clone());
+        let working_directory = target.clone();
         let launched = match launcher::launch_host_program(
             &installation.executable,
             &[target.to_string_lossy().into_owned()],

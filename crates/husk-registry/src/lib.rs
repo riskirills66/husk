@@ -913,6 +913,73 @@ fn resolve_module_wide(path: PCWSTR) -> Option<Vec<u16>> {
     redirect_module_path(&name).map(|value| wide(&value))
 }
 
+fn resolve_executable_wide(path: PCWSTR) -> Option<Vec<u16>> {
+    if let Some((virtual_path, target_path)) = mapped_pair(path) {
+        if *VFS_READ_THROUGH && !real_path_exists(&target_path) && real_path_exists(&virtual_path) {
+            return Some(wide(&virtual_path));
+        }
+        return Some(wide(&target_path));
+    }
+    resolve_module_wide(path)
+}
+
+fn resolve_directory_wide(path: PCWSTR) -> Option<Vec<u16>> {
+    let (virtual_path, target_path) = mapped_pair(path)?;
+    if *VFS_READ_THROUGH && real_path_exists(&virtual_path) {
+        return Some(wide(&virtual_path));
+    }
+    Some(wide(&target_path))
+}
+
+fn virtual_current_directory() -> Option<String> {
+    let mut buffer = vec![0u16; 32768];
+    // SAFETY: buffer is writable for its full length.
+    let length =
+        unsafe { hook_get_current_directory_w(buffer.len() as u32, buffer.as_mut_ptr()) } as usize;
+    if length == 0 || length >= buffer.len() {
+        return None;
+    }
+    buffer.truncate(length);
+    Some(String::from_utf16_lossy(&buffer))
+}
+
+fn normalized_absolute_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if Path::new(trimmed).is_absolute() {
+        trimmed.to_string()
+    } else {
+        let cwd = virtual_current_directory()?;
+        Path::new(&cwd).join(trimmed).to_string_lossy().into_owned()
+    };
+    normalize_vfs_path(&candidate).or(Some(candidate))
+}
+
+fn host_or_overlay_path(path: &str) -> String {
+    let Some((virtual_path, target_path)) = VFS_MAP.as_ref().and_then(|map| map.map_pair(path))
+    else {
+        return path.to_string();
+    };
+    if *VFS_READ_THROUGH && !real_path_exists(&target_path) && real_path_exists(&virtual_path) {
+        return virtual_path;
+    }
+    target_path
+}
+
+fn shell_executable_path(raw_file: &str) -> Option<String> {
+    let resolved = host_or_overlay_path(&normalized_absolute_path(raw_file)?);
+    if !real_path_exists(&resolved) {
+        return None;
+    }
+    let lower = resolved.to_ascii_lowercase();
+    if !(lower.ends_with(".exe") || lower.ends_with(".com")) {
+        return None;
+    }
+    Some(resolved)
+}
+
 const FIND_SYNTHETIC_TAG: usize = 0x4857_0000_0000_0000;
 const FIND_SYNTHETIC_MASK: usize = 0xFFFF_0000_0000_0000;
 static SYNTHETIC_FINDS: LazyLock<Mutex<HashMap<usize, (Vec<WIN32_FIND_DATAW>, usize)>>> =
@@ -2671,6 +2738,15 @@ fn install_hooks() -> bool {
             ),
             hook_get_final_path_name_by_handle_w as *const (),
             TRAMP_GET_FINAL_PATH_NAME,
+        ),
+        (
+            hook_target(
+                "shell32.dll",
+                "ShellExecuteExW",
+                ShellExecuteExW as *const (),
+            ),
+            hook_shell_execute_ex_w as *const (),
+            TRAMP_SHELL_EXECUTE_EX,
         ),
     ];
     let mut detours = Vec::with_capacity(entries.len());

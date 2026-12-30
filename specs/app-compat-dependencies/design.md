@@ -202,6 +202,7 @@ removed together with the other installed files.
 | Synthetic handles on x86 | width-derived tag/ID constants | 32-bit-only handle encoding | one code path, 64-bit values stay numerically identical |
 | Dependency closure scope | static + delay imports of install-tree images and protected files | tracing runtime loads through shim logging | static closure closes the known gap with no runtime hook; runtime tracing is a bigger feature |
 | Where detection runs in tests | predicate-injected internal helper | testing against real host system ACLs | deterministic tests on any Windows machine |
+| Cross-bitness injection verification | pure helper unit tests plus a manual 32-bit launch hand-check | a cargo test that spawns a suspended `SysWOW64\cmd.exe` and injects into it | Windows Defender quarantined the test binary as process injection (2026-12-31); automated tests must never spawn-and-inject |
 
 ## Risks and rollback
 
@@ -219,6 +220,11 @@ removed together with the other installed files.
   fails → shim `DllMain` returns 0 → launch fails closed with "failed to load". The x86 build is
   clippy-checked in the gate; live 32-bit app verification is a documented hand-check because
   elevated isolation is required.
+- **Automated tests must not inject into other processes.** Consequence: a cargo test that spawned
+  `SysWOW64\cmd.exe` and injected a DLL was quarantined by Windows Defender as suspicious behavior.
+  Mitigation: unit tests cover pure helpers (architecture selection, PE/export parsing, union, PATH);
+  cross-bitness injection is verified by a manual 32-bit launch hand-check recorded in the execution
+  log, never by a test that spawns and injects a process.
 - **Installation update leaves an old/missing x86 shim.** Consequence: 32-bit launches fail with
   `<file> is missing; isolated launch fails closed`; the installer installs, updates, and removes
   both files together.

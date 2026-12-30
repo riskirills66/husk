@@ -253,30 +253,33 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   would require privileged virtual-disk plumbing and break the project's no-VM boundary. The
   single-file `.huskbackup` archive is the supported disk-like image for export/backup/restore.
   **Trap — Do not treat `.huskbackup` as a live mount or move the package root onto a virtual disk.
-- **Decision — Local management uses UAC approval; the HTTP API uses a generated remote access
-  token** (`src/api.rs`, `src/auth.rs`, `src/service.rs`, `src/model.rs`, `src/ui/mod.rs`).
-  `huskd` binds `127.0.0.1:8765` by default (`Config.api_bind` can be set to another `IP:port`),
-  serves `/openapi.json`, `/docs` (Swagger UI assets from unpkg), `/health`, `/api/applications*`,
-  and `/api/rpc` for the same framed-JSON management methods. The local launcher connects over
-  the installed-image management pipe as the owner or a listed local Administrator; privileged
-  actions launch `husk.exe --uac-approve <nonce>` with `ShellExecuteExW(..., "runas")`, and the
-  elevated helper records a one-time nonce bound to the launcher's session for 120 seconds. The
-  unprivileged launcher redeems it for a five-minute grant. No Windows password or PIN is handled
-  by Husk, so passwordless Microsoft accounts work. Remote HTTP/WebSocket clients cannot trigger
-  local UAC; they present a random token generated into `config.json` on service start as an
-  HTTP Bearer token. `/api/*` validates the token in constant time, shares the management rate
-  limiter, audits failures, and constructs a short-lived synthetic connection grant. The viewer
-  receives the token in the URL fragment (not sent in HTTP requests) and uses it only for the
-  `remote_start` request; the resulting per-session remote token covers the WebSocket and end
-  calls. **Why — UAC works for local Windows Hello/passwordless administrators, while a
-  generated bearer token gives remote access without storing a Windows password. **Trap — Do not
-  accept a UAC-approved nonce from an unelevated or non-allowed client, do not skip session
-  binding/expiry/single-use, do not expose `remote_access_token` in list/hello responses, do not
-  remove rate limiting/auditing, and do not bind the listener to a non-loopback address by default.
+- **Decision — Local management uses UAC approval; the HTTP API and remote viewer use live Windows
+  administrator credentials** (`src/api.rs`, `src/auth.rs`, `src/service.rs`, `src/model.rs`,
+  `src/ui/mod.rs`). `huskd` binds `127.0.0.1:8765` by default (`Config.api_bind` can be set to
+  another `IP:port`), serves `/openapi.json`, `/docs` (Swagger UI assets from unpkg), `/health`,
+  `/api/applications*`, and `/api/rpc` for the same framed-JSON management methods. The local
+  launcher connects over the installed-image management pipe as the owner or a local
+  Administrator (the optional `allowed_windows_users` list restricts which accounts);
+  privileged actions launch `husk.exe --uac-approve <nonce>` with `ShellExecuteExW(...,
+  "runas")`, and the elevated helper records a one-time nonce bound to the launcher's session
+  for 120 seconds. The unprivileged launcher redeems it for a five-minute grant. No Windows
+  password or PIN is handled by the local launcher, so UAC/Windows Hello works for passwordless
+  accounts. Remote HTTP/WebSocket clients cannot trigger local UAC; `/api/*` and the remote
+  viewer authenticate with a Windows local Administrator username and password via HTTP Basic,
+  validated live with `LogonUserW` on every request, restricted to local Administrators and
+  `allowed_windows_users` when non-empty, rate-limited, audited, and mapped onto a short-lived
+  synthetic connection grant. No Windows password is stored. The viewer asks for username and
+  password once; `remote_start` issues a per-session remote token for the WebSocket and end
+  calls. **Why — UAC/Windows Hello covers local passwordless administrators, while the remote
+  viewer and API need a credential usable from another device; live Windows validation keeps
+  changed passwords immediately effective without storing a Husk password. **Trap — Do not accept
+  a UAC-approved nonce from an unelevated or non-allowed client, do not skip nonce session binding/
+  expiry/single-use, do not cache/store Windows passwords, do not skip rate limiting/auditing,
+  and do not bind the listener to a non-loopback address by default.
 - **Decision — Each container can be viewed and controlled through a per-container web remote
   viewer, never the host desktop** (`src/session.rs`, `src/service.rs`, `src/api.rs`, `src/remote.rs`).
   `GET /remote/{profile_id}` serves a self-contained HTML canvas viewer; starting a session
-  (remote access Bearer token to `POST /api/applications/{id}/remote/start`) issues a per-profile random
+  (Windows administrator credentials via HTTP Basic to `POST /api/applications/{id}/remote/start`) issues a per-profile random
   token and switches to that running isolated instance's `HuskSandbox-*` desktop. The session host
   captures only that desktop via GDI in a worker thread attached to it, diffs 64x64 tiles, encodes
   changed tiles (or a full frame for the initial/dense update) as lossless zlib-compressed RGB

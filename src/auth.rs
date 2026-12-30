@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::fmt;
+use std::io;
 
 pub const RATE_LIMIT_MAX_FAILURES: usize = 5;
 pub const RATE_LIMIT_WINDOW_MS: u64 = 5 * 60 * 1000;
@@ -28,6 +30,120 @@ pub fn allowed_user_matches(entry: &str, user: &WindowsUser) -> bool {
     match entry_domain {
         None => true,
         Some(domain) => domain == "." || domain.eq_ignore_ascii_case(&user.domain),
+    }
+}
+
+#[derive(Debug)]
+pub enum AuthError {
+    InvalidCredentials,
+    NotAuthorized,
+    Windows(String),
+}
+
+impl fmt::Display for AuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AuthError::InvalidCredentials => write!(f, "Windows username or password is incorrect"),
+            AuthError::NotAuthorized => {
+                write!(f, "Windows account is not an allowed local administrator")
+            }
+            AuthError::Windows(message) => {
+                write!(f, "Windows credential validation failed: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AuthError {}
+
+pub trait CredentialValidator: Send + Sync {
+    fn validate(&self, username: &str, password: &str) -> Result<WindowsUser, AuthError>;
+}
+
+/// Parses a Windows account name into the user and domain arguments for LogonUserW.
+pub fn parse_windows_username(raw: &str) -> Result<(String, Option<String>), AuthError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(|c| c.is_control()) {
+        return Err(AuthError::InvalidCredentials);
+    }
+    if let Some((domain, user)) = trimmed.split_once('\\') {
+        let domain = domain.trim();
+        let user = user.trim();
+        if domain.is_empty() || user.is_empty() || user.contains('\\') {
+            return Err(AuthError::InvalidCredentials);
+        }
+        return Ok((user.to_string(), Some(domain.to_string())));
+    }
+    if let Some((user, domain)) = trimmed.rsplit_once('@') {
+        if user.is_empty() || domain.is_empty() {
+            return Err(AuthError::InvalidCredentials);
+        }
+        return Ok((trimmed.to_string(), None));
+    }
+    Ok((trimmed.to_string(), Some(".".to_string())))
+}
+
+pub struct WindowsCredentialValidator;
+
+impl CredentialValidator for WindowsCredentialValidator {
+    fn validate(&self, username: &str, password: &str) -> Result<WindowsUser, AuthError> {
+        use crate::launcher::OwnedHandle;
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCOUNT_DISABLED, ERROR_ACCOUNT_LOCKED_OUT, ERROR_ACCOUNT_RESTRICTION,
+            ERROR_INVALID_LOGON_HOURS, ERROR_INVALID_WORKSTATION, ERROR_LOGON_FAILURE,
+            ERROR_PASSWORD_EXPIRED, ERROR_PASSWORD_MUST_CHANGE, HANDLE,
+        };
+        use windows_sys::Win32::Security::{
+            LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, LogonUserW,
+        };
+        if password.contains('\0') {
+            return Err(AuthError::InvalidCredentials);
+        }
+        let (user, domain) = parse_windows_username(username)?;
+        let user_wide = crate::wide(&user);
+        let domain_wide = domain.as_deref().map(crate::wide);
+        let mut password_wide = crate::wide(password);
+        let mut raw_token: HANDLE = std::ptr::null_mut();
+        let domain_ptr = domain_wide
+            .as_deref()
+            .map_or(std::ptr::null(), |value| value.as_ptr());
+        // SAFETY: all strings are NUL-terminated UTF-16 and raw_token is an out pointer.
+        let ok = unsafe {
+            LogonUserW(
+                user_wide.as_ptr(),
+                domain_ptr,
+                password_wide.as_ptr(),
+                LOGON32_LOGON_INTERACTIVE,
+                LOGON32_PROVIDER_DEFAULT,
+                &mut raw_token,
+            )
+        };
+        password_wide.fill(0);
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            let code = error.raw_os_error().unwrap_or(0) as u32;
+            return Err(match code {
+                ERROR_LOGON_FAILURE
+                | ERROR_ACCOUNT_RESTRICTION
+                | ERROR_ACCOUNT_DISABLED
+                | ERROR_ACCOUNT_LOCKED_OUT
+                | ERROR_PASSWORD_EXPIRED
+                | ERROR_PASSWORD_MUST_CHANGE
+                | ERROR_INVALID_LOGON_HOURS
+                | ERROR_INVALID_WORKSTATION => AuthError::InvalidCredentials,
+                _ => AuthError::Windows(format!("LogonUserW failed: {error}")),
+            });
+        }
+        // SAFETY: raw_token is a newly opened handle owned by the wrapper.
+        let token = unsafe { OwnedHandle::from_raw(raw_token) }
+            .ok_or_else(|| AuthError::Windows("LogonUserW returned an invalid token".into()))?;
+        let is_admin = token_is_admin_or_linked(token.raw()).map_err(AuthError::Windows)?;
+        let (account, domain) = token_account(token.raw()).map_err(AuthError::Windows)?;
+        Ok(WindowsUser {
+            account,
+            domain,
+            is_admin,
+        })
     }
 }
 
@@ -313,6 +429,42 @@ pub(crate) fn token_account(
         .trim_end_matches('\0')
         .to_string();
     Ok((account, domain))
+}
+
+#[cfg(test)]
+pub struct TestCredentialValidator {
+    entries: Vec<(String, String, bool)>,
+}
+
+#[cfg(test)]
+impl TestCredentialValidator {
+    pub fn new(entries: &[(&str, &str, bool)]) -> Self {
+        Self {
+            entries: entries
+                .iter()
+                .map(|(user, password, admin)| ((*user).into(), (*password).into(), *admin))
+                .collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl CredentialValidator for TestCredentialValidator {
+    fn validate(&self, username: &str, password: &str) -> Result<WindowsUser, AuthError> {
+        let Some((_, _, is_admin)) = self
+            .entries
+            .iter()
+            .find(|(user, pass, _)| user.eq_ignore_ascii_case(username.trim()) && pass == password)
+        else {
+            return Err(AuthError::InvalidCredentials);
+        };
+        let (account, domain) = parse_windows_username(username)?;
+        Ok(WindowsUser {
+            account,
+            domain: domain.unwrap_or_default(),
+            is_admin: *is_admin,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

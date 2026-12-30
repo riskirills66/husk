@@ -791,7 +791,7 @@ fn update_selection_details(hwnd: HWND, app: &AppState) {
                 },
                 profile.sandbox_guid.as_deref().unwrap_or("not allocated"),
                 state,
-                remote_url(&app.api_bind, &app.remote_base_url, &profile.id, None),
+                remote_url(&app.api_bind, &app.remote_base_url, &profile.id),
             )
         } else {
             "Select an application to view details.".to_string()
@@ -913,18 +913,14 @@ struct ContextMenuEntry {
     separator_before: bool,
 }
 
-fn remote_url(
-    api_bind: &str,
-    remote_base_url: &str,
-    profile_id: &str,
-    access_token: Option<&str>,
-) -> String {
+fn remote_url(api_bind: &str, remote_base_url: &str, profile_id: &str) -> String {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
     let segment = remote_url_segment(profile_id);
     let base = remote_base_url.trim().trim_end_matches('/');
-    let url = if !base.is_empty() {
-        format!("{base}/remote/{segment}")
-    } else if let Ok(addr) = api_bind.parse::<SocketAddr>() {
+    if !base.is_empty() {
+        return format!("{base}/remote/{segment}");
+    }
+    if let Ok(addr) = api_bind.parse::<SocketAddr>() {
         let mut ip = addr.ip();
         if ip.is_unspecified() {
             ip = UdpSocket::bind("0.0.0.0:0")
@@ -938,17 +934,12 @@ fn remote_url(
                 )
                 .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
         }
-        format!(
+        return format!(
             "http://{}/remote/{segment}",
             SocketAddr::new(ip, addr.port())
-        )
-    } else {
-        format!("http://{}/remote/{segment}", api_bind.trim_end_matches('/'))
-    };
-    match access_token {
-        Some(token) if !token.is_empty() => format!("{url}#token={token}"),
-        _ => url,
+        );
     }
+    format!("http://{}/remote/{segment}", api_bind.trim_end_matches('/'))
 }
 
 fn remote_url_segment(value: &str) -> String {
@@ -1431,26 +1422,7 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
                 );
                 return;
             }
-            if !ensure_admin_grant(hwnd, app) {
-                return;
-            }
-            let token = match send_request(app, "remote_token", json!({})) {
-                Ok(value) => value
-                    .get("token")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                Err(message) => {
-                    message_box(hwnd, &message, "Husk", MB_OK | MB_ICONERROR);
-                    return;
-                }
-            };
-            let url = remote_url(
-                &app.api_bind,
-                &app.remote_base_url,
-                &profile.id,
-                Some(&token),
-            );
+            let url = remote_url(&app.api_bind, &app.remote_base_url, &profile.id);
             if copy_text_to_clipboard(hwnd, &url) {
                 message_box(
                     hwnd,
@@ -1656,7 +1628,7 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
                             .unwrap_or_default();
                     message_box(
                         hwnd,
-                        "Allowed Windows users updated.\n\nLeave the list blank to allow only the current owner; listed local administrators can also approve with UAC and obtain the remote access token.",
+                        "Allowed Windows users updated.\n\nLeave the list blank to allow any member of the local Administrators group; listed accounts restrict both UAC approval and Windows password login for the remote viewer/API.",
                         "Husk",
                         MB_OK | MB_ICONINFORMATION,
                     );
@@ -2356,7 +2328,7 @@ fn run_settings_dialog(
     win::set_text(win::hwnd_from_id(hwnd, SETTINGS_BIND), current);
     label(
         hwnd,
-        "Default: 127.0.0.1:8765 (this machine only). Use 0.0.0.0:8765 or a LAN IP to open the per-container remote viewer from another device. The remote access token is carried by the copied VNC URL fragment and API requests: use only a trusted LAN/VPN or TLS reverse proxy. Changes apply immediately.",
+        "Default: 127.0.0.1:8765 (this machine only). Use 0.0.0.0:8765 or a LAN IP to open the per-container remote viewer from another device. The remote viewer and HTTP API use Windows administrator credentials; use only a trusted LAN/VPN or TLS reverse proxy. Changes apply immediately.",
         s(16),
         s(74),
         s(520),
@@ -2532,7 +2504,7 @@ fn run_allowed_users_dialog(parent: HWND, client: *mut UiClient, current: &str) 
     win::set_text(win::hwnd_from_id(hwnd, ALLOWED_FIELD), current);
     label(
         hwnd,
-        "Use Windows account names such as PC\\Administrator or Administrator. Each listed account must be a local Administrator and is approved with UAC before it can manage Husk or copy the remote access token. Leave blank to allow only the current owner; new connections pick up changes.",
+        "Use Windows account names such as PC\\Administrator or Administrator. Each listed account must be a local Administrator; local launcher actions still require UAC approval. Leave blank to allow any member of the local Administrators group; new connections pick up changes.",
         s(16),
         s(74),
         s(520),
@@ -3491,37 +3463,22 @@ mod tests {
     #[test]
     fn remote_url_uses_configured_bind_and_escapes_profile_id() {
         assert_eq!(
-            remote_url(
-                "127.0.0.1:8765",
-                "",
-                "aaa62c51-83d4-40b8-8022-e3ad7ed23f13",
-                None
-            ),
+            remote_url("127.0.0.1:8765", "", "aaa62c51-83d4-40b8-8022-e3ad7ed23f13"),
             "http://127.0.0.1:8765/remote/aaa62c51-83d4-40b8-8022-e3ad7ed23f13"
         );
         assert_eq!(
-            remote_url("192.168.1.50:9000", "", "a/b", None),
+            remote_url("192.168.1.50:9000", "", "a/b"),
             "http://192.168.1.50:9000/remote/a%2Fb"
         );
         assert_eq!(
             remote_url(
                 "127.0.0.1:8765",
                 "https://vnc.example.com/",
-                "aaa62c51-83d4-40b8-8022-e3ad7ed23f13",
-                None
+                "aaa62c51-83d4-40b8-8022-e3ad7ed23f13"
             ),
             "https://vnc.example.com/remote/aaa62c51-83d4-40b8-8022-e3ad7ed23f13"
         );
-        assert_eq!(
-            remote_url(
-                "127.0.0.1:8765",
-                "",
-                "aaa62c51-83d4-40b8-8022-e3ad7ed23f13",
-                Some("token123")
-            ),
-            "http://127.0.0.1:8765/remote/aaa62c51-83d4-40b8-8022-e3ad7ed23f13#token=token123"
-        );
-        let unspecified = remote_url("0.0.0.0:8765", "", "profile", None);
+        let unspecified = remote_url("0.0.0.0:8765", "", "profile");
         assert!(unspecified.starts_with("http://"));
         assert!(unspecified.ends_with(":8765/remote/profile"));
     }

@@ -443,8 +443,6 @@ pub struct Config {
     #[serde(default)]
     pub allowed_windows_users: Vec<String>,
     #[serde(default)]
-    pub remote_access_token: String,
-    #[serde(default)]
     pub removed_profiles: Vec<RemovedProfile>,
 }
 
@@ -459,7 +457,6 @@ impl Config {
             api_bind: default_api_bind(),
             remote_base_url: String::new(),
             allowed_windows_users: Vec::new(),
-            remote_access_token: String::new(),
             removed_profiles: Vec::new(),
         }
     }
@@ -488,15 +485,6 @@ impl Config {
         }
         validate_remote_base_url(&self.remote_base_url)?;
         validate_allowed_windows_users(&self.allowed_windows_users)?;
-        if !self.remote_access_token.is_empty()
-            && (self.remote_access_token.len() < 32
-                || !self
-                    .remote_access_token
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit()))
-        {
-            return Err("remote_access_token must be at least 32 hexadecimal characters".into());
-        }
         for profile in &self.profiles {
             profile.validate()?;
         }

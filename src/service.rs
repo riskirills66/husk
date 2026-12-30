@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::applock;
 use crate::audit::rfc3339_utc;
 use crate::audit::{AuditEvent, AuditEventKind, AuditLog};
-use crate::auth::{self, RateLimiter};
+use crate::auth::{self, AuthError, RateLimiter};
 use crate::config::{ConfigError, Store};
 use crate::ipc::{self, ErrorCode, Request, Response};
 use crate::launcher::{self, LaunchContext, LaunchedProcess};
@@ -142,9 +142,10 @@ pub fn authorize_client_against(
         is_admin: client.is_admin,
     };
     if client.is_admin
-        && allowed_windows_users
-            .iter()
-            .any(|entry| auth::allowed_user_matches(entry, &user))
+        && (allowed_windows_users.is_empty()
+            || allowed_windows_users
+                .iter()
+                .any(|entry| auth::allowed_user_matches(entry, &user)))
     {
         Ok(())
     } else {
@@ -843,6 +844,7 @@ pub struct ServiceCore {
     pub limiter: RateLimiter,
     pub grants: GrantTable,
     pub config: Config,
+    pub credentials: Box<dyn auth::CredentialValidator>,
     pub pending_uac: HashMap<String, PendingUac>,
     pub instances: Vec<Instance>,
     pub processes: HashMap<String, LaunchedProcess>,
@@ -857,12 +859,33 @@ pub struct ServiceCore {
     event_version: u64,
 }
 
+fn verify_authorized_windows(
+    validator: &dyn auth::CredentialValidator,
+    config: &Config,
+    username: &str,
+    password: &str,
+) -> Result<auth::WindowsUser, AuthError> {
+    let user = validator.validate(username, password)?;
+    if !user.is_admin {
+        return Err(AuthError::NotAuthorized);
+    }
+    if !config.allowed_windows_users.is_empty()
+        && !config
+            .allowed_windows_users
+            .iter()
+            .any(|entry| auth::allowed_user_matches(entry, &user))
+    {
+        return Err(AuthError::NotAuthorized);
+    }
+    Ok(user)
+}
+
 impl ServiceCore {
     pub fn new(owner_sid: String, store: Store) -> Result<Self, ServiceError> {
         store.ensure_layout().map_err(|error| {
             ServiceError::internal(format!("cannot create store layout: {error}"))
         })?;
-        let mut config = match store.load_config() {
+        let config = match store.load_config() {
             Ok(config) => config,
             Err(ConfigError::Missing(_)) => {
                 let config = Config::new(owner_sid.clone());
@@ -879,13 +902,6 @@ impl ServiceCore {
             }
             Err(error) => return Err(ServiceError::internal(error.to_string())),
         };
-        if config.remote_access_token.is_empty() {
-            config.remote_access_token =
-                session::generate_nonce().map_err(ServiceError::internal)?;
-            store
-                .save_config(&config)
-                .map_err(|error| ServiceError::internal(error.to_string()))?;
-        }
         let mut instances = Self::load_instances(&store)?;
         let audit = AuditLog::new(store.audit_path());
         if !instances.is_empty() {
@@ -911,6 +927,7 @@ impl ServiceCore {
             limiter: RateLimiter::new(),
             grants: GrantTable::new(),
             config,
+            credentials: Box::new(auth::WindowsCredentialValidator),
             pending_uac: HashMap::new(),
             instances,
             processes: HashMap::new(),
@@ -926,14 +943,17 @@ impl ServiceCore {
         })
     }
 
-    pub fn is_allowed_local_client(&self, client: &ClientIdentity) -> bool {
-        authorize_client_against(
-            &self.owner_sid,
-            &self.config.allowed_windows_users,
-            client,
-            &installed_ui_path(),
-        )
-        .is_ok()
+    pub fn verify_windows_credentials(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<auth::WindowsUser, AuthError> {
+        verify_authorized_windows(&*self.credentials, &self.config, username, password)
+    }
+
+    #[cfg(test)]
+    pub fn use_test_credentials(&mut self, entries: &[(&str, &str, bool)]) {
+        self.credentials = Box::new(auth::TestCredentialValidator::new(entries));
     }
 
     fn load_instances(store: &Store) -> Result<Vec<Instance>, ServiceError> {
@@ -990,7 +1010,6 @@ impl ServiceCore {
             "list" => self.handle_list(request),
             "authenticate" => self.handle_authenticate(connection_id, request, now_ms),
             "uac_approve" => self.handle_uac_approve(connection_id, request, now_ms),
-            "remote_token" => self.handle_remote_token(connection_id, request, now_ms),
             "set_allowed_users" => self.handle_set_allowed_users(connection_id, request, now_ms),
             "add_profile" => self.handle_add_profile(connection_id, request, now_ms),
             "update_profile" => self.handle_update_profile(connection_id, request, now_ms),
@@ -1084,10 +1103,12 @@ impl ServiceCore {
             domain: client.domain.clone(),
             is_admin: client.is_admin,
         };
-        self.config
-            .allowed_windows_users
-            .iter()
-            .any(|entry| auth::allowed_user_matches(entry, &user))
+        self.config.allowed_windows_users.is_empty()
+            || self
+                .config
+                .allowed_windows_users
+                .iter()
+                .any(|entry| auth::allowed_user_matches(entry, &user))
     }
 
     fn handle_uac_approve(
@@ -1190,21 +1211,6 @@ impl ServiceCore {
             return Self::error_response(request.id, error);
         }
         Response::ok(request.id, json!({"grant_expires_at": expires_at}))
-    }
-
-    fn handle_remote_token(
-        &mut self,
-        connection_id: u64,
-        request: &Request,
-        now_ms: u64,
-    ) -> Response {
-        if let Err(error) = self.grants.check(connection_id, now_ms) {
-            return Self::error_response(request.id, error);
-        }
-        Response::ok(
-            request.id,
-            json!({"token": self.config.remote_access_token}),
-        )
     }
 
     fn handle_set_allowed_users(
@@ -5096,16 +5102,18 @@ mod tests {
         let case_variant = client(OWNER, false, &installed.to_ascii_uppercase());
         authorize_client_against(OWNER, &[], &case_variant, &installed).unwrap();
 
-        let wrong_owner = client("S-1-5-21-999", false, &installed);
+        let mut wrong_owner = client("S-1-5-21-999", false, &installed);
+        wrong_owner.is_admin = false;
         let error = authorize_client_against(OWNER, &[], &wrong_owner, &installed).unwrap_err();
         assert_eq!(error.code, ErrorCode::AuthRequired);
 
         let mut allowed = account_client("S-1-5-21-999", "OtherAdmin", "PC", true, false);
         allowed.image_path = installed.clone();
         authorize_client_against(OWNER, &["PC\\OtherAdmin".into()], &allowed, &installed).unwrap();
+        authorize_client_against(OWNER, &[], &allowed, &installed).unwrap();
         assert!(
-            authorize_client_against(OWNER, &[], &allowed, &installed).is_err(),
-            "a non-owner requires an explicit allowed_windows_users entry"
+            authorize_client_against(OWNER, &["PC\\OtherName".into()], &allowed, &installed)
+                .is_err()
         );
         allowed.is_admin = false;
         assert!(
@@ -5220,7 +5228,7 @@ mod tests {
     }
 
     #[test]
-    fn service_uac_approval_grants_management_and_issues_remote_token() {
+    fn service_uac_approval_and_windows_password_authentication() {
         let temp = TempDir::new("uac-flow");
         let store = Store::new(&temp.0);
         let mut core = ServiceCore::new(OWNER.to_string(), store.clone()).unwrap();
@@ -5235,13 +5243,6 @@ mod tests {
         let set_users = Request::new(1, "set_allowed_users", json!({"users": ["PC\\OtherAdmin"]}));
         assert_eq!(
             core.handle_request(1, &set_users, now).error.unwrap().code,
-            ErrorCode::AuthRequired
-        );
-        assert_eq!(
-            core.handle_request(1, &Request::new(2, "remote_token", json!({})), now)
-                .error
-                .unwrap()
-                .code,
             ErrorCode::AuthRequired
         );
 
@@ -5313,22 +5314,27 @@ mod tests {
             ErrorCode::AuthRequired
         );
 
-        // The remote access token is available only to a granted connection.
-        let token_response =
-            core.handle_request(1, &Request::new(8, "remote_token", json!({})), now + 9);
-        assert!(token_response.ok, "{:?}", token_response.error);
-        let token = token_response.result.unwrap()["token"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert_eq!(token.len(), 64);
-        assert_eq!(token, store.load_config().unwrap().remote_access_token);
-        assert_eq!(
-            core.handle_request(1, &Request::new(9, "remote_token", json!({})), expires + 1)
-                .error
-                .unwrap()
-                .code,
-            ErrorCode::AuthRequired
+        // Remote/API authentication validates Windows credentials live and observes changes.
+        core.use_test_credentials(&[
+            ("PC\\OtherAdmin", "other password", true),
+            ("Guest", "guest password", false),
+        ]);
+        assert!(
+            core.verify_windows_credentials("PC\\OtherAdmin", "other password")
+                .is_ok()
+        );
+        assert!(
+            core.verify_windows_credentials("Guest", "guest password")
+                .is_err()
+        );
+        core.use_test_credentials(&[("PC\\OtherAdmin", "new windows password", true)]);
+        assert!(
+            core.verify_windows_credentials("PC\\OtherAdmin", "other password")
+                .is_err()
+        );
+        assert!(
+            core.verify_windows_credentials("PC\\OtherAdmin", "new windows password")
+                .is_ok()
         );
 
         // Invalid allowed-user names are rejected without changing the list.

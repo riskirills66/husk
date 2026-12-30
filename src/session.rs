@@ -865,6 +865,7 @@ struct DesktopEntry {
     profile_id: Option<String>,
     profile_name: String,
     hotkey_thread: Option<HotkeyThread>,
+    remote: Option<RemoteWorker>,
 }
 
 #[cfg(windows)]
@@ -891,6 +892,530 @@ impl HotkeyThread {
             let _ = handle.join();
         }
     }
+}
+
+#[cfg(windows)]
+struct RemoteFrameData {
+    data: Vec<u8>,
+    width: u32,
+    height: u32,
+    changed: bool,
+}
+
+#[cfg(windows)]
+enum RemoteCommand {
+    Frame(std::sync::mpsc::Sender<Result<RemoteFrameData, String>>),
+    Input(Value, std::sync::mpsc::Sender<Result<(), String>>),
+    Clipboard(std::sync::mpsc::Sender<Result<String, String>>),
+    Stop,
+}
+
+#[cfg(windows)]
+struct RemoteWorker {
+    tx: std::sync::mpsc::Sender<RemoteCommand>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl RemoteWorker {
+    fn stop(mut self) {
+        let _ = self.tx.send(RemoteCommand::Stop);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn spawn_remote_worker(
+    desktop: windows_sys::Win32::System::StationsAndDesktops::HDESK,
+    desktop_name: &str,
+) -> Result<RemoteWorker, String> {
+    let (tx, rx) = std::sync::mpsc::channel::<RemoteCommand>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let desktop_raw = desktop as usize;
+    let expected_desktop = desktop_name.to_string();
+    let handle = thread::spawn(move || {
+        use windows_sys::Win32::System::StationsAndDesktops::SetThreadDesktop;
+        // SAFETY: fresh thread with no user/gdi objects; desktop handle remains open while
+        // DesktopEntry owns it.
+        if unsafe { SetThreadDesktop(desktop_raw as _) } == 0 {
+            let error = std::io::Error::last_os_error();
+            let _ = ready_tx.send(Err(format!(
+                "cannot attach remote display thread to sandbox desktop: {error}"
+            )));
+            return;
+        }
+        if ready_tx.send(Ok(())).is_err() {
+            return;
+        }
+        let mut last_hash = 0u64;
+        let mut last_width = 0u32;
+        let mut last_height = 0u32;
+        let mut previous_frame: Option<Vec<u8>> = None;
+        while let Ok(command) = rx.recv() {
+            match command {
+                RemoteCommand::Frame(reply) => {
+                    let result = ensure_active_remote_desktop(&expected_desktop)
+                        .and_then(|()| capture_remote_screen())
+                        .and_then(|(width, height, pixels)| {
+                            let hash = crate::remote::frame_hash(&pixels);
+                            if hash == last_hash && width == last_width && height == last_height {
+                                return Ok(RemoteFrameData {
+                                    data: Vec::new(),
+                                    width,
+                                    height,
+                                    changed: false,
+                                });
+                            }
+                            let (data, changed) = crate::remote::encode_framebuffer_update(
+                                previous_frame.as_deref(),
+                                width,
+                                height,
+                                &pixels,
+                            )?;
+                            if changed {
+                                previous_frame = Some(pixels);
+                                last_hash = hash;
+                                last_width = width;
+                                last_height = height;
+                            }
+                            Ok(RemoteFrameData {
+                                data,
+                                width,
+                                height,
+                                changed,
+                            })
+                        });
+                    let _ = reply.send(result);
+                }
+                RemoteCommand::Input(event, reply) => {
+                    let result = ensure_active_remote_desktop(&expected_desktop)
+                        .and_then(|()| inject_remote_event(&event));
+                    let _ = reply.send(result);
+                }
+                RemoteCommand::Clipboard(reply) => {
+                    let result = ensure_active_remote_desktop(&expected_desktop)
+                        .and_then(|()| read_remote_clipboard());
+                    let _ = reply.send(result);
+                }
+                RemoteCommand::Stop => break,
+            }
+        }
+    });
+    match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(Ok(())) => Ok(RemoteWorker {
+            tx,
+            handle: Some(handle),
+        }),
+        Ok(Err(error)) => {
+            let _ = handle.join();
+            Err(error)
+        }
+        Err(_) => Err("remote display worker did not start".into()),
+    }
+}
+
+#[cfg(windows)]
+fn ensure_active_remote_desktop(expected_name: &str) -> Result<(), String> {
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CloseDesktop, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
+    };
+    // SAFETY: null flags/inherit and a valid access mask open the active input desktop.
+    let handle = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
+    if handle.is_null() {
+        return Err(format!(
+            "cannot open the active desktop: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut needed = 0u32;
+    // SAFETY: sizing query with a null buffer is documented.
+    unsafe {
+        GetUserObjectInformationW(handle, UOI_NAME, std::ptr::null_mut(), 0, &mut needed);
+    }
+    let mut buffer = vec![0u16; ((needed as usize) / 2).max(2)];
+    // SAFETY: buffer is writable for needed bytes and handle is an open desktop handle.
+    let ok = unsafe {
+        GetUserObjectInformationW(
+            handle,
+            UOI_NAME,
+            buffer.as_mut_ptr() as *mut core::ffi::c_void,
+            (buffer.len() * 2) as u32,
+            &mut needed,
+        )
+    };
+    // SAFETY: handle was opened by OpenInputDesktop.
+    unsafe {
+        CloseDesktop(handle);
+    }
+    if ok == 0 {
+        return Err(format!(
+            "cannot identify the active desktop: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let length = buffer
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(buffer.len());
+    let actual = String::from_utf16_lossy(&buffer[..length]);
+    if actual.eq_ignore_ascii_case(expected_name) {
+        Ok(())
+    } else {
+        Err("sandbox desktop is not the active desktop".into())
+    }
+}
+
+#[cfg(windows)]
+fn capture_remote_screen() -> Result<(u32, u32, Vec<u8>), String> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+        CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC,
+        SRCCOPY, SelectObject,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    if width <= 0 || height <= 0 {
+        return Err("sandbox desktop has no active display size".into());
+    }
+    let screen_dc = unsafe { GetDC(std::ptr::null_mut()) };
+    if screen_dc.is_null() {
+        return Err("cannot open the sandbox desktop device context".into());
+    }
+    let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+    if mem_dc.is_null() {
+        unsafe {
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+        }
+        return Err("cannot create a remote capture memory DC".into());
+    }
+    let bitmap = unsafe { CreateCompatibleBitmap(screen_dc, width, height) };
+    if bitmap.is_null() {
+        unsafe {
+            DeleteDC(mem_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+        }
+        return Err("cannot create a remote capture bitmap".into());
+    }
+    let previous = unsafe { SelectObject(mem_dc, bitmap as _) };
+    let mut result = Err("cannot capture the sandbox desktop".to_string());
+    let copied = unsafe {
+        BitBlt(
+            mem_dc,
+            0,
+            0,
+            width,
+            height,
+            screen_dc,
+            0,
+            0,
+            SRCCOPY | CAPTUREBLT,
+        )
+    };
+    if copied != 0 {
+        let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        let scanlines = unsafe {
+            GetDIBits(
+                mem_dc,
+                bitmap,
+                0,
+                height as u32,
+                pixels.as_mut_ptr() as *mut core::ffi::c_void,
+                &mut info,
+                DIB_RGB_COLORS,
+            )
+        };
+        if scanlines != 0 {
+            result = Ok((width as u32, height as u32, pixels));
+        }
+    }
+    unsafe {
+        if !previous.is_null() {
+            SelectObject(mem_dc, previous);
+        }
+        DeleteObject(bitmap as _);
+        DeleteDC(mem_dc);
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn remote_mouse_input(
+    dx: i32,
+    dy: i32,
+    data: u32,
+    flags: u32,
+) -> windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
+    };
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+#[cfg(windows)]
+fn remote_key_input(
+    vk: u16,
+    down: bool,
+    extended: bool,
+) -> windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    };
+    let mut flags = 0u32;
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+#[cfg(windows)]
+fn remote_unicode_input(
+    unit: u16,
+    down: bool,
+) -> windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    };
+    let mut flags = KEYEVENTF_UNICODE;
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: 0,
+                wScan: unit,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+#[cfg(windows)]
+fn send_remote_inputs(
+    inputs: &[windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT],
+) -> Result<(), String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::SendInput;
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: inputs points to a valid array of INPUT structures.
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT>() as i32,
+        )
+    };
+    if sent != inputs.len() as u32 {
+        return Err(format!(
+            "cannot inject sandbox input: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn remote_text_input(text: &str) -> Result<(), String> {
+    if text.len() > 64 * 1024 {
+        return Err("remote clipboard text is too large".into());
+    }
+    for character in text.chars() {
+        let mut encoded = [0u16; 2];
+        for unit in character.encode_utf16(&mut encoded) {
+            let inputs = [
+                remote_unicode_input(*unit, true),
+                remote_unicode_input(*unit, false),
+            ];
+            send_remote_inputs(&inputs)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn inject_remote_event(event: &Value) -> Result<(), String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+        MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+        MOUSEEVENTF_WHEEL,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    if let Some(events) = event.as_array() {
+        for item in events {
+            inject_remote_event(item)?;
+        }
+        return Ok(());
+    }
+    let kind = event
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "remote input event type is required".to_string())?;
+    match kind {
+        "mousemove" => {
+            let x = remote_coord(event, "x")?;
+            let y = remote_coord(event, "y")?;
+            let width = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1);
+            let height = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1);
+            let dx = (x * 65535.0).round() as i32;
+            let dy = (y * 65535.0).round() as i32;
+            let _ = (width, height);
+            send_remote_inputs(&[remote_mouse_input(
+                dx,
+                dy,
+                0,
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+            )])
+        }
+        "mousedown" | "mouseup" => {
+            let button = event
+                .get("button")
+                .and_then(Value::as_str)
+                .unwrap_or("left");
+            let down = kind == "mousedown";
+            let flag = match (button, down) {
+                ("left", true) => MOUSEEVENTF_LEFTDOWN,
+                ("left", false) => MOUSEEVENTF_LEFTUP,
+                ("middle", true) => MOUSEEVENTF_MIDDLEDOWN,
+                ("middle", false) => MOUSEEVENTF_MIDDLEUP,
+                ("right", true) => MOUSEEVENTF_RIGHTDOWN,
+                ("right", false) => MOUSEEVENTF_RIGHTUP,
+                _ => return Err("unsupported remote mouse button".into()),
+            };
+            send_remote_inputs(&[remote_mouse_input(0, 0, 0, flag)])
+        }
+        "wheel" => {
+            let delta = event
+                .get("delta")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                .clamp(-2400.0, 2400.0)
+                .round() as i32;
+            send_remote_inputs(&[remote_mouse_input(0, 0, delta as u32, MOUSEEVENTF_WHEEL)])
+        }
+        "key" => {
+            let vk = event
+                .get("vk")
+                .and_then(Value::as_u64)
+                .and_then(|value| u16::try_from(value).ok())
+                .filter(|value| (1..=254).contains(value))
+                .ok_or_else(|| "remote key event has an invalid virtual key".to_string())?;
+            let down = event.get("down").and_then(Value::as_bool).unwrap_or(true);
+            let extended = event
+                .get("extended")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            send_remote_inputs(&[remote_key_input(vk, down, extended)])
+        }
+        "text" => {
+            let text = event
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "remote text event has no text".to_string())?;
+            remote_text_input(text)
+        }
+        other => Err(format!("unsupported remote input event: {other}")),
+    }
+}
+
+#[cfg(windows)]
+fn remote_coord(event: &Value, key: &str) -> Result<f64, String> {
+    event
+        .get(key)
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(0.0, 1.0))
+        .ok_or_else(|| format!("remote input event is missing {key}"))
+}
+
+#[cfg(windows)]
+fn read_remote_clipboard() -> Result<String, String> {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT_FORMAT: u32 = 13;
+    // SAFETY: null owner opens the session clipboard without changing its owner window.
+    if unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
+        return Err(format!(
+            "cannot open the sandbox clipboard: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let data = unsafe { GetClipboardData(CF_UNICODETEXT_FORMAT) };
+    if data.is_null() {
+        unsafe {
+            CloseClipboard();
+        }
+        return Ok(String::new());
+    }
+    let pointer = unsafe { GlobalLock(data as _) } as *const u16;
+    if pointer.is_null() {
+        unsafe {
+            CloseClipboard();
+        }
+        return Err("cannot lock the sandbox clipboard text".into());
+    }
+    let mut units = Vec::new();
+    unsafe {
+        for index in 0..(1024 * 1024) {
+            let unit = *pointer.add(index);
+            if unit == 0 {
+                break;
+            }
+            units.push(unit);
+        }
+        GlobalUnlock(data as _);
+        CloseClipboard();
+    }
+    Ok(String::from_utf16_lossy(&units))
 }
 
 #[cfg(windows)]
@@ -1019,6 +1544,11 @@ impl SessionRuntime {
                 Err(message) => Response::error(request.id, ErrorCode::SessionUnavailable, message),
             },
             "destroy_desktop" => self.destroy_desktop(request),
+            "remote_begin" => self.remote_begin(request),
+            "remote_frame" => self.remote_frame(request),
+            "remote_input" => self.remote_input(request),
+            "remote_clipboard" => self.remote_clipboard(request),
+            "remote_end" => self.remote_end(request),
             "idle_snapshot" => self.idle_snapshot(request),
             "shutdown" => {
                 self.shutdown = true;
@@ -1100,6 +1630,9 @@ impl SessionRuntime {
                     return Response::error(request.id, ErrorCode::PolicyFailed, message);
                 }
                 if let Some(mut previous) = self.desktops.remove(&name) {
+                    if let Some(remote) = previous.remote.take() {
+                        remote.stop();
+                    }
                     if let Some(hotkey) = previous.hotkey_thread.take() {
                         hotkey.stop();
                     }
@@ -1128,6 +1661,7 @@ impl SessionRuntime {
                             .unwrap_or("Sandbox")
                             .to_string(),
                         hotkey_thread: None,
+                        remote: None,
                     },
                 );
                 Response::ok(request.id, json!({"ok": true}))
@@ -1236,6 +1770,9 @@ impl SessionRuntime {
         let Some(mut entry) = self.desktops.remove(&name) else {
             return Response::ok(request.id, json!({"ok": true}));
         };
+        if let Some(remote) = entry.remote.take() {
+            remote.stop();
+        }
         if let Some(hotkey) = entry.hotkey_thread.take() {
             hotkey.stop();
         }
@@ -1247,6 +1784,177 @@ impl SessionRuntime {
             self.release_window_station_access(&entry.package_sid, &entry.logon_sid)
         {
             return Response::error(request.id, ErrorCode::PolicyFailed, message);
+        }
+        Response::ok(request.id, json!({"ok": true}))
+    }
+
+    fn remote_begin(&mut self, request: &Request) -> Response {
+        let Some(raw_name) = request.params.get("desktop_name").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "desktop_name is required");
+        };
+        let Some(name) = normalize_desktop_name(raw_name) else {
+            return Response::error(request.id, ErrorCode::Invalid, "invalid desktop name");
+        };
+        let Some(entry) = self.desktops.get_mut(&name) else {
+            return Response::error(
+                request.id,
+                ErrorCode::NotFound,
+                "sandbox desktop is unavailable",
+            );
+        };
+        if let Some(previous) = entry.remote.take() {
+            previous.stop();
+        }
+        match spawn_remote_worker(entry.handle, &name) {
+            Ok(worker) => {
+                entry.remote = Some(worker);
+                Response::ok(request.id, json!({"ok": true}))
+            }
+            Err(message) => Response::error(request.id, ErrorCode::PolicyFailed, message),
+        }
+    }
+
+    fn remote_frame(&mut self, request: &Request) -> Response {
+        let Some(raw_name) = request.params.get("desktop_name").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "desktop_name is required");
+        };
+        let Some(name) = normalize_desktop_name(raw_name) else {
+            return Response::error(request.id, ErrorCode::Invalid, "invalid desktop name");
+        };
+        let Some(worker) = self
+            .desktops
+            .get(&name)
+            .and_then(|entry| entry.remote.as_ref())
+        else {
+            return Response::error(
+                request.id,
+                ErrorCode::SessionUnavailable,
+                "remote display is not active for this sandbox",
+            );
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        if worker.tx.send(RemoteCommand::Frame(reply_tx)).is_err() {
+            return Response::error(
+                request.id,
+                ErrorCode::SessionUnavailable,
+                "remote display worker stopped",
+            );
+        }
+        match reply_rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(Ok(frame)) => {
+                let mut payload = json!({
+                    "changed": frame.changed,
+                    "width": frame.width,
+                    "height": frame.height,
+                });
+                if frame.changed {
+                    use base64::Engine as _;
+                    payload["data"] =
+                        json!(base64::engine::general_purpose::STANDARD.encode(frame.data));
+                }
+                Response::ok(request.id, payload)
+            }
+            Ok(Err(message)) => Response::error(request.id, ErrorCode::Internal, message),
+            Err(_) => Response::error(
+                request.id,
+                ErrorCode::SessionUnavailable,
+                "remote display capture timed out",
+            ),
+        }
+    }
+
+    fn remote_input(&mut self, request: &Request) -> Response {
+        let Some(raw_name) = request.params.get("desktop_name").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "desktop_name is required");
+        };
+        let Some(name) = normalize_desktop_name(raw_name) else {
+            return Response::error(request.id, ErrorCode::Invalid, "invalid desktop name");
+        };
+        let Some(event) = request.params.get("event").cloned() else {
+            return Response::error(request.id, ErrorCode::Invalid, "event is required");
+        };
+        let Some(worker) = self
+            .desktops
+            .get(&name)
+            .and_then(|entry| entry.remote.as_ref())
+        else {
+            return Response::error(
+                request.id,
+                ErrorCode::SessionUnavailable,
+                "remote display is not active for this sandbox",
+            );
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        if worker
+            .tx
+            .send(RemoteCommand::Input(event, reply_tx))
+            .is_err()
+        {
+            return Response::error(
+                request.id,
+                ErrorCode::SessionUnavailable,
+                "remote display worker stopped",
+            );
+        }
+        match reply_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(Ok(())) => Response::ok(request.id, json!({"ok": true})),
+            Ok(Err(message)) => Response::error(request.id, ErrorCode::PolicyFailed, message),
+            Err(_) => Response::error(
+                request.id,
+                ErrorCode::SessionUnavailable,
+                "remote input timed out",
+            ),
+        }
+    }
+
+    fn remote_clipboard(&mut self, request: &Request) -> Response {
+        let Some(raw_name) = request.params.get("desktop_name").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "desktop_name is required");
+        };
+        let Some(name) = normalize_desktop_name(raw_name) else {
+            return Response::error(request.id, ErrorCode::Invalid, "invalid desktop name");
+        };
+        let Some(worker) = self
+            .desktops
+            .get(&name)
+            .and_then(|entry| entry.remote.as_ref())
+        else {
+            return Response::error(
+                request.id,
+                ErrorCode::SessionUnavailable,
+                "remote display is not active for this sandbox",
+            );
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        if worker.tx.send(RemoteCommand::Clipboard(reply_tx)).is_err() {
+            return Response::error(
+                request.id,
+                ErrorCode::SessionUnavailable,
+                "remote display worker stopped",
+            );
+        }
+        match reply_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(Ok(text)) => Response::ok(request.id, json!({"text": text})),
+            Ok(Err(message)) => Response::error(request.id, ErrorCode::PolicyFailed, message),
+            Err(_) => Response::error(
+                request.id,
+                ErrorCode::SessionUnavailable,
+                "remote clipboard timed out",
+            ),
+        }
+    }
+
+    fn remote_end(&mut self, request: &Request) -> Response {
+        let Some(raw_name) = request.params.get("desktop_name").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "desktop_name is required");
+        };
+        let Some(name) = normalize_desktop_name(raw_name) else {
+            return Response::error(request.id, ErrorCode::Invalid, "invalid desktop name");
+        };
+        if let Some(entry) = self.desktops.get_mut(&name)
+            && let Some(worker) = entry.remote.take()
+        {
+            worker.stop();
         }
         Response::ok(request.id, json!({"ok": true}))
     }
@@ -1279,6 +1987,9 @@ impl SessionRuntime {
             broker.stop();
         }
         for (_, mut entry) in self.desktops.drain() {
+            if let Some(remote) = entry.remote.take() {
+                remote.stop();
+            }
             if let Some(hotkey) = entry.hotkey_thread.take() {
                 hotkey.stop();
             }
@@ -3524,5 +4235,12 @@ mod tests {
         assert_eq!(target.dedicated_sid.as_deref(), Some("S-1-5-21-77"));
         assert!(target.virtual_hive.is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_input_rejects_invalid_events() {
+        assert!(inject_remote_event(&json!({"type": "unknown"})).is_err());
+        assert!(inject_remote_event(&json!({"type": "key", "vk": 0, "down": true})).is_err());
+        assert!(inject_remote_event(&json!({"type": "mousemove", "x": "bad", "y": 0})).is_err());
     }
 }

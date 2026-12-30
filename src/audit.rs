@@ -33,6 +33,7 @@ pub enum AuditEventKind {
     Backup,
     Restore,
     VfsBrowser,
+    Remote,
     Cleanup,
     Lock,
     Unlock,

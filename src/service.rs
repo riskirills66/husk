@@ -761,6 +761,22 @@ impl SessionConn {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct RemoteSession {
+    pub profile_id: String,
+    pub session_id: u32,
+    pub desktop_name: String,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteFrame {
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub changed: bool,
+}
+
 /// Shared in-memory service state.
 pub struct ServiceCore {
     pub owner_sid: String,
@@ -776,6 +792,7 @@ pub struct ServiceCore {
     pub session_hosts: HashMap<u32, Arc<SessionConn>>,
     pub connections: HashMap<u64, ClientIdentity>,
     pub applock: HashMap<String, applock::AppLockMachine>,
+    pub remote_sessions: HashMap<String, RemoteSession>,
     session_nonces: HashMap<u32, String>,
     ui_senders: HashMap<u64, mpsc::Sender<UiOutgoing>>,
     event_version: u64,
@@ -835,6 +852,7 @@ impl ServiceCore {
             session_hosts: HashMap::new(),
             connections: HashMap::new(),
             applock: HashMap::new(),
+            remote_sessions: HashMap::new(),
             session_nonces: HashMap::new(),
             ui_senders: HashMap::new(),
             event_version: 0,
@@ -918,6 +936,7 @@ impl ServiceCore {
             "vfs_delete" => self.handle_vfs_delete(connection_id, request, now_ms),
             "backup_sandbox" => self.handle_backup_sandbox(connection_id, request, now_ms),
             "restore_sandbox" => self.handle_restore_sandbox(connection_id, request, now_ms),
+            "remote_start" => self.handle_remote_start(connection_id, request, now_ms),
             "reset_sandbox" => {
                 self.handle_cleanup(connection_id, request, now_ms, CleanupMode::Reset)
             }
@@ -2761,6 +2780,260 @@ impl ServiceCore {
                 "target": target.to_string_lossy(),
             }),
         )
+    }
+
+    fn handle_remote_start(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let Some(profile) = self.config.find_profile(profile_id).cloned() else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
+        };
+        if !profile.is_isolated() {
+            return Response::error(
+                request.id,
+                ErrorCode::PolicyFailed,
+                "remote display is only available for isolated profiles",
+            );
+        }
+        let Some(session_id) = self.client_session(connection_id) else {
+            return Response::error(
+                request.id,
+                ErrorCode::SessionUnavailable,
+                "remote display requires an authenticated interactive session",
+            );
+        };
+        let Some(index) = self.instances.iter().position(|instance| {
+            instance.record.profile_id == profile_id
+                && instance.record.state == InstanceState::Running
+        }) else {
+            return Response::error(
+                request.id,
+                ErrorCode::Conflict,
+                "launch and unlock the sandbox before opening remote display",
+            );
+        };
+        if let Err(error) = self.require_instance_session(connection_id, &self.instances[index]) {
+            return Self::error_response(request.id, error);
+        }
+        let desktop_name = self.instances[index].record.desktop_name.clone();
+        self.stop_remote_sessions();
+        if let Err(error) =
+            self.send_session_command(session_id, "switch_desktop", json!({"name": desktop_name}))
+        {
+            return Self::error_response(request.id, error);
+        }
+        if let Err(error) = self.send_session_command(
+            session_id,
+            "remote_begin",
+            json!({"desktop_name": desktop_name}),
+        ) {
+            let _ = self.send_session_command(session_id, "switch_default", json!({}));
+            return Self::error_response(request.id, error);
+        }
+        let token = match crate::session::generate_nonce() {
+            Ok(token) => token,
+            Err(message) => {
+                let _ = self.send_session_command(session_id, "switch_default", json!({}));
+                return Response::error(request.id, ErrorCode::Internal, message);
+            }
+        };
+        self.remote_sessions.insert(
+            token.clone(),
+            RemoteSession {
+                profile_id: profile_id.to_string(),
+                session_id,
+                desktop_name: desktop_name.clone(),
+                expires_at: now_ms.saturating_add(crate::remote::REMOTE_TOKEN_TTL_MS),
+            },
+        );
+        let event = AuditEvent::new(AuditEventKind::Remote, self.owner_sid.clone(), "ok")
+            .profile(profile_id)
+            .session(session_id)
+            .detail("started per-container web remote display");
+        if let Err(error) = self.record_audit(event) {
+            return Self::error_response(request.id, error);
+        }
+        Response::ok(
+            request.id,
+            json!({
+                "token": token,
+                "profile_id": profile_id,
+                "desktop": desktop_name,
+                "frame_interval_ms": crate::remote::REMOTE_FRAME_INTERVAL_MS,
+            }),
+        )
+    }
+
+    fn stop_remote_sessions(&mut self) {
+        let sessions: Vec<RemoteSession> = self
+            .remote_sessions
+            .drain()
+            .map(|(_, value)| value)
+            .collect();
+        for session in sessions {
+            let _ = self.send_session_command(
+                session.session_id,
+                "remote_end",
+                json!({"desktop_name": session.desktop_name}),
+            );
+        }
+    }
+
+    fn validate_remote_session(
+        &mut self,
+        profile_id: &str,
+        token: &str,
+    ) -> Result<RemoteSession, ServiceError> {
+        let now = now_ms();
+        let expired: Vec<RemoteSession> = self
+            .remote_sessions
+            .iter()
+            .filter(|(_, session)| session.expires_at <= now)
+            .map(|(_, session)| session.clone())
+            .collect();
+        self.remote_sessions
+            .retain(|_, session| session.expires_at > now);
+        for session in expired {
+            let _ = self.send_session_command(
+                session.session_id,
+                "remote_end",
+                json!({"desktop_name": session.desktop_name}),
+            );
+        }
+        let session = self
+            .remote_sessions
+            .get(token)
+            .filter(|session| session.profile_id == profile_id)
+            .cloned()
+            .ok_or_else(|| {
+                ServiceError::new(
+                    ErrorCode::AuthRequired,
+                    "remote display token is invalid or expired",
+                )
+            })?;
+        let running = self.instances.iter().any(|instance| {
+            instance.record.profile_id == profile_id
+                && instance.record.session_id == session.session_id
+                && instance.record.desktop_name == session.desktop_name
+                && instance.record.state == InstanceState::Running
+        });
+        if !running {
+            return Err(ServiceError::new(
+                ErrorCode::Conflict,
+                "sandbox is no longer running or is locked",
+            ));
+        }
+        Ok(session)
+    }
+
+    pub fn remote_validate_request(
+        &mut self,
+        profile_id: &str,
+        token: &str,
+    ) -> Result<RemoteSession, ServiceError> {
+        self.validate_remote_session(profile_id, token)
+    }
+
+    pub fn remote_frame_request(
+        &mut self,
+        profile_id: &str,
+        token: &str,
+    ) -> Result<RemoteFrame, ServiceError> {
+        let session = self.validate_remote_session(profile_id, token)?;
+        let value = self.send_session_command(
+            session.session_id,
+            "remote_frame",
+            json!({"desktop_name": session.desktop_name}),
+        )?;
+        let changed = value
+            .get("changed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let data = if changed {
+            let encoded = value
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ServiceError::internal("remote frame response is missing data"))?;
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|_| ServiceError::internal("remote frame is not valid base64"))?
+        } else {
+            Vec::new()
+        };
+        let width = value
+            .get("width")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(0);
+        let height = value
+            .get("height")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(0);
+        Ok(RemoteFrame {
+            data,
+            width,
+            height,
+            changed,
+        })
+    }
+
+    pub fn remote_input_request(
+        &mut self,
+        profile_id: &str,
+        token: &str,
+        event: Value,
+    ) -> Result<(), ServiceError> {
+        let session = self.validate_remote_session(profile_id, token)?;
+        self.send_session_command(
+            session.session_id,
+            "remote_input",
+            json!({"desktop_name": session.desktop_name, "event": event}),
+        )?;
+        Ok(())
+    }
+
+    pub fn remote_clipboard_request(
+        &mut self,
+        profile_id: &str,
+        token: &str,
+    ) -> Result<String, ServiceError> {
+        let session = self.validate_remote_session(profile_id, token)?;
+        let value = self.send_session_command(
+            session.session_id,
+            "remote_clipboard",
+            json!({"desktop_name": session.desktop_name}),
+        )?;
+        Ok(value
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string())
+    }
+
+    pub fn remote_end_request(
+        &mut self,
+        profile_id: &str,
+        token: &str,
+    ) -> Result<(), ServiceError> {
+        let session = self.validate_remote_session(profile_id, token)?;
+        self.remote_sessions.remove(token);
+        let _ = self.send_session_command(
+            session.session_id,
+            "remote_end",
+            json!({"desktop_name": session.desktop_name}),
+        );
+        Ok(())
     }
 
     fn handle_vfs_list(&mut self, connection_id: u64, request: &Request, now_ms: u64) -> Response {

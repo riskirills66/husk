@@ -178,8 +178,22 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
   assets load from unpkg when online). `/health` and the docs routes are unauthenticated; `/api/*`
   requires the sandbox administrator password as `Authorization: Bearer <password>` and shares the
   management rate limiter. `/api/rpc` accepts `{"method":..., "params":...}` for management methods.
-  The listener binds loopback only and intentionally does not expose remote desktop video,
-  keyboard/mouse input, or clipboard control.
+  `config.json` has `"api_bind": "127.0.0.1:8765"` by default. Set it to a specific LAN IP or
+  `0.0.0.0:8765` only on a trusted network/VPN or behind a TLS reverse proxy, because HTTP carries
+  the admin password/token. Restart `huskd` after changing `api_bind`.
+- **Per-container web remote viewer:** open
+  `http://127.0.0.1:8765/remote/<application-id>` (or `http://<lan-ip>:8765/remote/<application-id>`
+  after setting `api_bind`). Enter the sandbox administrator password; the page opens a WebSocket
+  stream (`/api/applications/<id>/remote/ws?token=...`) carrying RFB-style binary framebuffer
+  updates with lossless zlib-compressed RGB pixels (64x64 changed tiles, or a full frame initially
+  or when most tiles change) and sends mouse, keyboard, wheel, Unicode text, and clipboard text
+  back to that container over the same socket. The application must be running
+  and unlocked. Starting a remote session switches the local interactive desktop to that container
+  (WinSta0 has one active desktop), so use it from another device or expect the host display to
+  show the container; only one container can be remoted at a time. The viewer stops and reports an
+  error if the container desktop stops being active. Clipboard support is text-only and uses the
+  session clipboard; clipboard text from the container can be loaded into the browser text box,
+  and text from the browser can be sent to the container. No host/default desktop endpoint exists.
 
 ## Explorer++ VFS browser
 

@@ -314,7 +314,7 @@ pub fn vfs_delete(root: &Path, requested: &str) -> Result<(), SandboxError> {
     Ok(())
 }
 
-/// Keeps worst-case JSON-escaped content (six bytes per byte) below the 1 MiB IPC frame cap.
+/// Keeps worst-case JSON-escaped content comfortably below the IPC frame cap.
 pub const VFS_EDIT_MAX_BYTES: usize = 128 * 1024;
 
 fn vfs_text_file_path(root: &Path, requested: &str) -> Result<PathBuf, SandboxError> {

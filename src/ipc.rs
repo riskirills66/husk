@@ -5,8 +5,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-/// 4-byte little-endian length prefix followed by UTF-8 JSON.
-pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// 4-byte little-endian length prefix followed by UTF-8 JSON. Remote framebuffer updates need
+/// room for a full-screen lossless initial frame encoded as base64.
+pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 pub const EVENT_PROFILE_CHANGED: &str = "profile_changed";
 pub const EVENT_INSTANCE_CHANGED: &str = "instance_changed";

@@ -1,8 +1,10 @@
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use sha1::{Digest, Sha1};
 
 use serde_json::{Value, json};
 
@@ -178,15 +180,15 @@ fn write_response(stream: &mut TcpStream, response: &HttpResponse) -> io::Result
     stream.flush()
 }
 
-fn openapi_spec() -> Value {
+fn openapi_spec(bind_addr: &str) -> Value {
     json!({
         "openapi": "3.0.3",
         "info": {
             "title": "Husk Sandbox API",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Loopback-only management API for the Husk Windows sandbox launcher. Authenticate with the sandbox administrator password as an HTTP Bearer token. The service binds only to 127.0.0.1 and never exposes remote desktop capture or input injection."
+            "description": "Management API for the Husk Windows sandbox launcher. It defaults to loopback (127.0.0.1:8765); set config api_bind to expose it to another device. Authenticate with the sandbox administrator password as an HTTP Bearer token. Remote display streams only the selected isolated sandbox desktop over WebSocket as lossless zlib-compressed RGB framebuffer updates; it never captures or controls the host desktop."
         },
-        "servers": [{"url": format!("http://{API_BIND_ADDR}")}],
+        "servers": [{"url": format!("http://{bind_addr}")}],
         "components": {
             "securitySchemes": {
                 "bearerPassword": {"type": "http", "scheme": "bearer"}
@@ -264,6 +266,43 @@ fn openapi_spec() -> Value {
                     "responses": {"200": {"description": "Restore result"}}
                 }
             },
+            "/remote/{id}": {
+                "get": {
+                    "summary": "Per-container web remote desktop page",
+                    "description": "Prompts for the administrator password and streams only the selected isolated container's desktop.",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "Remote viewer HTML"}}
+                }
+            },
+            "/api/applications/{id}/remote/start": {
+                "post": {
+                    "summary": "Start a per-container remote display session",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "Remote display token"}, "401": {"description": "Missing or invalid administrator password"}}
+                }
+            },
+            "/api/applications/{id}/remote/ws": {
+                "get": {
+                    "summary": "WebSocket RFB-style desktop stream",
+                    "description": "Upgrade with ?token=<remote-token>. Server sends binary FramebufferUpdate messages: 4-byte update header, then rectangles x,y,width,height, custom encoding HUZ1, payload length, and zlib-compressed RGB24 pixels (changed 64x64 tiles). Client sends text JSON batches of mouse/keyboard/wheel/text events on the same socket.",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}, {"name": "token", "in": "query", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"101": {"description": "Switching Protocols"}, "401": {"description": "Missing or invalid remote token"}}
+                }
+            },
+            "/api/applications/{id}/remote/clipboard": {
+                "get": {
+                    "summary": "Read the selected container's clipboard text",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "Clipboard text"}, "401": {"description": "Missing or invalid remote token"}}
+                }
+            },
+            "/api/applications/{id}/remote/end": {
+                "post": {
+                    "summary": "End a per-container remote display session",
+                    "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "Remote session ended"}, "401": {"description": "Missing or invalid remote token"}}
+                }
+            },
             "/api/rpc": {
                 "post": {
                     "summary": "Invoke any management RPC method",
@@ -273,6 +312,576 @@ fn openapi_spec() -> Value {
             }
         }
     })
+}
+
+fn remote_html(profile_id: &str) -> String {
+    let id_json = serde_json::to_string(profile_id)
+        .unwrap_or_else(|_| "\"\"".into())
+        .replace('<', "\\u003c");
+    let template = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Husk Remote</title>
+<style>
+body{margin:0;background:#111;color:#eee;font:14px system-ui,sans-serif}
+header{display:flex;gap:8px;align-items:center;padding:8px;background:#1f2328;flex-wrap:wrap}
+header input,header button,textarea{background:#2d333b;color:#eee;border:1px solid #555;border-radius:4px;padding:6px}
+header input{width:180px}
+#wrap{padding:8px;overflow:auto}
+canvas{display:block;max-width:100%;background:#000;outline:none;cursor:crosshair;border:1px solid #444}
+#clipboard{box-sizing:border-box;height:64px;margin:8px;width:calc(100% - 16px)}
+#status{opacity:.8}
+</style>
+</head>
+<body>
+<header>
+<strong>Husk remote: <span id="profile"></span></strong>
+<input id="password" type="password" placeholder="Admin password" autocomplete="off">
+<button id="connect">Connect</button>
+<button id="disconnect" disabled>Disconnect</button>
+<button id="sendtext">Send clipboard text</button>
+<button id="getclip">Get container clipboard</button>
+<span id="status">Disconnected</span>
+</header>
+<div id="wrap"><canvas id="screen" tabindex="0" width="960" height="540"></canvas></div>
+<textarea id="clipboard" placeholder="Paste text here, then click Send clipboard text"></textarea>
+<script>
+const profileId = __PROFILE__;
+document.getElementById('profile').textContent = profileId;
+const api = '/api/applications/' + encodeURIComponent(profileId) + '/remote';
+const canvas = document.getElementById('screen');
+const ctx = canvas.getContext('2d');
+const password = document.getElementById('password');
+const statusEl = document.getElementById('status');
+const connectBtn = document.getElementById('connect');
+const disconnectBtn = document.getElementById('disconnect');
+const clipboard = document.getElementById('clipboard');
+let ws = null, token = '', running = false, flushing = false, pending = [], frames = 0;
+let decoding = false, frameQueue = [], imageData = null;
+const extended = new Set(['Insert','Delete','Home','End','PageUp','PageDown','ArrowLeft','ArrowRight','ArrowUp','ArrowDown','NumLock','NumpadEnter','NumpadDivide','NumpadMultiply','NumpadSubtract','NumpadAdd','ControlRight','AltRight']);
+const vkMap = {Backspace:8,Tab:9,Enter:13,ShiftLeft:16,ShiftRight:16,ControlLeft:17,ControlRight:17,AltLeft:18,AltRight:18,Pause:19,CapsLock:20,Escape:27,Space:32,PageUp:33,PageDown:34,End:35,Home:36,ArrowLeft:37,ArrowUp:38,ArrowRight:39,ArrowDown:40,Insert:45,Delete:46,Digit0:48,Digit1:49,Digit2:50,Digit3:51,Digit4:52,Digit5:53,Digit6:54,Digit7:55,Digit8:56,Digit9:57,KeyA:65,KeyB:66,KeyC:67,KeyD:68,KeyE:69,KeyF:70,KeyG:71,KeyH:72,KeyI:73,KeyJ:74,KeyK:75,KeyL:76,KeyM:77,KeyN:78,KeyO:79,KeyP:80,KeyQ:81,KeyR:82,KeyS:83,KeyT:84,KeyU:85,KeyV:86,KeyW:87,KeyX:88,KeyY:89,KeyZ:90,MetaLeft:91,MetaRight:92,ContextMenu:93,Numpad0:96,Numpad1:97,Numpad2:98,Numpad3:99,Numpad4:100,Numpad5:101,Numpad6:102,Numpad7:103,Numpad8:104,Numpad9:105,NumpadMultiply:106,NumpadAdd:107,NumpadSubtract:109,NumpadDecimal:110,NumpadDivide:111,F1:112,F2:113,F3:114,F4:115,F5:116,F6:117,F7:118,F8:119,F9:120,F10:121,F11:122,F12:123,NumLock:144,ScrollLock:145,Semicolon:186,Equal:187,Comma:188,Minus:189,Period:190,Slash:191,Backquote:192,BracketLeft:219,Backslash:220,BracketRight:221,Quote:222};
+function setStatus(text) { statusEl.textContent = text; }
+function setRunning(value) {
+  running = value;
+  connectBtn.disabled = value;
+  disconnectBtn.disabled = !value;
+  password.disabled = value;
+  if (value) { canvas.focus(); } else { pending = []; }
+}
+function queueEvent(event) {
+  if (!running || !ws || ws.readyState !== 1) return;
+  pending.push(event);
+  if (pending.length > 500) pending.splice(0, pending.length - 500);
+  if (!flushing) { flushing = true; setTimeout(flushInput, 20); }
+}
+function flushInput() {
+  if (!running || !ws || ws.readyState !== 1) { flushing = false; return; }
+  if (pending.length === 0) { flushing = false; return; }
+  const batch = pending.splice(0, pending.length);
+  try { ws.send(JSON.stringify(batch)); } catch (error) { setStatus('Input error: ' + error); }
+  flushing = false;
+  if (pending.length) { flushing = true; setTimeout(flushInput, 20); }
+}
+function norm(event) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: Math.min(1, Math.max(0, (event.clientX - rect.left) / Math.max(1, rect.width))),
+    y: Math.min(1, Math.max(0, (event.clientY - rect.top) / Math.max(1, rect.height)))
+  };
+}
+async function drawFrame(buffer) {
+  const view = new DataView(buffer);
+  if (view.byteLength < 4 || view.getUint8(0) !== 0 || !imageData) return;
+  const rects = view.getUint16(2);
+  let offset = 4;
+  for (let r = 0; r < rects; r++) {
+    if (offset + 16 > view.byteLength) break;
+    const x = view.getUint16(offset);
+    const y = view.getUint16(offset + 2);
+    const width = view.getUint16(offset + 4);
+    const height = view.getUint16(offset + 6);
+    const encoding = view.getUint32(offset + 8);
+    const length = view.getUint32(offset + 12);
+    offset += 16;
+    if (offset + length > view.byteLength) break;
+    const compressed = new Uint8Array(buffer, offset, length);
+    offset += length;
+    if (encoding !== 0x48555A31 || width === 0 || height === 0) continue;
+    const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream('deflate'));
+    const rgb = new Uint8Array(await new Response(stream).arrayBuffer());
+    if (rgb.length !== width * height * 3) continue;
+    const pixels = imageData.data;
+    for (let row = 0; row < height; row++) {
+      for (let column = 0; column < width; column++) {
+        const si = (row * width + column) * 3;
+        const di = ((y + row) * imageData.width + (x + column)) * 4;
+        pixels[di] = rgb[si];
+        pixels[di + 1] = rgb[si + 1];
+        pixels[di + 2] = rgb[si + 2];
+        pixels[di + 3] = 255;
+      }
+    }
+  }
+  ctx.putImageData(imageData, 0, 0);
+  frames++;
+  if (frames % 10 === 1) setStatus('Connected · ' + canvas.width + 'x' + canvas.height);
+}
+async function decodeFrames() {
+  if (decoding) return;
+  decoding = true;
+  try {
+    while (frameQueue.length) {
+      const buffer = frameQueue.shift();
+      try { await drawFrame(buffer); } catch (error) { setStatus('Decode error: ' + error); }
+    }
+  } finally { decoding = false; }
+}
+function connectWebSocket() {
+  const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const socket = new WebSocket(scheme + '//' + location.host + api + '/ws?token=' + encodeURIComponent(token));
+  socket.binaryType = 'arraybuffer';
+  ws = socket;
+  socket.onopen = () => { setRunning(true); setStatus('Connected'); };
+  socket.onmessage = event => {
+    if (typeof event.data === 'string') {
+      try {
+        const message = JSON.parse(event.data);
+        if (message.type === 'init') {
+          canvas.width = message.width;
+          canvas.height = message.height;
+          imageData = ctx.createImageData(message.width, message.height);
+          setStatus('Connected · ' + message.width + 'x' + message.height);
+          return;
+        }
+      } catch (error) {}
+      setStatus(event.data);
+      return;
+    }
+    if (event.data instanceof ArrayBuffer) {
+      frameQueue.push(event.data);
+      decodeFrames();
+    }
+  };
+  socket.onclose = () => {
+    if (ws === socket) {
+      ws = null;
+      if (running) { setRunning(false); setStatus('Disconnected'); }
+    }
+  };
+  socket.onerror = () => { setStatus('WebSocket error'); };
+}
+async function start() {
+  if (running) return;
+  const secret = password.value;
+  if (!secret) { setStatus('Enter the admin password'); return; }
+  setStatus('Starting…');
+  try {
+    const response = await fetch(api + '/start', {method:'POST', headers:{'Authorization':'Bearer ' + secret, 'Content-Type':'application/json'}, body:'{}'});
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error((data.error && data.error.message) || ('HTTP ' + response.status));
+    token = data.result.token;
+    connectWebSocket();
+  } catch (error) { setStatus('Connect failed: ' + error.message); }
+}
+async function stop(sendEnd) {
+  if (!running && !ws) return;
+  const oldToken = token;
+  const oldSocket = ws;
+  ws = null;
+  token = '';
+  setRunning(false);
+  frameQueue = [];
+  if (oldSocket) { try { oldSocket.close(); } catch (error) {} }
+  if (sendEnd && oldToken) {
+    try { await fetch(api + '/end', {method:'POST', headers:{'Authorization':'Bearer ' + oldToken}}); } catch (error) {}
+  }
+  setStatus('Disconnected');
+}
+async function sendClipboardText() {
+  if (!running) return;
+  const text = clipboard.value;
+  if (!text) return;
+  queueEvent({type:'text', text});
+  setStatus('Sent ' + text.length + ' character(s)');
+}
+async function getContainerClipboard() {
+  if (!running) return;
+  try {
+    const response = await fetch(api + '/clipboard', {headers:{'Authorization':'Bearer ' + token}});
+    const data = await response.json();
+    if (!response.ok || !data.ok) throw new Error((data.error && data.error.message) || ('HTTP ' + response.status));
+    clipboard.value = data.text || '';
+    try { await navigator.clipboard.writeText(clipboard.value); } catch (error) {}
+    setStatus('Loaded container clipboard');
+  } catch (error) { setStatus('Clipboard failed: ' + error.message); }
+}
+connectBtn.addEventListener('click', start);
+disconnectBtn.addEventListener('click', () => stop(true));
+password.addEventListener('keydown', event => { if (event.key === 'Enter') start(); });
+document.getElementById('sendtext').addEventListener('click', sendClipboardText);
+document.getElementById('getclip').addEventListener('click', getContainerClipboard);
+window.addEventListener('beforeunload', () => {
+  if (ws && token) {
+    fetch(api + '/end', {method:'POST', headers:{'Authorization':'Bearer ' + token}, keepalive:true});
+  }
+});
+canvas.addEventListener('mousemove', event => { if (!running) return; const p = norm(event); queueEvent({type:'mousemove', x:p.x, y:p.y}); });
+canvas.addEventListener('mousedown', event => {
+  if (!running) return;
+  canvas.focus();
+  const p = norm(event);
+  queueEvent({type:'mousemove', x:p.x, y:p.y});
+  queueEvent({type:'mousedown', button:['left','middle','right'][event.button] || 'left'});
+  event.preventDefault();
+});
+window.addEventListener('mouseup', event => {
+  if (!running || !event.target) return;
+  queueEvent({type:'mouseup', button:['left','middle','right'][event.button] || 'left'});
+});
+canvas.addEventListener('wheel', event => {
+  if (!running) return;
+  event.preventDefault();
+  queueEvent({type:'wheel', delta: -event.deltaY});
+}, {passive:false});
+canvas.addEventListener('contextmenu', event => event.preventDefault());
+canvas.addEventListener('keydown', event => {
+  if (!running) return;
+  const printable = event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey;
+  if (printable) { event.preventDefault(); queueEvent({type:'text', text:event.key}); return; }
+  const vk = vkMap[event.code];
+  if (vk) { event.preventDefault(); queueEvent({type:'key', vk, down:true, extended:extended.has(event.code)}); }
+});
+canvas.addEventListener('keyup', event => {
+  if (!running) return;
+  if (event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey) return;
+  const vk = vkMap[event.code];
+  if (vk) { event.preventDefault(); queueEvent({type:'key', vk, down:false, extended:extended.has(event.code)}); }
+});
+</script>
+</body>
+</html>"#;
+    template.replace("__PROFILE__", &id_json)
+}
+
+fn remote_token(request: &HttpRequest) -> Result<&str, HttpResponse> {
+    bearer_token(request).ok_or_else(|| {
+        error_response(
+            401,
+            "auth_required",
+            "Provide a remote display token as a Bearer token.",
+        )
+    })
+}
+
+fn handle_remote_route(
+    core: &Arc<Mutex<ServiceCore>>,
+    request: &HttpRequest,
+    profile_id: &str,
+    operation: &str,
+) -> HttpResponse {
+    if request.method == "POST" && operation == "start" {
+        return call_rpc(
+            core,
+            request,
+            "remote_start",
+            json!({"profile_id": profile_id}),
+            None,
+        );
+    }
+    if operation == "ws" {
+        return error_response(
+            400,
+            "invalid",
+            "remote WebSocket upgrades must use the GET /remote/ws endpoint",
+        );
+    }
+    if operation == "clipboard" && request.method == "GET" {
+        let token = match remote_token(request) {
+            Ok(token) => token,
+            Err(response) => return response,
+        };
+        let Ok(mut guard) = core.lock() else {
+            return error_response(500, "internal", "service lock poisoned");
+        };
+        return match guard.remote_clipboard_request(profile_id, token) {
+            Ok(text) => json_response(200, &json!({"ok": true, "text": text})),
+            Err(error) => {
+                error_response(status_for_error(error.code), "remote_error", &error.message)
+            }
+        };
+    }
+    if operation == "end" && request.method == "POST" {
+        let token = match remote_token(request) {
+            Ok(token) => token,
+            Err(response) => return response,
+        };
+        let Ok(mut guard) = core.lock() else {
+            return error_response(500, "internal", "service lock poisoned");
+        };
+        return match guard.remote_end_request(profile_id, token) {
+            Ok(()) => json_response(200, &json!({"ok": true})),
+            Err(error) => {
+                error_response(status_for_error(error.code), "remote_error", &error.message)
+            }
+        };
+    }
+    error_response(
+        405,
+        "method_not_allowed",
+        "unsupported remote endpoint method",
+    )
+}
+
+fn remote_ws_profile_id(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/api/applications/")?;
+    let id = rest.strip_suffix("/remote/ws")?;
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    Some(percent_decode(id))
+}
+
+fn websocket_accept_key(key: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(key.as_bytes());
+    hasher.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
+}
+
+fn write_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> io::Result<()> {
+    let mut header = [0u8; 10];
+    header[0] = 0x80 | opcode;
+    let length = payload.len();
+    let header_length = if length < 126 {
+        header[1] = length as u8;
+        2
+    } else if length <= u16::MAX as usize {
+        header[1] = 126;
+        header[2..4].copy_from_slice(&(length as u16).to_be_bytes());
+        4
+    } else {
+        header[1] = 127;
+        header[2..10].copy_from_slice(&(length as u64).to_be_bytes());
+        10
+    };
+    stream.write_all(&header[..header_length])?;
+    stream.write_all(payload)?;
+    stream.flush()
+}
+
+fn write_ws_shared(writer: &Arc<Mutex<TcpStream>>, opcode: u8, payload: &[u8]) -> io::Result<()> {
+    let mut stream = writer
+        .lock()
+        .map_err(|_| io::Error::other("websocket writer lock poisoned"))?;
+    write_ws_frame(&mut stream, opcode, payload)
+}
+
+fn read_exact_ws(stream: &mut TcpStream, buffer: &mut [u8]) -> io::Result<()> {
+    stream.read_exact(buffer)
+}
+
+fn read_ws_frame(stream: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
+    let mut accumulated = Vec::new();
+    let mut message_opcode = 0u8;
+    loop {
+        let mut header = [0u8; 2];
+        read_exact_ws(stream, &mut header)?;
+        let fin = header[0] & 0x80 != 0;
+        let opcode = header[0] & 0x0f;
+        let masked = header[1] & 0x80 != 0;
+        let mut length = (header[1] & 0x7f) as usize;
+        if length == 126 {
+            let mut bytes = [0u8; 2];
+            read_exact_ws(stream, &mut bytes)?;
+            length = u16::from_be_bytes(bytes) as usize;
+        } else if length == 127 {
+            let mut bytes = [0u8; 8];
+            read_exact_ws(stream, &mut bytes)?;
+            let large = u64::from_be_bytes(bytes);
+            if large > 4 * 1024 * 1024 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "websocket frame too large",
+                ));
+            }
+            length = large as usize;
+        }
+        let mut mask = [0u8; 4];
+        if masked {
+            read_exact_ws(stream, &mut mask)?;
+        }
+        let mut payload = vec![0u8; length];
+        if length > 0 {
+            read_exact_ws(stream, &mut payload)?;
+        }
+        if masked {
+            for (index, byte) in payload.iter_mut().enumerate() {
+                *byte ^= mask[index % 4];
+            }
+        }
+        if opcode >= 8 {
+            return Ok((opcode, payload));
+        }
+        if opcode == 0 {
+            accumulated.extend_from_slice(&payload);
+        } else {
+            message_opcode = opcode;
+            accumulated = payload;
+        }
+        if fin {
+            return Ok((message_opcode, accumulated));
+        }
+    }
+}
+
+fn handle_remote_websocket(
+    mut stream: TcpStream,
+    request: &HttpRequest,
+    core: &Arc<Mutex<ServiceCore>>,
+    profile_id: &str,
+) {
+    if request.method != "GET" {
+        let _ = write_response(
+            &mut stream,
+            &error_response(405, "method_not_allowed", "websocket requires GET"),
+        );
+        return;
+    }
+    let token =
+        query_param(&request.query, "token").or_else(|| bearer_token(request).map(str::to_string));
+    let Some(token) = token else {
+        let _ = write_response(
+            &mut stream,
+            &error_response(401, "auth_required", "remote display token is required"),
+        );
+        return;
+    };
+    {
+        let Ok(mut guard) = core.lock() else {
+            let _ = write_response(
+                &mut stream,
+                &error_response(500, "internal", "service lock poisoned"),
+            );
+            return;
+        };
+        if let Err(error) = guard.remote_validate_request(profile_id, &token) {
+            let _ = write_response(
+                &mut stream,
+                &error_response(status_for_error(error.code), "remote_error", &error.message),
+            );
+            return;
+        }
+    }
+    let Some(upgrade) = header(request, "upgrade") else {
+        let _ = write_response(
+            &mut stream,
+            &error_response(400, "invalid", "missing websocket upgrade header"),
+        );
+        return;
+    };
+    if !upgrade.eq_ignore_ascii_case("websocket") {
+        let _ = write_response(
+            &mut stream,
+            &error_response(400, "invalid", "invalid websocket upgrade header"),
+        );
+        return;
+    }
+    let Some(key) = header(request, "sec-websocket-key") else {
+        let _ = write_response(
+            &mut stream,
+            &error_response(400, "invalid", "missing Sec-WebSocket-Key"),
+        );
+        return;
+    };
+    let accept = websocket_accept_key(key.trim());
+    let handshake = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    if stream.write_all(handshake.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let Ok(writer_stream) = stream.try_clone() else {
+        return;
+    };
+    let writer = Arc::new(Mutex::new(writer_stream));
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_core = Arc::clone(core);
+    let reader_writer = Arc::clone(&writer);
+    let reader_stop = Arc::clone(&stop);
+    let reader_profile = profile_id.to_string();
+    let reader_token = token.clone();
+    let reader = std::thread::spawn(move || {
+        while let Ok((opcode, payload)) = read_ws_frame(&mut stream) {
+            match opcode {
+                0x1 => {
+                    let Ok(event) = serde_json::from_slice::<Value>(&payload) else {
+                        continue;
+                    };
+                    let result = {
+                        let Ok(mut guard) = reader_core.lock() else {
+                            break;
+                        };
+                        guard.remote_input_request(&reader_profile, &reader_token, event)
+                    };
+                    if let Err(error) = result
+                        && matches!(error.code, ErrorCode::AuthRequired | ErrorCode::Conflict)
+                    {
+                        break;
+                    }
+                }
+                0x8 => break,
+                0x9 => {
+                    let _ = write_ws_shared(&reader_writer, 0xA, &payload);
+                }
+                _ => {}
+            }
+        }
+        reader_stop.store(true, Ordering::Relaxed);
+    });
+    let mut initialized = false;
+    let mut last_width = 0u32;
+    let mut last_height = 0u32;
+    while !stop.load(Ordering::Relaxed) {
+        let frame = {
+            let Ok(mut guard) = core.lock() else {
+                break;
+            };
+            guard.remote_frame_request(profile_id, &token)
+        };
+        match frame {
+            Ok(frame) if frame.changed => {
+                if !initialized || frame.width != last_width || frame.height != last_height {
+                    let init = json!({
+                        "type": "init",
+                        "width": frame.width,
+                        "height": frame.height,
+                    });
+                    if write_ws_shared(&writer, 0x1, init.to_string().as_bytes()).is_err() {
+                        break;
+                    }
+                    initialized = true;
+                    last_width = frame.width;
+                    last_height = frame.height;
+                }
+                if write_ws_shared(&writer, 0x2, &frame.data).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Ok(_) => std::thread::sleep(Duration::from_millis(80)),
+            Err(_) => break,
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    if let Ok(socket) = writer.lock() {
+        let _ = socket.shutdown(Shutdown::Both);
+    }
+    let _ = reader.join();
 }
 
 fn swagger_html() -> String {
@@ -472,13 +1081,29 @@ fn handle_http(core: &Arc<Mutex<ServiceCore>>, request: &HttpRequest) -> HttpRes
         return json_response(200, &json!({"ok": true, "service": "huskd"}));
     }
     if request.method == "GET" && request.path == OPENAPI_PATH {
-        return json_response(200, &openapi_spec());
+        let bind_addr = core
+            .lock()
+            .ok()
+            .map(|guard| guard.config.api_bind.clone())
+            .unwrap_or_else(|| API_BIND_ADDR.to_string());
+        return json_response(200, &openapi_spec(&bind_addr));
     }
     if request.method == "GET" && request.path == DOCS_PATH {
         return HttpResponse {
             status: 200,
             content_type: "text/html; charset=utf-8",
             body: swagger_html().into_bytes(),
+        };
+    }
+    if request.method == "GET"
+        && let Some(profile_id) = request.path.strip_prefix("/remote/")
+        && !profile_id.is_empty()
+    {
+        let profile_id = percent_decode(profile_id);
+        return HttpResponse {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            body: remote_html(&profile_id).into_bytes(),
         };
     }
     if !request.path.starts_with("/api/") {
@@ -516,10 +1141,20 @@ fn handle_http(core: &Arc<Mutex<ServiceCore>>, request: &HttpRequest) -> HttpRes
         let mut parts = rest.split('/');
         let id = parts.next().unwrap_or("");
         let action = parts.next().unwrap_or("");
+        let sub_action = parts.next();
         if id.is_empty() || action.is_empty() || parts.next().is_some() {
             return error_response(404, "not_found", "endpoint not found");
         }
         let id = percent_decode(id);
+        if action == "remote" {
+            let Some(operation) = sub_action else {
+                return error_response(404, "not_found", "remote operation is required");
+            };
+            return handle_remote_route(core, request, &id, operation);
+        }
+        if sub_action.is_some() {
+            return error_response(404, "not_found", "endpoint not found");
+        }
         let body = match parse_json_body(&request.body) {
             Ok(body) => body,
             Err(response) => return response,
@@ -572,15 +1207,26 @@ fn serve_connection(mut stream: TcpStream, core: Arc<Mutex<ServiceCore>>) {
             return;
         }
     };
+    if request.method == "GET"
+        && let Some(profile_id) = remote_ws_profile_id(&request.path)
+    {
+        handle_remote_websocket(stream, &request, &core, &profile_id);
+        return;
+    }
     let response = handle_http(&core, &request);
     let _ = write_response(&mut stream, &response);
 }
 
 pub fn start_api_server(core: Arc<Mutex<ServiceCore>>) {
-    let listener = match TcpListener::bind(API_BIND_ADDR) {
+    let bind_addr = core
+        .lock()
+        .ok()
+        .map(|guard| guard.config.api_bind.clone())
+        .unwrap_or_else(|| API_BIND_ADDR.to_string());
+    let listener = match TcpListener::bind(&bind_addr) {
         Ok(listener) => listener,
         Err(error) => {
-            eprintln!("husk api: cannot bind {API_BIND_ADDR}: {error}");
+            eprintln!("husk api: cannot bind {bind_addr}: {error}");
             return;
         }
     };
@@ -666,6 +1312,32 @@ mod tests {
     }
 
     #[test]
+    fn remote_page_is_public_but_remote_data_requires_a_token() {
+        let (_temp, core) = core("remote-auth");
+        let page = handle_http(&core, &request("GET", "/remote/example", &[], ""));
+        assert_eq!(page.status, 200);
+        let html = String::from_utf8(page.body).unwrap();
+        assert!(html.contains("Husk Remote"));
+        assert!(html.contains("\"example\""));
+        for (method, path) in [
+            ("GET", "/api/applications/example/remote/clipboard"),
+            ("POST", "/api/applications/example/remote/end"),
+            ("POST", "/api/applications/example/remote/start"),
+        ] {
+            let response = handle_http(&core, &request(method, path, &[], "{}"));
+            assert_eq!(response.status, 401, "{method} {path}");
+        }
+        assert_eq!(
+            remote_ws_profile_id("/api/applications/example/remote/ws").as_deref(),
+            Some("example")
+        );
+        assert_eq!(
+            websocket_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[test]
     fn api_requires_bearer_authentication_and_exposes_list() {
         let (_temp, core) = core("auth");
         {
@@ -697,6 +1369,117 @@ mod tests {
         let body: Value = serde_json::from_slice(&authorized.body).unwrap();
         assert_eq!(body["ok"], true);
         assert!(body["result"]["profiles"].is_array());
+    }
+
+    #[test]
+    fn remote_websocket_upgrades_with_a_valid_token() {
+        use crate::model::{Instance, InstanceState, LaunchMode, LaunchRecord};
+        let (_temp, core) = core("remote-ws-upgrade");
+        let desktop = r"WinSta0\HuskSandbox-upgrade-1".to_string();
+        let token = "a".repeat(64);
+        {
+            let mut guard = core.lock().unwrap();
+            guard.instances.push(Instance {
+                record: LaunchRecord {
+                    instance_id: "instance-1".into(),
+                    profile_id: "example".into(),
+                    owner_sid: "S-1-5-21-1".into(),
+                    session_id: 1,
+                    pid: 1234,
+                    start_time: "2026-01-01T00:00:00Z".into(),
+                    launch_mode: LaunchMode::Isolated,
+                    identity_mode: Some(crate::model::IdentityMode::ExistingUser),
+                    identity_sid: None,
+                    identity_name: None,
+                    appcontainer_sid: None,
+                    desktop_name: desktop.clone(),
+                    applock_idle_timeout_ms: 0,
+                    applock_enabled: false,
+                    state: InstanceState::Running,
+                    terminal_status: None,
+                },
+                instance_number: 1,
+                restart_required: false,
+            });
+            guard.remote_sessions.insert(
+                token.clone(),
+                crate::service::RemoteSession {
+                    profile_id: "example".into(),
+                    session_id: 1,
+                    desktop_name: desktop,
+                    expires_at: u64::MAX,
+                },
+            );
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Some(stream) = listener.incoming().next().and_then(Result::ok) {
+                serve_connection(stream, core);
+            }
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let request = format!(
+            "GET /api/applications/example/remote/ws?token={token} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).unwrap();
+        let mut buffer = [0u8; 512];
+        let count = client.read(&mut buffer).unwrap();
+        let response = String::from_utf8_lossy(&buffer[..count]);
+        assert!(response.starts_with("HTTP/1.1 101 Switching Protocols"));
+        assert!(response.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn remote_websocket_rejects_invalid_token_before_upgrade() {
+        let (_temp, core) = core("remote-ws-auth");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Some(stream) = listener.incoming().next().and_then(Result::ok) {
+                serve_connection(stream, core);
+            }
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .write_all(
+                b"GET /api/applications/example/remote/ws?token=bad HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 401 Unauthorized"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn websocket_frame_codec_round_trips_masked_input_and_binary_output() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (opcode, payload) = read_ws_frame(&mut stream).unwrap();
+            assert_eq!(opcode, 0x1);
+            assert_eq!(payload, b"[{}]");
+            write_ws_frame(&mut stream, 0x2, b"pong").unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let payload = b"[{}]";
+        let mask = [1u8, 2, 3, 4];
+        let mut frame = vec![0x81, 0x80 | payload.len() as u8];
+        frame.extend_from_slice(&mask);
+        frame.extend(
+            payload
+                .iter()
+                .enumerate()
+                .map(|(index, byte)| byte ^ mask[index % 4]),
+        );
+        client.write_all(&frame).unwrap();
+        let (opcode, response) = read_ws_frame(&mut client).unwrap();
+        assert_eq!(opcode, 0x2);
+        assert_eq!(response, b"pong");
+        server.join().unwrap();
     }
 
     #[test]

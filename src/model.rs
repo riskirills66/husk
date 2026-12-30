@@ -365,6 +365,10 @@ fn default_system_components_version() -> String {
     "1".into()
 }
 
+fn default_api_bind() -> String {
+    "127.0.0.1:8765".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     pub schema_version: u32,
@@ -375,6 +379,8 @@ pub struct Config {
     pub permitted_read_only_resources: Vec<String>,
     #[serde(default = "default_system_components_version")]
     pub system_components_version: String,
+    #[serde(default = "default_api_bind")]
+    pub api_bind: String,
     #[serde(default)]
     pub removed_profiles: Vec<RemovedProfile>,
 }
@@ -387,6 +393,7 @@ impl Config {
             profiles: Vec::new(),
             permitted_read_only_resources: Vec::new(),
             system_components_version: default_system_components_version(),
+            api_bind: default_api_bind(),
             removed_profiles: Vec::new(),
         }
     }
@@ -407,6 +414,11 @@ impl Config {
                 "unsupported system component allowlist version {}",
                 self.system_components_version
             ));
+        }
+        if self.api_bind.parse::<std::net::SocketAddr>().is_err() {
+            return Err(
+                "api_bind must be an IP address and port, for example 127.0.0.1:8765".into(),
+            );
         }
         for profile in &self.profiles {
             profile.validate()?;

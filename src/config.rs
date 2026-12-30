@@ -337,6 +337,13 @@ mod tests {
             store.save_config(&config),
             Err(ConfigError::Validation(_))
         ));
+
+        let mut bad_bind = Config::new("S-1-5-21-42".into());
+        bad_bind.api_bind = "not-an-address".into();
+        assert!(matches!(
+            store.save_config(&bad_bind),
+            Err(ConfigError::Validation(_))
+        ));
     }
 
     #[test]

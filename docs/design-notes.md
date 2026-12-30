@@ -196,8 +196,8 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   duplicated Explorer++ and confused users about which window owned the VFS; one Explorer++ window
   per action is the real VFS surface, while API mutations remain behind the same service gate.
   **Trap — Do not bypass `grants.check`, expose host paths or file contents in audit logs, write
-  the destination in place, or raise `VFS_EDIT_MAX_BYTES` past what the 1 MiB JSON frame can carry
-  in the worst case.
+  the destination in place, or raise `VFS_EDIT_MAX_BYTES` past what the IPC frame can carry in the
+  worst case.
 
 - **Decision — One double-click desktop installer bundles the runtime as a single GUI
   `HuskSetup.exe`** (`installer/src/main.rs`, `scripts/build-installer.sh`). The installer embeds
@@ -253,16 +253,42 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   would require privileged virtual-disk plumbing and break the project's no-VM boundary. The
   single-file `.huskbackup` archive is the supported disk-like image for export/backup/restore.
   **Trap — Do not treat `.huskbackup` as a live mount or move the package root onto a virtual disk.
-- **Decision — The management HTTP API is loopback-only with per-request administrator password
-  authentication** (`src/api.rs`, `src/service.rs`). `huskd` binds `127.0.0.1:8765`, serves
-  `/openapi.json`, `/docs` (Swagger UI assets from unpkg), `/health`, `/api/applications*`, and
-  `/api/rpc` for the same framed-JSON management methods. Non-public routes require the sandbox
-  administrator password as a Bearer token, use the shared management rate limiter, audit failed
-  attempts, and construct a short-lived synthetic connection grant. **Why — local automation and
-  OpenAPI/Swagger discovery without exposing the management surface on the network; authenticated
-  RPC reuse keeps authorization identical to the UI pipe. **Trap — Do not bind the listener to a
-  non-loopback address, skip rate limiting/auditing, log passwords, or expose remote desktop screen
-  capture/input/clipboard through the API without a separate security design.
+- **Decision — The management HTTP API defaults to loopback with administrator-password
+  authentication** (`src/api.rs`, `src/service.rs`, `src/model.rs`). `huskd` binds `127.0.0.1:8765`
+  by default (`Config.api_bind` can be set to another `IP:port`), serves `/openapi.json`, `/docs`
+  (Swagger UI assets from unpkg), `/health`, `/api/applications*`, and `/api/rpc` for the same
+  framed-JSON management methods. Non-public routes require the sandbox administrator password as
+  a Bearer token, use the shared management rate limiter, audit failed attempts, and construct a
+  short-lived synthetic connection grant. **Why — local automation and OpenAPI/Swagger discovery
+  without exposing the management surface by default; an explicit `api_bind` lets a LAN client
+  reach the per-container remote viewer without changing service code. **Trap — Do not bind the
+  listener to a non-loopback address by default, skip rate limiting/auditing, log passwords, or
+  expose remote display without the design below.
+- **Decision — Each container can be viewed and controlled through a per-container web remote
+  viewer, never the host desktop** (`src/session.rs`, `src/service.rs`, `src/api.rs`, `src/remote.rs`).
+  `GET /remote/{profile_id}` serves a self-contained HTML canvas viewer; starting a session
+  (administrator password via `POST /api/applications/{id}/remote/start`) issues a per-profile random
+  token and switches to that running isolated instance's `HuskSandbox-*` desktop. The session host
+  captures only that desktop via GDI in a worker thread attached to it, diffs 64x64 tiles, encodes
+  changed tiles (or a full frame for the initial/dense update) as lossless zlib-compressed RGB
+  rectangles, and pushes them as binary RFB-style `FramebufferUpdate` packets over a per-container
+  WebSocket (`/remote/ws`); unchanged frames are skipped by hash. The session IPC frame limit is
+  8 MiB to carry a full initial base64 update. Mouse, keyboard, Unicode text, and wheel input
+  travel back as JSON batches on the same WebSocket, only while the requested sandbox desktop is
+  still the active input desktop. Clipboard text is read from the selective sandbox session
+  context and browser clipboard text is typed into the container via Unicode input. **Why —
+  per-container remote desktop is useful from another device while preserving desktop isolation;
+  a persistent WebSocket stream avoids HTTP polling latency and full-frame JPEG artifacts, while
+  lossless zlib keeps browser rendering crisp and requires no WebRTC/media stack. **Trap — Keep the
+  binary framebuffer header and zlib payload in sync between `remote::encode_framebuffer_update`
+  and the viewer's `drawFrame`; do not reintroduce an HTTP frame-polling endpoint. **Trap — Do not
+  capture or inject when the active input desktop is not the target sandbox desktop, do not allow
+  remote for launcher-only or non-running profiles, do not expose a host-wide display endpoint,
+  do not weaken token validation/password auth, and remember that only one container can be
+  remoted at a time because WinSta0 has one active desktop; a true parallel multi-container remote
+  would require separate Windows sessions/RDP or virtual displays. Clipboard is text-only and
+  shares the Windows session clipboard, so it is not a secrecy boundary; HTTP exposure beyond
+  loopback requires a trusted network/VPN or TLS reverse proxy.
 - **Decision — Updates are staged while the service runs and applied once sandboxes are idle**
   (`installer/src/main.rs`). The installer copies new binaries into `.husk-update` beside the
   installed files and spawns a detached elevated helper; the helper waits until `huskd` reports no

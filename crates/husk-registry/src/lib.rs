@@ -15,9 +15,7 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 use detour::RawDetour;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use windows_sys::Win32::Foundation::{
-    CloseHandle, HANDLE, HINSTANCE, HMODULE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, WPARAM,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE,
     ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, SetLastError,
@@ -53,12 +51,7 @@ use windows_sys::Win32::UI::Shell::{
     CSIDL_APPDATA, CSIDL_LOCAL_APPDATA, CSIDL_PROFILE, FOLDERID_LocalAppData, FOLDERID_Profile,
     FOLDERID_RoamingAppData, SHGetFolderPathW, SHGetKnownFolderPath,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExA, CreateWindowExW, DefWindowProcW, GWL_STYLE, GWLP_WNDPROC,
-    GetPropW, GetWindowLongPtrW, HMENU, MINMAXINFO, RemovePropW, SetPropW, SetWindowLongPtrW,
-    WM_GETMINMAXINFO, WM_NCDESTROY, WNDPROC, WS_CHILD, WS_MAXIMIZEBOX,
-};
-use windows_sys::core::{PCSTR, PCWSTR, PWSTR};
+use windows_sys::core::{PCWSTR, PWSTR};
 
 const SYNTHETIC_BASE: usize = 0x4855_0000_0000_0000;
 const SYNTHETIC_TAG_SHIFT: usize = 48;
@@ -66,7 +59,7 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_PIPE_BUSY: u32 = 231;
 
-static TRAMPOLINES: [AtomicPtr<c_void>; 25] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 25];
+static TRAMPOLINES: [AtomicPtr<c_void>; 23] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 23];
 static HOOKS: OnceLock<Mutex<Vec<RawDetour>>> = OnceLock::new();
 static TOKENS: LazyLock<Mutex<HashMap<usize, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
@@ -100,10 +93,6 @@ const TRAMP_FILE_ATTRIBUTES_EX: usize = 19;
 const TRAMP_TOKEN_INFO: usize = 20;
 const TRAMP_CREATE_PROCESS: usize = 21;
 const TRAMP_CREATE_PROCESS_AS_USER: usize = 22;
-const TRAMP_CREATE_WINDOW_EX: usize = 23;
-const TRAMP_CREATE_WINDOW_EX_A: usize = 24;
-const SANDBOX_MAXIMIZE_GAP: i32 = 10;
-const ORIGINAL_WNDPROC_PROPERTY: PCWSTR = windows_sys::w!("HuskOriginalWndProc");
 thread_local! {
     static CHILD_PROCESS_HOOK_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
@@ -148,34 +137,6 @@ type CreateProcessWFn = unsafe extern "system" fn(
     *const STARTUPINFOW,
     *mut PROCESS_INFORMATION,
 ) -> windows_sys::core::BOOL;
-type CreateWindowExWFn = unsafe extern "system" fn(
-    u32,
-    PCWSTR,
-    PCWSTR,
-    u32,
-    i32,
-    i32,
-    i32,
-    i32,
-    HWND,
-    HMENU,
-    HINSTANCE,
-    *const c_void,
-) -> HWND;
-type CreateWindowExAFn = unsafe extern "system" fn(
-    u32,
-    PCSTR,
-    PCSTR,
-    u32,
-    i32,
-    i32,
-    i32,
-    i32,
-    HWND,
-    HMENU,
-    HINSTANCE,
-    *const c_void,
-) -> HWND;
 type CreateProcessAsUserWFn = unsafe extern "system" fn(
     HANDLE,
     PCWSTR,
@@ -698,156 +659,6 @@ unsafe extern "system" fn hook_load_library_ex(
     }
     // SAFETY: pass-through to the original function.
     unsafe { original(filename, file, flags) }
-}
-
-fn apply_maximize_gap(info: &mut MINMAXINFO) {
-    let gap = SANDBOX_MAXIMIZE_GAP;
-    if info.ptMaxSize.x > gap * 2 && info.ptMaxSize.y > gap * 2 {
-        info.ptMaxPosition.x += gap;
-        info.ptMaxPosition.y += gap;
-        info.ptMaxSize.x -= gap * 2;
-        info.ptMaxSize.y -= gap * 2;
-    }
-}
-
-unsafe extern "system" fn hook_sandbox_window_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    // SAFETY: the property is only set by install_maximize_gap_subclass on this window.
-    let original = unsafe { GetPropW(hwnd, ORIGINAL_WNDPROC_PROPERTY) };
-    if original.is_null() {
-        // SAFETY: fall back to default processing when the original proc is unavailable.
-        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-    }
-    // SAFETY: original is the WNDPROC captured before subclassing in this process.
-    let original_proc: WNDPROC = unsafe { std::mem::transmute(original) };
-    // SAFETY: forwarding the window message to the captured original procedure.
-    let result = unsafe { CallWindowProcW(original_proc, hwnd, msg, wparam, lparam) };
-    if msg == WM_GETMINMAXINFO && lparam != 0 {
-        // SAFETY: WM_GETMINMAXINFO lparam points to a writable MINMAXINFO for this window.
-        let info = unsafe { &mut *(lparam as *mut MINMAXINFO) };
-        apply_maximize_gap(info);
-    } else if msg == WM_NCDESTROY {
-        // SAFETY: the window is still valid while processing WM_NCDESTROY.
-        unsafe {
-            RemovePropW(hwnd, ORIGINAL_WNDPROC_PROPERTY);
-        }
-    }
-    result
-}
-
-fn install_maximize_gap_subclass(hwnd: HWND) {
-    if hwnd.is_null() {
-        return;
-    }
-    // SAFETY: hwnd is a live window created in this process.
-    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
-    if style & WS_CHILD != 0 || style & WS_MAXIMIZEBOX == 0 {
-        return;
-    }
-    // SAFETY: hwnd is a live top-level maximizable window.
-    if !unsafe { GetPropW(hwnd, ORIGINAL_WNDPROC_PROPERTY) }.is_null() {
-        return;
-    }
-    // SAFETY: hwnd is a live window in this process.
-    let original = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
-    if original == 0 || original as usize == hook_sandbox_window_proc as *const () as usize {
-        return;
-    }
-    // SAFETY: hwnd is a live window; property stores the previous window procedure pointer.
-    let stored = unsafe { SetPropW(hwnd, ORIGINAL_WNDPROC_PROPERTY, original as HANDLE) };
-    if stored == 0 {
-        return;
-    }
-    // SAFETY: assigning our in-process trampoline; it forwards to the captured procedure.
-    let previous = unsafe {
-        SetWindowLongPtrW(
-            hwnd,
-            GWLP_WNDPROC,
-            hook_sandbox_window_proc as *const () as isize,
-        )
-    };
-    if previous == 0 {
-        // SAFETY: remove the property if subclassing failed.
-        unsafe {
-            RemovePropW(hwnd, ORIGINAL_WNDPROC_PROPERTY);
-        }
-    }
-}
-
-unsafe extern "system" fn hook_create_window_ex_w(
-    ex_style: u32,
-    class_name: PCWSTR,
-    window_name: PCWSTR,
-    style: u32,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    parent: HWND,
-    menu: HMENU,
-    instance: HINSTANCE,
-    param: *const c_void,
-) -> HWND {
-    let original: CreateWindowExWFn = original(TRAMP_CREATE_WINDOW_EX);
-    // SAFETY: forward all arguments to the original CreateWindowExW implementation.
-    let hwnd = unsafe {
-        original(
-            ex_style,
-            class_name,
-            window_name,
-            style,
-            x,
-            y,
-            width,
-            height,
-            parent,
-            menu,
-            instance,
-            param,
-        )
-    };
-    install_maximize_gap_subclass(hwnd);
-    hwnd
-}
-
-unsafe extern "system" fn hook_create_window_ex_a(
-    ex_style: u32,
-    class_name: PCSTR,
-    window_name: PCSTR,
-    style: u32,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    parent: HWND,
-    menu: HMENU,
-    instance: HINSTANCE,
-    param: *const c_void,
-) -> HWND {
-    let original: CreateWindowExAFn = original(TRAMP_CREATE_WINDOW_EX_A);
-    // SAFETY: forward all arguments to the original CreateWindowExA implementation.
-    let hwnd = unsafe {
-        original(
-            ex_style,
-            class_name,
-            window_name,
-            style,
-            x,
-            y,
-            width,
-            height,
-            parent,
-            menu,
-            instance,
-            param,
-        )
-    };
-    install_maximize_gap_subclass(hwnd);
-    hwnd
 }
 
 unsafe extern "system" fn hook_load_library(
@@ -1854,7 +1665,7 @@ fn install_hooks() -> bool {
     if HOOKS.get().is_some() {
         return true;
     }
-    let entries: [(*const (), *const (), usize); 25] = [
+    let entries: [(*const (), *const (), usize); 23] = [
         (
             RegOpenKeyExW as *const (),
             hook_reg_open_key_ex as *const (),
@@ -1970,16 +1781,6 @@ fn install_hooks() -> bool {
             hook_create_process_as_user_w as *const (),
             TRAMP_CREATE_PROCESS_AS_USER,
         ),
-        (
-            CreateWindowExW as *const (),
-            hook_create_window_ex_w as *const (),
-            TRAMP_CREATE_WINDOW_EX,
-        ),
-        (
-            CreateWindowExA as *const (),
-            hook_create_window_ex_a as *const (),
-            TRAMP_CREATE_WINDOW_EX_A,
-        ),
     ];
     let mut detours = Vec::with_capacity(entries.len());
     for (target, hook, index) in entries {
@@ -2023,30 +1824,6 @@ pub extern "system" fn DllMain(_module: *mut c_void, reason: u32, _reserved: *mu
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn maximize_gap_insets_the_maximized_rect() {
-        let mut info = MINMAXINFO {
-            ptReserved: windows_sys::Win32::Foundation::POINT { x: 0, y: 0 },
-            ptMaxSize: windows_sys::Win32::Foundation::POINT { x: 1920, y: 1080 },
-            ptMaxPosition: windows_sys::Win32::Foundation::POINT { x: 0, y: 0 },
-            ptMinTrackSize: windows_sys::Win32::Foundation::POINT { x: 0, y: 0 },
-            ptMaxTrackSize: windows_sys::Win32::Foundation::POINT { x: 0, y: 0 },
-        };
-        apply_maximize_gap(&mut info);
-        assert_eq!(info.ptMaxPosition.x, SANDBOX_MAXIMIZE_GAP);
-        assert_eq!(info.ptMaxPosition.y, SANDBOX_MAXIMIZE_GAP);
-        assert_eq!(info.ptMaxSize.x, 1920 - SANDBOX_MAXIMIZE_GAP * 2);
-        assert_eq!(info.ptMaxSize.y, 1080 - SANDBOX_MAXIMIZE_GAP * 2);
-
-        let mut tiny = info;
-        tiny.ptMaxSize.x = 15;
-        tiny.ptMaxSize.y = 15;
-        let before = tiny;
-        apply_maximize_gap(&mut tiny);
-        assert_eq!(tiny.ptMaxSize.x, before.ptMaxSize.x);
-        assert_eq!(tiny.ptMaxPosition.x, before.ptMaxPosition.x);
-    }
 
     #[test]
     fn appcontainer_token_query_is_reported_false() {

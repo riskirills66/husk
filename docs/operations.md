@@ -181,15 +181,6 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
   The listener binds loopback only and intentionally does not expose remote desktop video,
   keyboard/mouse input, or clipboard control.
 
-## Sandbox window border
-
-- Maximizable sandbox app windows open maximized with a 10px border of sandbox desktop visible
-  around them. The border is applied per-window in the injected shim via `WM_GETMINMAXINFO`, so
-  Windows treats the window as natively maximized and DWM rendering, restore, snap, and DPI changes
-  stay correct. The system/default desktop work area is not modified.
-- Apps without a maximize box and exclusive fullscreen apps keep their normal behavior; the dock
-  remains available by moving the cursor to the top edge.
-
 ## Explorer++ VFS browser
 
 - The toolbar/context **Explorer++ VFS** action (or the menu **Open VFS in Explorer++**) opens the

@@ -1,40 +1,54 @@
 #![cfg(windows)]
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, ClientToScreen, CreatePen, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawFocusRect, DrawTextW, EndPaint,
+    FillRect, GetStockObject, HDC, InvalidateRect, NULL_PEN, PAINTSTRUCT, PS_SOLID, RoundRect,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+};
+use windows_sys::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_EDITCONTROL, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_OVERWRITEPROMPT,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
-    EM_GETSEL, EM_SETSEL, LVCOLUMNW, LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIS_FOCUSED,
-    LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETITEMRECT,
-    LVM_GETNEXTITEM, LVM_GETTOPINDEX, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVN_ITEMCHANGED,
-    LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS,
-    LVS_SINGLESEL, NM_CLICK, NM_DBLCLK, NM_RCLICK, NMHDR, NMITEMACTIVATE, NMLISTVIEW,
-};
-use windows_sys::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDDS_SUBITEM, CDIS_SELECTED,
+    CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT,
+    CDRF_NOTIFYSUBITEMDRAW, DRAWITEMSTRUCT, EM_GETSEL, EM_SETSEL, ICC_LISTVIEW_CLASSES,
+    ICC_STANDARD_CLASSES, ILC_COLOR32, INITCOMMONCONTROLSEX, ImageList_Create, ImageList_Destroy,
+    InitCommonControlsEx, LVCOLUMNW, LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIS_FOCUSED,
+    LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETHEADER, LVM_GETITEMRECT,
+    LVM_GETNEXTITEM, LVM_GETSUBITEMRECT, LVM_GETTOPINDEX, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
+    LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE,
+    LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVN_ITEMCHANGED, LVNI_SELECTED,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_REPORT, LVS_SHOWSELALWAYS,
+    LVS_SINGLESEL, LVSIL_SMALL, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, NMHDR,
+    NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW, ODS_DISABLED, ODS_FOCUS, ODS_GRAYED, ODS_SELECTED,
+    ODT_BUTTON,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MENU};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX,
-    BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, BringWindowToTop, CB_ADDSTRING,
-    CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CW_USEDEFAULT, CallWindowProcW,
-    CreateMenu, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    DrawMenuBar, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY,
-    ES_WANTRETURN, EnableMenuItem, GWL_STYLE, GWLP_USERDATA, GWLP_WNDPROC, GetCursorPos, GetMenu,
-    GetMessageW, GetSubMenu, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, IDYES,
-    IsDialogMessageW, IsIconic, KillTimer, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
-    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MessageBoxW, PostQuitMessage, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetMenu, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage, WM_CLEAR, WM_CLOSE, WM_COMMAND,
-    WM_CONTEXTMENU, WM_COPY, WM_CTLCOLORSTATIC, WM_CUT, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
-    WM_NOTIFY, WM_PASTE, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WM_UNDO, WS_BORDER, WS_CAPTION, WS_CHILD,
+    BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_OWNERDRAW, BS_PUSHBUTTON, BringWindowToTop,
+    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CW_USEDEFAULT,
+    CallWindowProcW, CreateMenu, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, DrawMenuBar, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
+    ES_PASSWORD, ES_READONLY, ES_WANTRETURN, EnableMenuItem, GWL_STYLE, GWLP_USERDATA,
+    GWLP_WNDPROC, GetCursorPos, GetMenu, GetMessageW, GetSubMenu, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, IDYES, IsDialogMessageW, IsIconic, KillTimer, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+    MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MINMAXINFO,
+    MessageBoxW, PostQuitMessage, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow,
+    SetMenu, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenuEx, TranslateMessage, WM_CLEAR, WM_CLOSE,
+    WM_COMMAND, WM_CONTEXTMENU, WM_COPY, WM_CTLCOLORSTATIC, WM_CUT, WM_DESTROY, WM_DPICHANGED,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT, WM_GETMINMAXINFO, WM_KEYDOWN, WM_NOTIFY, WM_PAINT,
+    WM_PASTE, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WM_UNDO, WS_BORDER, WS_CAPTION, WS_CHILD,
     WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_GROUP, WS_OVERLAPPEDWINDOW,
     WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
@@ -74,6 +88,7 @@ const IDC_RESTORE: i32 = 126;
 const IDC_SETTINGS: i32 = 127;
 const IDC_COPY_URL: i32 = 128;
 
+const STATE_COLUMN: i32 = 6;
 const ACTIONS_COLUMN: i32 = 7;
 
 const DLG_OK: i32 = 1;
@@ -143,9 +158,15 @@ impl AppState {
 pub fn run() -> Result<(), String> {
     #[cfg(windows)]
     {
-        // SAFETY: process-wide DPI awareness setting; failure means it was already set.
+        // ComCtl32 v6 is activated by the embedded application manifest; initialize the
+        // standard and ListView control classes explicitly for Server 2016/1607 reliability.
+        let common_controls = INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES,
+        };
+        // SAFETY: common_controls is initialized with its size and valid class flags.
         unsafe {
-            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            InitCommonControlsEx(&common_controls);
         }
         win::register_class(CLASS_NAME, Some(main_wndproc))?;
         let title = crate::wide("Husk");
@@ -158,8 +179,8 @@ pub fn run() -> Result<(), String> {
                 WS_OVERLAPPEDWINDOW,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                1060,
-                620,
+                1120,
+                680,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 win::module_handle(),
@@ -172,6 +193,7 @@ pub fn run() -> Result<(), String> {
                 std::io::Error::last_os_error()
             ));
         }
+        win::apply_window_framing(hwnd);
         let state = Box::into_raw(Box::new(AppState::new()));
         win::set_user_data(hwnd, state as isize);
         create_main_controls(hwnd);
@@ -210,7 +232,6 @@ pub fn run() -> Result<(), String> {
 fn create_main_controls(hwnd: HWND) {
     let list_style = WS_CHILD
         | WS_VISIBLE
-        | WS_BORDER
         | WS_TABSTOP
         | WS_VSCROLL
         | LVS_REPORT
@@ -221,7 +242,7 @@ fn create_main_controls(hwnd: HWND) {
         "SysListView32",
         "",
         list_style,
-        WS_EX_CLIENTEDGE,
+        0,
         IDC_LIST,
         0,
         0,
@@ -230,25 +251,25 @@ fn create_main_controls(hwnd: HWND) {
     );
     configure_application_list(list);
     for (index, (title, width)) in [
-        ("Name", 140),
-        ("Publisher", 110),
-        ("Executable", 250),
-        ("Isolation", 85),
-        ("Identity", 115),
-        ("Network", 75),
-        ("State", 120),
-        ("Actions", 80),
+        ("Name", 150),
+        ("Publisher", 120),
+        ("Executable", 240),
+        ("Isolation", 92),
+        ("Identity", 120),
+        ("Network", 80),
+        ("State", 140),
+        ("Actions", 92),
     ]
     .iter()
     .enumerate()
     {
         list_add_column(list, index as i32, title, win::dpi_scale(hwnd, *width));
     }
-    win::child(
+    let status = win::child(
         hwnd,
         "STATIC",
         LOADING_APPLICATIONS,
-        WS_CHILD | WS_VISIBLE,
+        WS_CHILD | WS_VISIBLE | SS_NOPREFIX | SS_CENTERIMAGE,
         0,
         IDC_STATUS,
         0,
@@ -256,11 +277,12 @@ fn create_main_controls(hwnd: HWND) {
         10,
         10,
     );
+    win::set_font_role(status, win::FontRole::Title);
     win::child(
         hwnd,
         "STATIC",
         "Select an application to view details.",
-        WS_CHILD | WS_VISIBLE | WS_BORDER,
+        WS_CHILD | WS_VISIBLE | SS_NOPREFIX | SS_EDITCONTROL,
         0,
         IDC_DETAILS,
         0,
@@ -268,11 +290,11 @@ fn create_main_controls(hwnd: HWND) {
         10,
         10,
     );
-    win::child(
+    let disclaimer = win::child(
         hwnd,
         "STATIC",
         BEST_EFFORT_DISCLAIMER,
-        WS_CHILD | WS_VISIBLE,
+        WS_CHILD | WS_VISIBLE | SS_NOPREFIX | SS_EDITCONTROL,
         0,
         IDC_DISCLAIMER,
         0,
@@ -280,14 +302,15 @@ fn create_main_controls(hwnd: HWND) {
         10,
         10,
     );
-    button(hwnd, "Add", IDC_ADD, 0, 0, 10, 10, false);
-    button(hwnd, "Launch", IDC_LAUNCH, 0, 0, 10, 10, false);
-    button(hwnd, "Terminate", IDC_TERMINATE, 0, 0, 10, 10, false);
-    button(hwnd, "Explorer++ VFS…", IDC_VFS, 0, 0, 10, 10, false);
-    button(hwnd, "Copy VNC URL", IDC_COPY_URL, 0, 0, 10, 10, false);
-    button(hwnd, "Backup…", IDC_BACKUP, 0, 0, 10, 10, false);
-    button(hwnd, "Restore…", IDC_RESTORE, 0, 0, 10, 10, false);
-    button(hwnd, "Remove", IDC_REMOVE, 0, 0, 10, 10, false);
+    win::set_font_role(disclaimer, win::FontRole::Small);
+    action_button(hwnd, "Add", IDC_ADD);
+    action_button(hwnd, "Launch", IDC_LAUNCH);
+    action_button(hwnd, "Terminate", IDC_TERMINATE);
+    action_button(hwnd, "Explorer++ VFS…", IDC_VFS);
+    action_button(hwnd, "Copy VNC URL", IDC_COPY_URL);
+    action_button(hwnd, "Backup…", IDC_BACKUP);
+    action_button(hwnd, "Restore…", IDC_RESTORE);
+    action_button(hwnd, "Remove", IDC_REMOVE);
     let applications = menu_popup(&[
         (MF_STRING, IDC_ADD, "&Add application..."),
         (MF_SEPARATOR, 0, ""),
@@ -315,18 +338,7 @@ fn create_main_controls(hwnd: HWND) {
             SetMenu(hwnd, menu);
         }
     }
-    win::child(
-        hwnd,
-        "BUTTON",
-        "Retry",
-        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON as u32,
-        0,
-        IDC_RETRY,
-        0,
-        0,
-        10,
-        10,
-    );
+    action_button(hwnd, "Retry", IDC_RETRY);
 }
 
 fn menu_popup(items: &[(u32, i32, &str)]) -> *mut core::ffi::c_void {
@@ -353,85 +365,239 @@ fn menu_popup(items: &[(u32, i32, &str)]) -> *mut core::ffi::c_void {
     menu
 }
 
+#[derive(Clone, Copy)]
+struct MainRects {
+    status: RECT,
+    retry: RECT,
+    list: RECT,
+    details_card: RECT,
+    details_text: RECT,
+    disclaimer: RECT,
+    toolbar_y: i32,
+    toolbar_h: i32,
+    margin: i32,
+}
+
+fn main_rects(hwnd: HWND) -> MainRects {
+    let (cw, ch) = win::client_size(hwnd);
+    let s = |value: i32| win::dpi_scale(hwnd, value);
+    let margin = s(20);
+    let gap = s(12);
+    let status_h = s(28);
+    let toolbar_h = s(32);
+    let details_h = s(108);
+    let disclaimer_h = s(34);
+    let retry_width = s(78);
+    let retry = RECT {
+        left: cw - margin - retry_width,
+        top: margin,
+        right: cw - margin,
+        bottom: margin + status_h,
+    };
+    let status = RECT {
+        left: margin,
+        top: margin,
+        right: (retry.left - gap).max(margin),
+        bottom: margin + status_h,
+    };
+    let toolbar_y = margin + status_h + gap;
+    let details_bottom = ch - margin - disclaimer_h - gap;
+    let details_card = RECT {
+        left: margin,
+        top: (details_bottom - details_h).max(toolbar_y + toolbar_h + gap),
+        right: cw - margin,
+        bottom: details_bottom,
+    };
+    let details_inset_x = s(14);
+    let details_inset_y = s(10);
+    let details_text = RECT {
+        left: details_card.left + details_inset_x,
+        top: details_card.top + details_inset_y,
+        right: details_card.right - details_inset_x,
+        bottom: details_card.bottom - details_inset_y,
+    };
+    let list_top = toolbar_y + toolbar_h + gap;
+    let list = RECT {
+        left: margin,
+        top: list_top,
+        right: cw - margin,
+        bottom: (details_card.top - gap).max(list_top + s(80)),
+    };
+    let disclaimer = RECT {
+        left: margin,
+        top: ch - margin - disclaimer_h,
+        right: cw - margin,
+        bottom: ch - margin,
+    };
+    MainRects {
+        status,
+        retry,
+        list,
+        details_card,
+        details_text,
+        disclaimer,
+        toolbar_y,
+        toolbar_h,
+        margin,
+    }
+}
+
+fn place_control(parent: HWND, id: i32, rect: RECT) {
+    win::place(
+        win::hwnd_from_id(parent, id),
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+    );
+}
+
 fn layout_main(hwnd: HWND) {
     let (cw, ch) = win::client_size(hwnd);
     if cw <= 0 || ch <= 0 {
         return;
     }
+    let rects = main_rects(hwnd);
+    place_control(hwnd, IDC_STATUS, rects.status);
+    place_control(hwnd, IDC_RETRY, rects.retry);
+    place_control(hwnd, IDC_LIST, rects.list);
+    place_control(hwnd, IDC_DETAILS, rects.details_text);
+    place_control(hwnd, IDC_DISCLAIMER, rects.disclaimer);
+
     let s = |value: i32| win::dpi_scale(hwnd, value);
-    let margin = s(12);
     let gap = s(8);
-    let status_h = s(24);
-    let toolbar_h = s(28);
-    let details_h = s(100);
-    let disclaimer_h = s(34);
-
-    let disclaimer = win::hwnd_from_id(hwnd, IDC_DISCLAIMER);
-    win::place(
-        disclaimer,
-        margin,
-        ch - margin - disclaimer_h,
-        cw - 2 * margin,
-        disclaimer_h,
-    );
-
-    let retry = win::hwnd_from_id(hwnd, IDC_RETRY);
-    let retry_width = s(80);
-    let status = win::hwnd_from_id(hwnd, IDC_STATUS);
-    let status_width = cw - 2 * margin - retry_width - gap;
-    win::place(status, margin, margin, status_width, status_h);
-    win::place(
-        retry,
-        margin + status_width + gap,
-        margin,
-        retry_width,
-        status_h - s(2),
-    );
-    let toolbar_y = margin + status_h + gap;
-    let toolbar_widths = [
-        (IDC_ADD, s(72)),
-        (IDC_LAUNCH, s(72)),
-        (IDC_TERMINATE, s(90)),
-        (IDC_VFS, s(138)),
-        (IDC_COPY_URL, s(118)),
-        (IDC_BACKUP, s(82)),
-        (IDC_RESTORE, s(82)),
-        (IDC_REMOVE, s(82)),
+    let group_gap = s(18);
+    let toolbar_groups: [&[(i32, i32)]; 3] = [
+        &[(IDC_LAUNCH, s(88)), (IDC_TERMINATE, s(96))],
+        &[(IDC_VFS, s(146)), (IDC_COPY_URL, s(122))],
+        &[
+            (IDC_ADD, s(78)),
+            (IDC_BACKUP, s(88)),
+            (IDC_RESTORE, s(88)),
+            (IDC_REMOVE, s(88)),
+        ],
     ];
-    let mut toolbar_x = margin;
-    for (id, width) in toolbar_widths {
-        win::place(
-            win::hwnd_from_id(hwnd, id),
-            toolbar_x,
-            toolbar_y,
-            width,
-            toolbar_h,
-        );
-        toolbar_x += width + gap;
+    let mut toolbar_x = rects.margin;
+    for (group_index, group) in toolbar_groups.iter().enumerate() {
+        if group_index > 0 {
+            toolbar_x += group_gap;
+        }
+        for &(id, width) in group.iter() {
+            win::place(
+                win::hwnd_from_id(hwnd, id),
+                toolbar_x,
+                rects.toolbar_y,
+                width,
+                rects.toolbar_h,
+            );
+            toolbar_x += width + gap;
+        }
     }
-    let list = win::hwnd_from_id(hwnd, IDC_LIST);
-    let list_y = toolbar_y + toolbar_h + gap;
-    let list_bottom = ch - margin - disclaimer_h - gap - details_h - gap;
-    let list_height = (list_bottom - list_y).max(s(80));
-    win::place(list, margin, list_y, cw - 2 * margin, list_height);
-    win::place(
-        win::hwnd_from_id(hwnd, IDC_DETAILS),
-        margin,
-        list_y + list_height + gap,
-        cw - 2 * margin,
-        details_h,
-    );
+}
+
+fn paint_main_window(hwnd: HWND) {
+    let mut paint: PAINTSTRUCT = unsafe { std::mem::zeroed() };
+    // SAFETY: hwnd is live; BeginPaint/EndPaint are balanced around GDI drawing.
+    let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
+    if hdc.is_null() {
+        return;
+    }
+    let (cw, ch) = win::client_size(hwnd);
+    let client = RECT {
+        left: 0,
+        top: 0,
+        right: cw,
+        bottom: ch,
+    };
+    let rects = main_rects(hwnd);
+    let radius = win::dpi_scale(hwnd, 12);
+    // SAFETY: cached GDI brushes/pens are live for the process; objects are restored/deleted.
+    unsafe {
+        FillRect(hdc, &client, win::solid_brush(win::THEME_BG) as _);
+        let pen = CreatePen(PS_SOLID, 1, win::THEME_LINE);
+        let old_brush = SelectObject(hdc, win::solid_brush(win::THEME_SURFACE) as _);
+        let old_pen = if pen.is_null() {
+            SelectObject(hdc, GetStockObject(NULL_PEN))
+        } else {
+            SelectObject(hdc, pen as _)
+        };
+        RoundRect(
+            hdc,
+            rects.details_card.left,
+            rects.details_card.top,
+            rects.details_card.right,
+            rects.details_card.bottom,
+            radius,
+            radius,
+        );
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        if !pen.is_null() {
+            DeleteObject(pen as _);
+        }
+        EndPaint(hwnd, &paint);
+    }
 }
 
 fn configure_application_list(list: HWND) {
-    // SAFETY: list is a live ListView control; wParam 0 sets the supplied extended styles.
+    // SAFETY: list is a live ListView control; all messages use documented wParam/lParam.
     unsafe {
         SendMessageW(
             list,
             LVM_SETEXTENDEDLISTVIEWSTYLE,
             0,
-            (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize,
+            (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP) as isize,
         );
+        SendMessageW(list, LVM_SETBKCOLOR, 0, win::THEME_SURFACE as isize);
+        SendMessageW(list, LVM_SETTEXTBKCOLOR, 0, win::THEME_SURFACE as isize);
+        SendMessageW(list, LVM_SETTEXTCOLOR, 0, win::THEME_TEXT as isize);
+        let header = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+        if !header.is_null() {
+            win::set_font_role(header, win::FontRole::Strong);
+        }
+    }
+    set_list_row_height(list);
+}
+
+static LIST_IMAGES: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
+
+fn set_list_row_height(list: HWND) {
+    let height = win::dpi_scale(list, 30).max(1);
+    let images = unsafe { ImageList_Create(1, height, ILC_COLOR32, 1, 1) };
+    if images == 0 {
+        return;
+    }
+    let old = {
+        let map = LIST_IMAGES.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap_or_else(|error| error.into_inner());
+        guard.insert(list as isize, images)
+    };
+    // SAFETY: list is live and images is a live image list handle.
+    unsafe {
+        SendMessageW(
+            list,
+            LVM_SETIMAGELIST,
+            LVSIL_SMALL as usize,
+            images as isize,
+        );
+        if let Some(old) = old {
+            ImageList_Destroy(old);
+        }
+    }
+}
+
+fn clear_list_row_height(list: HWND) {
+    let old = LIST_IMAGES.get().and_then(|map| {
+        map.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&(list as isize))
+    });
+    if let Some(old) = old {
+        // SAFETY: list is live during WM_DESTROY; image list is no longer referenced.
+        unsafe {
+            SendMessageW(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, 0);
+            ImageList_Destroy(old);
+        }
     }
 }
 
@@ -484,6 +650,326 @@ fn list_add_row(list: HWND, row: i32, cells: &[String]) {
             );
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionTone {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+fn action_tone(id: i32) -> ActionTone {
+    match id {
+        IDC_LAUNCH => ActionTone::Primary,
+        IDC_TERMINATE | IDC_REMOVE => ActionTone::Danger,
+        _ => ActionTone::Secondary,
+    }
+}
+
+fn draw_action_button(lparam: LPARAM) -> LRESULT {
+    let item = lparam as *const DRAWITEMSTRUCT;
+    if item.is_null() {
+        return 0;
+    }
+    // SAFETY: lparam is a live DRAWITEMSTRUCT supplied for the owner-draw button.
+    let item = unsafe { &*item };
+    if item.CtlType != ODT_BUTTON {
+        return 0;
+    }
+    let disabled = item.itemState & (ODS_DISABLED | ODS_GRAYED) != 0;
+    let pressed = item.itemState & ODS_SELECTED != 0;
+    let (background, border, foreground) = if disabled {
+        match action_tone(item.CtlID as i32) {
+            ActionTone::Primary => (
+                win::THEME_DISABLED_BG,
+                win::THEME_BORDER,
+                win::THEME_DISABLED_TEXT,
+            ),
+            _ => (
+                win::THEME_SURFACE_MUTED,
+                win::THEME_LINE,
+                win::THEME_DISABLED_TEXT,
+            ),
+        }
+    } else {
+        match action_tone(item.CtlID as i32) {
+            ActionTone::Primary => {
+                if pressed {
+                    (
+                        win::THEME_ACCENT_PRESSED,
+                        win::THEME_ACCENT_PRESSED,
+                        win::THEME_SURFACE,
+                    )
+                } else {
+                    (win::THEME_ACCENT, win::THEME_ACCENT, win::THEME_SURFACE)
+                }
+            }
+            ActionTone::Danger => {
+                if pressed {
+                    (
+                        win::THEME_DANGER_SOFT,
+                        win::THEME_DANGER_BORDER,
+                        win::THEME_DANGER,
+                    )
+                } else {
+                    (
+                        win::THEME_SURFACE,
+                        win::THEME_DANGER_BORDER,
+                        win::THEME_DANGER,
+                    )
+                }
+            }
+            ActionTone::Secondary => {
+                if pressed {
+                    (win::THEME_LINE, win::THEME_BORDER, win::THEME_TEXT)
+                } else {
+                    (win::THEME_SURFACE, win::THEME_BORDER, win::THEME_TEXT)
+                }
+            }
+        }
+    };
+    let radius = win::dpi_scale(item.hwndItem, 7);
+    let text = win::get_text(item.hwndItem);
+    let text_wide = crate::wide(&text);
+    // SAFETY: item.hDC, item.rcItem, and item.hwndItem are supplied by WM_DRAWITEM.
+    unsafe {
+        let brush = win::solid_brush(background);
+        let pen = CreatePen(PS_SOLID, 1, border);
+        let old_brush = SelectObject(item.hDC, brush as _);
+        let old_pen = if pen.is_null() {
+            SelectObject(item.hDC, GetStockObject(NULL_PEN))
+        } else {
+            SelectObject(item.hDC, pen as _)
+        };
+        RoundRect(
+            item.hDC,
+            item.rcItem.left,
+            item.rcItem.top,
+            item.rcItem.right,
+            item.rcItem.bottom,
+            radius,
+            radius,
+        );
+        SelectObject(item.hDC, old_brush);
+        SelectObject(item.hDC, old_pen);
+        if !pen.is_null() {
+            DeleteObject(pen as _);
+        }
+        let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as isize;
+        let old_font = if font != 0 {
+            SelectObject(item.hDC, font as _)
+        } else {
+            SelectObject(
+                item.hDC,
+                win::ui_font(win::dpi_for_window(item.hwndItem), win::FontRole::Strong) as _,
+            )
+        };
+        SetBkMode(item.hDC, TRANSPARENT as i32);
+        SetTextColor(item.hDC, foreground);
+        let mut text_rect = item.rcItem;
+        if pressed {
+            text_rect.top += 1;
+            text_rect.bottom += 1;
+        }
+        DrawTextW(
+            item.hDC,
+            text_wide.as_ptr(),
+            -1,
+            &mut text_rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(item.hDC, old_font);
+        if item.itemState & ODS_FOCUS != 0 && !disabled {
+            let mut focus = item.rcItem;
+            focus.left += 3;
+            focus.top += 3;
+            focus.right -= 3;
+            focus.bottom -= 3;
+            DrawFocusRect(item.hDC, &focus);
+        }
+    }
+    1
+}
+
+fn instance_text_color(state: &str) -> u32 {
+    match state {
+        "Running" => win::THEME_SUCCESS,
+        "Minimized" => win::THEME_WARNING,
+        "Terminated as unauthorized" => win::THEME_DANGER,
+        _ => win::THEME_MUTED,
+    }
+}
+
+fn draw_state_pill(hdc: HDC, list: HWND, row: usize, state: &str) {
+    let mut cell = RECT {
+        left: LVIR_BOUNDS as i32,
+        top: STATE_COLUMN,
+        ..Default::default()
+    };
+    // SAFETY: list is live and cell is a valid in/out RECT for LVM_GETSUBITEMRECT.
+    let ok = unsafe {
+        SendMessageW(
+            list,
+            LVM_GETSUBITEMRECT,
+            row,
+            &mut cell as *mut RECT as isize,
+        )
+    };
+    if ok == 0 || cell.right <= cell.left || cell.bottom <= cell.top {
+        return;
+    }
+    let (background, foreground) = match state {
+        "Running" => (win::THEME_SUCCESS_SOFT, win::THEME_SUCCESS),
+        "Minimized" => (win::THEME_WARNING_SOFT, win::THEME_WARNING),
+        "Terminated as unauthorized" => (win::THEME_DANGER_SOFT, win::THEME_DANGER),
+        _ => (win::THEME_NEUTRAL_SOFT, win::THEME_MUTED),
+    };
+    let text = crate::wide(state);
+    let pad_x = win::dpi_scale(list, 8);
+    let pad_y = win::dpi_scale(list, 4);
+    let list_font = unsafe { SendMessageW(list, WM_GETFONT, 0, 0) as isize };
+    // SAFETY: hdc comes from the ListView custom-draw notification; GDI objects are restored.
+    unsafe {
+        FillRect(hdc, &cell, win::solid_brush(win::THEME_SURFACE) as _);
+        let font = if list_font != 0 {
+            list_font
+        } else {
+            win::ui_font(win::dpi_for_window(list), win::FontRole::Body)
+        };
+        let old_font = SelectObject(hdc, font as _);
+        SetBkMode(hdc, TRANSPARENT as i32);
+        let mut measured = RECT::default();
+        DrawTextW(
+            hdc,
+            text.as_ptr(),
+            -1,
+            &mut measured,
+            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let available = (cell.right - cell.left - 2 * pad_x).max(1);
+        let pill_width = ((measured.right - measured.left) + 2 * pad_x).min(available);
+        let pill_height = (cell.bottom - cell.top - 2 * pad_y).max(1);
+        let pill_left = cell.left + pad_x;
+        let pill = RECT {
+            left: pill_left,
+            top: cell.top + ((cell.bottom - cell.top) - pill_height) / 2,
+            right: pill_left + pill_width,
+            bottom: cell.top + ((cell.bottom - cell.top) - pill_height) / 2 + pill_height,
+        };
+        let pen = CreatePen(PS_SOLID, 1, background);
+        let old_brush = SelectObject(hdc, win::solid_brush(background) as _);
+        let old_pen = if pen.is_null() {
+            SelectObject(hdc, GetStockObject(NULL_PEN))
+        } else {
+            SelectObject(hdc, pen as _)
+        };
+        RoundRect(
+            hdc,
+            pill.left,
+            pill.top,
+            pill.right,
+            pill.bottom,
+            pill_height,
+            pill_height,
+        );
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        if !pen.is_null() {
+            DeleteObject(pen as _);
+        }
+        SetTextColor(hdc, foreground);
+        let mut text_rect = pill;
+        text_rect.left += pad_x;
+        text_rect.right -= pad_x;
+        DrawTextW(
+            hdc,
+            text.as_ptr(),
+            -1,
+            &mut text_rect,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        SelectObject(hdc, old_font);
+    }
+}
+
+fn handle_application_custom_draw(lparam: LPARAM, app: &AppState) -> LRESULT {
+    // SAFETY: lparam is a live NMLVCUSTOMDRAW for the ListView's NM_CUSTOMDRAW notification.
+    let draw = unsafe { &mut *(lparam as *mut NMLVCUSTOMDRAW) };
+    let stage = draw.nmcd.dwDrawStage;
+    if stage == CDDS_PREPAINT {
+        return CDRF_NOTIFYITEMDRAW as LRESULT;
+    }
+    if stage == CDDS_ITEMPREPAINT {
+        return (CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT) as LRESULT;
+    }
+    if stage & CDDS_SUBITEM != 0 && stage & CDDS_ITEMPREPAINT != 0 {
+        if draw.nmcd.uItemState & CDIS_SELECTED == 0 {
+            if draw.iSubItem == STATE_COLUMN {
+                let row = draw.nmcd.dwItemSpec;
+                if let Some(profile) = app.profiles.get(row) {
+                    draw.clrText = instance_text_color(instance_state_for(app, &profile.id));
+                    return CDRF_NEWFONT as LRESULT;
+                }
+            }
+            if draw.iSubItem == ACTIONS_COLUMN {
+                draw.clrText = win::THEME_ACCENT;
+                return CDRF_NEWFONT as LRESULT;
+            }
+        }
+        return CDRF_DODEFAULT as LRESULT;
+    }
+    if stage == CDDS_ITEMPOSTPAINT {
+        let list = draw.nmcd.hdr.hwndFrom;
+        let row = draw.nmcd.dwItemSpec as i32;
+        if row >= 0 {
+            if draw.nmcd.uItemState & CDIS_SELECTED == 0
+                && let Some(profile) = app.profiles.get(row as usize)
+            {
+                draw_state_pill(
+                    draw.nmcd.hdc,
+                    list,
+                    row as usize,
+                    instance_state_for(app, &profile.id),
+                );
+            }
+            let mut item_rect = RECT {
+                left: LVIR_BOUNDS as i32,
+                ..Default::default()
+            };
+            // SAFETY: list is live; item_rect is an in/out RECT for LVM_GETITEMRECT.
+            let ok = unsafe {
+                SendMessageW(
+                    list,
+                    LVM_GETITEMRECT,
+                    row as usize,
+                    &mut item_rect as *mut RECT as isize,
+                )
+            };
+            if ok != 0 {
+                let (width, _) = win::client_size(list);
+                let line = RECT {
+                    left: 0,
+                    top: item_rect.bottom - 1,
+                    right: width,
+                    bottom: item_rect.bottom,
+                };
+                if line.top >= item_rect.top {
+                    let color = if draw.nmcd.uItemState & CDIS_SELECTED != 0 {
+                        win::THEME_ACCENT_SOFT
+                    } else {
+                        win::THEME_LINE
+                    };
+                    // SAFETY: hdc is supplied by the custom-draw notification.
+                    unsafe {
+                        FillRect(draw.nmcd.hdc, &line, win::solid_brush(color) as _);
+                    }
+                }
+            }
+        }
+        return CDRF_DODEFAULT as LRESULT;
+    }
+    CDRF_DODEFAULT as LRESULT
 }
 
 fn message_box(parent: HWND, text: &str, caption: &str, flags: u32) -> i32 {
@@ -1165,30 +1651,45 @@ unsafe extern "system" fn main_wndproc(
         return win::default_proc(hwnd, msg, wparam, lparam);
     }
     match msg {
-        WM_SIZE => {
-            layout_main(hwnd);
-            0
-        }
-        WM_DPICHANGED => {
-            let suggested = lparam as *const RECT;
-            if !suggested.is_null() {
-                let rect = unsafe { *suggested };
-                // SAFETY: suggested rect is supplied by DefWindowProc for WM_DPICHANGED.
-                unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        std::ptr::null_mut(),
-                        rect.left,
-                        rect.top,
-                        rect.right - rect.left,
-                        rect.bottom - rect.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-                layout_main(hwnd);
+        WM_GETMINMAXINFO => {
+            let _ = win::default_proc(hwnd, msg, wparam, lparam);
+            if lparam != 0 {
+                // SAFETY: lparam is a MINMAXINFO supplied by DefWindowProc.
+                let info = unsafe { &mut *(lparam as *mut MINMAXINFO) };
+                info.ptMinTrackSize.x = win::dpi_scale(hwnd, 940);
+                info.ptMinTrackSize.y = win::dpi_scale(hwnd, 560);
             }
             0
         }
+        WM_SIZE => {
+            layout_main(hwnd);
+            // SAFETY: hwnd is live; repaint the details card after child controls move.
+            unsafe {
+                InvalidateRect(hwnd, std::ptr::null(), 1);
+            }
+            0
+        }
+        WM_DPICHANGED => {
+            win::apply_suggested_rect(hwnd, lparam);
+            let dpi = win::dpi_for_window(hwnd);
+            win::refresh_fonts(hwnd, dpi);
+            let list = win::hwnd_from_id(hwnd, IDC_LIST);
+            if !list.is_null() {
+                set_list_row_height(list);
+            }
+            layout_main(hwnd);
+            // SAFETY: hwnd is live; repaint the scaled details card.
+            unsafe {
+                InvalidateRect(hwnd, std::ptr::null(), 1);
+            }
+            0
+        }
+        WM_PAINT => {
+            paint_main_window(hwnd);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_DRAWITEM => draw_action_button(lparam),
         WM_COMMAND => {
             let id = win::lo_word(wparam) as i32;
             let notification = win::hi_word(wparam);
@@ -1202,7 +1703,10 @@ unsafe extern "system" fn main_wndproc(
             if lparam != 0 {
                 let header = unsafe { &*(lparam as *const NMHDR) };
                 let list = win::hwnd_from_id(hwnd, IDC_LIST);
-                if header.hwndFrom == list && header.code == LVN_ITEMCHANGED {
+                if header.hwndFrom == list && header.code == NM_CUSTOMDRAW {
+                    let app = unsafe { &*pointer };
+                    return handle_application_custom_draw(lparam, app);
+                } else if header.hwndFrom == list && header.code == LVN_ITEMCHANGED {
                     let change = unsafe { &*(lparam as *const NMLISTVIEW) };
                     let selection_changed = change.uChanged & LVIF_STATE != 0
                         && (change.uOldState ^ change.uNewState) & LVIS_SELECTED != 0;
@@ -1279,6 +1783,10 @@ unsafe extern "system" fn main_wndproc(
             0
         }
         WM_DESTROY => {
+            let list = win::hwnd_from_id(hwnd, IDC_LIST);
+            if !list.is_null() {
+                clear_list_row_height(list);
+            }
             // SAFETY: timer and message loop belong to this window.
             unsafe {
                 KillTimer(hwnd, TIMER_ID);
@@ -1865,6 +2373,7 @@ fn create_dialog(
         ));
     }
     let _ = background;
+    win::apply_window_framing(hwnd);
     Ok(hwnd)
 }
 
@@ -1903,6 +2412,25 @@ fn button(
         width,
         height,
     )
+}
+
+fn action_button(parent: HWND, text: &str, id: i32) -> HWND {
+    let hwnd = win::child(
+        parent,
+        "BUTTON",
+        text,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+        0,
+        id,
+        0,
+        0,
+        10,
+        10,
+    );
+    if !hwnd.is_null() {
+        win::set_font_role(hwnd, win::FontRole::Strong);
+    }
+    hwnd
 }
 
 const EDIT_MENU_UNDO: usize = 1;
@@ -2405,6 +2933,11 @@ unsafe extern "system" fn settings_wndproc(
             }
             0
         }
+        WM_DPICHANGED => {
+            win::apply_suggested_rect(hwnd, lparam);
+            win::refresh_fonts(hwnd, win::dpi_for_window(hwnd));
+            0
+        }
         WM_CLOSE => {
             // SAFETY: closing the dialog ends its modal loop.
             unsafe {
@@ -2549,6 +3082,11 @@ unsafe extern "system" fn allowed_users_wndproc(
                     _ => {}
                 }
             }
+            0
+        }
+        WM_DPICHANGED => {
+            win::apply_suggested_rect(hwnd, lparam);
+            win::refresh_fonts(hwnd, win::dpi_for_window(hwnd));
             0
         }
         WM_CLOSE => {
@@ -2976,6 +3514,11 @@ unsafe extern "system" fn profile_wndproc(
             }
             0
         }
+        WM_DPICHANGED => {
+            win::apply_suggested_rect(hwnd, lparam);
+            win::refresh_fonts(hwnd, win::dpi_for_window(hwnd));
+            0
+        }
         WM_CLOSE => {
             // SAFETY: closing the dialog ends its modal loop.
             unsafe {
@@ -3152,6 +3695,11 @@ unsafe extern "system" fn destructive_wndproc(
             }
             0
         }
+        WM_DPICHANGED => {
+            win::apply_suggested_rect(hwnd, lparam);
+            win::refresh_fonts(hwnd, win::dpi_for_window(hwnd));
+            0
+        }
         WM_CLOSE => {
             // SAFETY: closing the dialog ends its modal loop.
             unsafe {
@@ -3306,6 +3854,11 @@ unsafe extern "system" fn identity_wndproc(
                     _ => {}
                 }
             }
+            0
+        }
+        WM_DPICHANGED => {
+            win::apply_suggested_rect(hwnd, lparam);
+            win::refresh_fonts(hwnd, win::dpi_for_window(hwnd));
             0
         }
         WM_CLOSE => {

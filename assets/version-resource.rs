@@ -23,6 +23,7 @@ fn write_version_resource(
     description: &str,
     internal_name: &str,
     original_filename: &str,
+    manifest: Option<&str>,
 ) -> PathBuf {
     let template = fs::read_to_string(template_path)
         .unwrap_or_else(|error| panic!("cannot read {template_path}: {error}"));
@@ -36,7 +37,14 @@ fn write_version_resource(
         .replace("@VERSION@", &version)
         .replace("@DESCRIPTION@", description)
         .replace("@INTERNALNAME@", internal_name)
-        .replace("@ORIGINALFILENAME@", original_filename);
+        .replace("@ORIGINALFILENAME@", original_filename)
+        .replace(
+            "@MANIFEST@",
+            manifest
+                .map(|path| format!("1 24 \"{path}\""))
+                .unwrap_or_default()
+                .as_str(),
+        );
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let rc_path = out_dir.join(format!("{name}.rc"));
     fs::write(&rc_path, content)

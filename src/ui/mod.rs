@@ -561,22 +561,339 @@ pub fn default_store() -> Store {
 
 #[cfg(windows)]
 pub(crate) mod win {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        COLOR_BTNFACE, DEFAULT_GUI_FONT, GetStockObject, GetSysColorBrush,
+        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
+        DEFAULT_GUI_FONT, DEFAULT_PITCH, EnumFontFamiliesExW, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD,
+        GetDC, GetStockObject, HDC, LOGFONTW, OUT_DEFAULT_PRECIS, ReleaseDC, SetBkMode,
+        SetTextColor, TEXTMETRICW, TRANSPARENT,
     };
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleHandleW, GetProcAddress, LoadLibraryW,
+    };
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetActiveWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GW_OWNER, GWLP_USERDATA,
-        GetClientRect, GetDlgItem, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-        GetWindowTextLengthW, GetWindowTextW, IDC_ARROW, IsDialogMessageW, IsIconic, IsWindow,
-        LoadCursorW, MSG, MoveWindow, RegisterClassExW, SW_RESTORE, SW_SHOW, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WM_CTLCOLORSTATIC,
-        WNDCLASSEXW, WNDPROC,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GW_CHILD, GW_HWNDNEXT,
+        GW_OWNER, GWLP_USERDATA, GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW, GetWindow,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IDC_ARROW,
+        IsDialogMessageW, IsIconic, IsWindow, LoadCursorW, MSG, MoveWindow, RegisterClassExW,
+        SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW,
+        ShowWindow, TranslateMessage, WM_CTLCOLORSTATIC, WM_SETFONT, WNDCLASSEXW, WNDPROC,
     };
+
+    pub const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
+        red as u32 | (green as u32) << 8 | (blue as u32) << 16
+    }
+
+    pub const THEME_BG: COLORREF = rgb(243, 244, 246);
+    pub const THEME_SURFACE: COLORREF = rgb(255, 255, 255);
+    pub const THEME_SURFACE_MUTED: COLORREF = rgb(249, 250, 251);
+    pub const THEME_BORDER: COLORREF = rgb(209, 213, 219);
+    pub const THEME_LINE: COLORREF = rgb(229, 231, 235);
+    pub const THEME_TEXT: COLORREF = rgb(17, 24, 39);
+    pub const THEME_MUTED: COLORREF = rgb(107, 114, 128);
+    pub const THEME_ACCENT: COLORREF = rgb(37, 99, 235);
+    pub const THEME_ACCENT_PRESSED: COLORREF = rgb(30, 64, 175);
+    pub const THEME_ACCENT_SOFT: COLORREF = rgb(219, 234, 254);
+    pub const THEME_DANGER: COLORREF = rgb(185, 28, 28);
+    pub const THEME_DANGER_SOFT: COLORREF = rgb(254, 226, 226);
+    pub const THEME_DANGER_BORDER: COLORREF = rgb(252, 165, 165);
+    pub const THEME_WARNING: COLORREF = rgb(180, 83, 9);
+    pub const THEME_WARNING_SOFT: COLORREF = rgb(254, 243, 199);
+    pub const THEME_SUCCESS: COLORREF = rgb(22, 101, 52);
+    pub const THEME_SUCCESS_SOFT: COLORREF = rgb(220, 252, 231);
+    pub const THEME_NEUTRAL_SOFT: COLORREF = rgb(243, 244, 246);
+    pub const THEME_DISABLED_TEXT: COLORREF = rgb(75, 85, 99);
+    pub const THEME_DISABLED_BG: COLORREF = rgb(229, 231, 235);
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum FontRole {
+        Body = 0,
+        Strong = 1,
+        Title = 2,
+        Small = 3,
+    }
+
+    impl FontRole {
+        fn from_u8(value: u8) -> Self {
+            match value {
+                1 => Self::Strong,
+                2 => Self::Title,
+                3 => Self::Small,
+                _ => Self::Body,
+            }
+        }
+
+        fn spec(self) -> (u32, i32) {
+            match self {
+                Self::Body => (FW_NORMAL, 12),
+                Self::Strong => (FW_SEMIBOLD, 12),
+                Self::Title => (FW_SEMIBOLD, 17),
+                Self::Small => (FW_NORMAL, 11),
+            }
+        }
+    }
+
+    static BRUSH_CACHE: OnceLock<Mutex<HashMap<COLORREF, isize>>> = OnceLock::new();
+    static FONT_CACHE: OnceLock<Mutex<HashMap<(u32, u8), isize>>> = OnceLock::new();
+    static FONT_ROLES: OnceLock<Mutex<HashMap<isize, u8>>> = OnceLock::new();
+    static WINDOWS_BUILD: OnceLock<u32> = OnceLock::new();
+
+    pub fn solid_brush(color: COLORREF) -> isize {
+        let cache = BRUSH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+        *guard.entry(color).or_insert_with(|| {
+            // SAFETY: CreateSolidBrush returns a GDI brush owned by this process.
+            unsafe { CreateSolidBrush(color) as isize }
+        })
+    }
+
+    pub fn dpi_for_window(hwnd: HWND) -> u32 {
+        if hwnd.is_null() {
+            return 96;
+        }
+        // SAFETY: hwnd is a live window; GetDpiForWindow returns 0 if not applicable.
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        if dpi == 0 { 96 } else { dpi }
+    }
+
+    unsafe extern "system" fn found_font(
+        _font: *const LOGFONTW,
+        _metric: *const TEXTMETRICW,
+        _font_type: u32,
+        lparam: LPARAM,
+    ) -> i32 {
+        // SAFETY: lparam points to the local bool passed by font_face_exists.
+        unsafe {
+            *(lparam as *mut bool) = true;
+        }
+        0
+    }
+
+    fn font_face_exists(face: &str) -> bool {
+        // SAFETY: GetDC/ReleaseDC are balanced and the callback writes a local bool.
+        unsafe {
+            let dc = GetDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return false;
+            }
+            let mut logfont: LOGFONTW = std::mem::zeroed();
+            logfont.lfCharSet = DEFAULT_CHARSET;
+            for (slot, unit) in logfont.lfFaceName.iter_mut().zip(crate::wide(face).iter()) {
+                *slot = *unit;
+            }
+            let mut found = false;
+            EnumFontFamiliesExW(
+                dc,
+                &logfont,
+                Some(found_font),
+                &mut found as *mut bool as LPARAM,
+                0,
+            );
+            ReleaseDC(std::ptr::null_mut(), dc);
+            found
+        }
+    }
+
+    fn create_ui_font(dpi: u32, role: FontRole) -> isize {
+        let (weight, pixel_height) = role.spec();
+        let height = -((pixel_height * dpi as i32 + 48) / 96).max(1);
+        let face = ["Segoe UI", "Tahoma", "MS Shell Dlg"]
+            .into_iter()
+            .find(|face| font_face_exists(face))
+            .unwrap_or("MS Shell Dlg");
+        let face_wide = crate::wide(face);
+        // SAFETY: face_wide is NUL-terminated for the duration of the call.
+        let font = unsafe {
+            CreateFontW(
+                height,
+                0,
+                0,
+                0,
+                weight as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                OUT_DEFAULT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32,
+                CLEARTYPE_QUALITY as u32,
+                (DEFAULT_PITCH | FF_DONTCARE) as u32,
+                face_wide.as_ptr(),
+            )
+        };
+        if font.is_null() {
+            stock_font()
+        } else {
+            font as isize
+        }
+    }
+
+    pub fn ui_font(dpi: u32, role: FontRole) -> isize {
+        let cache = FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+        *guard
+            .entry((dpi, role as u8))
+            .or_insert_with(|| create_ui_font(dpi, role))
+    }
+
+    pub fn set_font_role(hwnd: HWND, role: FontRole) {
+        if hwnd.is_null() {
+            return;
+        }
+        let roles = FONT_ROLES.get_or_init(|| Mutex::new(HashMap::new()));
+        roles
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(hwnd as isize, role as u8);
+        let font = ui_font(dpi_for_window(hwnd), role);
+        // SAFETY: hwnd is a valid control; font is a live HFONT owned by the process.
+        unsafe {
+            SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
+        }
+    }
+
+    pub fn refresh_fonts(hwnd: HWND, dpi: u32) {
+        let mut child = unsafe { GetWindow(hwnd, GW_CHILD) };
+        while !child.is_null() {
+            let role = {
+                let roles = FONT_ROLES.get_or_init(|| Mutex::new(HashMap::new()));
+                roles
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(&(child as isize))
+                    .copied()
+                    .unwrap_or(FontRole::Body as u8)
+            };
+            let font = ui_font(dpi, FontRole::from_u8(role));
+            // SAFETY: child is a live window; font is a live HFONT owned by the process.
+            unsafe {
+                SendMessageW(child, WM_SETFONT, font as usize, 1);
+                refresh_fonts(child, dpi);
+                child = GetWindow(child, GW_HWNDNEXT);
+            }
+        }
+    }
+
+    pub fn apply_suggested_rect(hwnd: HWND, lparam: LPARAM) {
+        let suggested = lparam as *const RECT;
+        if suggested.is_null() {
+            return;
+        }
+        // SAFETY: WM_DPICHANGED supplies a live RECT pointer in lparam.
+        let rect = unsafe { *suggested };
+        // SAFETY: hwnd is live; SetWindowPos uses the suggested DPI rectangle.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                    | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    #[repr(C)]
+    struct OsVersionInfoW {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        service_pack: [u16; 128],
+    }
+
+    fn windows_build() -> u32 {
+        *WINDOWS_BUILD.get_or_init(|| {
+            // SAFETY: ntdll and RtlGetVersion are resolved dynamically and the struct layout
+            // matches RTL_OSVERSIONINFOW; unsupported systems fall back to 0.
+            unsafe {
+                let module = GetModuleHandleW(crate::wide("ntdll.dll").as_ptr());
+                if module.is_null() {
+                    return 0;
+                }
+                let Some(procedure) = GetProcAddress(module, windows_sys::s!("RtlGetVersion"))
+                else {
+                    return 0;
+                };
+                let rtl_get_version: unsafe extern "system" fn(*mut OsVersionInfoW) -> i32 =
+                    std::mem::transmute(procedure);
+                let mut info: OsVersionInfoW = std::mem::zeroed();
+                info.size = std::mem::size_of::<OsVersionInfoW>() as u32;
+                if rtl_get_version(&mut info) == 0 {
+                    info.build
+                } else {
+                    0
+                }
+            }
+        })
+    }
+
+    fn system_prefers_dark_apps() -> bool {
+        let subkey = crate::wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        let value = crate::wide("AppsUseLightTheme");
+        let mut data: u32 = 1;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: subkey/value are NUL-terminated and data/size are valid buffers.
+        let result = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                &mut data as *mut u32 as *mut core::ffi::c_void,
+                &mut size,
+            )
+        };
+        result == 0 && data == 0
+    }
+
+    /// Applies the optional dark/light caption framing with a runtime build check. Server 2016
+    /// (build 14393) and earlier have no immersive dark-mode attribute, so this is a no-op there;
+    /// all content is painted with solid GDI brushes regardless.
+    pub fn apply_window_framing(hwnd: HWND) {
+        if hwnd.is_null() || windows_build() < 17763 {
+            return;
+        }
+        let dark = system_prefers_dark_apps();
+        // SAFETY: dwmapi!DwmSetWindowAttribute is resolved at runtime so no newer API is linked
+        // directly into the executable; attribute 20 (DWMWA_USE_IMMERSIVE_DARK_MODE) is only
+        // used on Windows 10 1809+ / Windows 11.
+        unsafe {
+            let module = LoadLibraryW(crate::wide("dwmapi.dll").as_ptr());
+            if module.is_null() {
+                return;
+            }
+            let Some(procedure) = GetProcAddress(module, windows_sys::s!("DwmSetWindowAttribute"))
+            else {
+                return;
+            };
+            let set_attribute: unsafe extern "system" fn(
+                HWND,
+                u32,
+                *const core::ffi::c_void,
+                u32,
+            ) -> i32 = std::mem::transmute(procedure);
+            let value: i32 = i32::from(dark);
+            let _ = set_attribute(
+                hwnd,
+                20,
+                &value as *const i32 as *const core::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
 
     pub fn hwnd_from_id(parent: HWND, id: i32) -> HWND {
         // SAFETY: parent is a live window; GetDlgItem returns null if the child is absent.
@@ -667,7 +984,7 @@ pub(crate) mod win {
             hInstance: module_handle(),
             hIcon: icon,
             hCursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) },
-            hbrBackground: unsafe { GetSysColorBrush(COLOR_BTNFACE) },
+            hbrBackground: solid_brush(THEME_BG) as _,
             lpszMenuName: std::ptr::null(),
             lpszClassName: wide_name.as_ptr(),
             hIconSm: icon,
@@ -716,21 +1033,9 @@ pub(crate) mod win {
             )
         };
         if !hwnd.is_null() {
-            set_font(hwnd);
+            set_font_role(hwnd, FontRole::Body);
         }
         hwnd
-    }
-
-    pub fn set_font(hwnd: HWND) {
-        // SAFETY: hwnd is a valid control; WM_SETFONT takes a stock font handle.
-        unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(
-                hwnd,
-                windows_sys::Win32::UI::WindowsAndMessaging::WM_SETFONT,
-                stock_font() as usize,
-                1,
-            );
-        }
     }
 
     pub fn default_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -740,8 +1045,26 @@ pub(crate) mod win {
 
     pub fn static_color_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if msg == WM_CTLCOLORSTATIC {
-            // SAFETY: system brush for the dialog face color.
-            return unsafe { GetSysColorBrush(COLOR_BTNFACE) as LRESULT };
+            // SAFETY: lparam is the STATIC control being colored; wparam is its HDC.
+            let control = lparam as HWND;
+            let id = unsafe { GetDlgCtrlID(control) };
+            let (background, foreground) = match id {
+                // Main window details panel (103), disclaimer (102), and status (101).
+                103 => (THEME_SURFACE, THEME_TEXT),
+                102 => (THEME_BG, THEME_MUTED),
+                101 => (THEME_BG, THEME_TEXT),
+                // Dialog error/warning labels.
+                3 | 39 => (THEME_BG, THEME_DANGER),
+                38 => (THEME_BG, THEME_WARNING),
+                _ => (THEME_BG, THEME_TEXT),
+            };
+            // SAFETY: wparam is a valid HDC supplied by WM_CTLCOLORSTATIC.
+            unsafe {
+                let hdc = wparam as HDC;
+                SetBkMode(hdc, TRANSPARENT as i32);
+                SetTextColor(hdc, foreground);
+            }
+            return solid_brush(background) as LRESULT;
         }
         default_proc(hwnd, msg, wparam, lparam)
     }
@@ -759,8 +1082,7 @@ pub(crate) mod win {
     }
 
     pub fn dpi_scale(hwnd: HWND, value: i32) -> i32 {
-        let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
-        let dpi = if dpi == 0 { 96 } else { dpi };
+        let dpi = dpi_for_window(hwnd);
         (value * dpi as i32 + 48) / 96
     }
 

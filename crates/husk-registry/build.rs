@@ -11,6 +11,7 @@ fn main() {
         "Husk Registry Shim",
         "husk_registry",
         "husk_registry.dll",
+        None,
     );
     embed_resource::compile_for_everything(&rc, embed_resource::NONE);
 }

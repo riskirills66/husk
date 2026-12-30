@@ -11,6 +11,7 @@ fn main() {
         "Husk Sandbox Launcher Setup",
         "HuskSetup",
         "HuskSetup.exe",
+        None,
     );
     embed_resource::compile_for(&rc, ["HuskSetup"], embed_resource::NONE);
 }

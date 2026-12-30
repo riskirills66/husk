@@ -7,6 +7,9 @@ use crate::model::{IdentityMode, InstanceState, LaunchMode, LaunchRecord, Profil
 pub const DEFAULT_DESKTOP: &str = r"WinSta0\Default";
 pub const GRACEFUL_TERMINATE_TIMEOUT_MS: u64 = 3_000;
 const JOB_TERMINATE_DRAIN_TIMEOUT_MS: u64 = 5_000;
+const SHIM_X64_FILE: &str = "husk_registry.dll";
+const SHIM_X86_FILE: &str = "husk_registry_x86.dll";
+const IMAGE_FILE_MACHINE_I386: u16 = 0x14c;
 
 /// Where the application identity token comes from at launch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -998,16 +1001,20 @@ pub fn launch_isolated(
         Err(error) => return Err(LaunchError::new(error.code, error.message)),
     };
     crate::debug_log("launch_isolated: network policy applied");
-    let runtime_staging = match crate::sandbox::stage_runtime_dlls(
-        &storage.paths.package_root,
-        &profile.runtime_dlls,
-    ) {
-        Ok(staging) => staging,
-        Err(error) => {
-            crate::network::remove_profile_filters(&wfp_filter_ids);
-            return Err(LaunchError::new(error.code, error.message));
-        }
-    };
+    let detected_runtime_dlls = crate::sandbox::detect_protected_runtime_dlls(&profile.executable);
+    // shortcut: dependency walking is static (no runtime module-load tracing) and scans at
+    // most 4096 PE files in the install tree; upgrade to shim-reported load failures if an
+    // app ships a protected DLL reachable only dynamically.
+    let runtime_dlls = merge_runtime_dlls(&profile.runtime_dlls, &detected_runtime_dlls);
+    let runtime_staging =
+        match crate::sandbox::stage_runtime_dlls(&storage.paths.package_root, &runtime_dlls) {
+            Ok(staging) => staging,
+            Err(error) => {
+                crate::network::remove_profile_filters(&wfp_filter_ids);
+                return Err(LaunchError::new(error.code, error.message));
+            }
+        };
+    let staged_runtime = runtime_staging.map_file.is_some();
     let runtime_root = storage.paths.package_root.join(".husk-runtime");
     let secure_roots: Vec<&std::path::Path> = if restored {
         vec![storage.paths.package_root.as_path()]
@@ -1047,8 +1054,8 @@ pub fn launch_isolated(
     effective_plan
         .environment_overrides
         .push(("HUSK_VFS_READ_THROUGH".to_string(), "1".to_string()));
-    if let Some(map_file) = runtime_staging.map_file {
-        let map = match std::fs::read_to_string(&map_file) {
+    if let Some(map_file) = runtime_staging.map_file.as_ref() {
+        let map = match std::fs::read_to_string(map_file) {
             Ok(map) => map,
             Err(error) => {
                 crate::network::remove_profile_filters(&wfp_filter_ids);
@@ -1184,7 +1191,16 @@ pub fn launch_isolated(
         windows_sys::Win32::System::Environment::DestroyEnvironmentBlock(raw_environment);
     }
     let environment_block = match merged {
-        Ok(block) => block,
+        Ok(block) => {
+            if staged_runtime {
+                let entries = environment_block_to_entries(&block);
+                let staged_directory = runtime_root.join("dlls");
+                let entries = append_path_directory(&entries, &staged_directory.to_string_lossy());
+                entries_to_environment_block(&entries)
+            } else {
+                block
+            }
+        }
         Err(error) => {
             crate::network::remove_profile_filters(&wfp_filter_ids);
             revoke_launch_grants(
@@ -1251,6 +1267,74 @@ fn revoke_launch_grants(
     if let Some(executable) = executable {
         let _ = crate::sandbox::revoke_executable_read_grant(executable, package_sid, identity_sid);
     }
+}
+
+/// Reads the COFF machine field from a PE file without reading the whole file.
+fn executable_machine(path: &Path) -> Option<u16> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut dos = [0u8; 64];
+    file.read_exact(&mut dos).ok()?;
+    if &dos[..2] != b"MZ" {
+        return None;
+    }
+    let pe_offset = u32::from_le_bytes(dos[0x3c..0x40].try_into().ok()?) as u64;
+    file.seek(SeekFrom::Start(pe_offset)).ok()?;
+    let mut coff = [0u8; 6];
+    file.read_exact(&mut coff).ok()?;
+    if &coff[..4] != b"PE\0\0" {
+        return None;
+    }
+    Some(u16::from_le_bytes([coff[4], coff[5]]))
+}
+
+/// Selects the shim matching the executable architecture; i386 uses the 32-bit shim,
+/// every other or unreadable executable uses the 64-bit shim.
+fn shim_file_name(machine: Option<u16>) -> &'static str {
+    match machine {
+        Some(IMAGE_FILE_MACHINE_I386) => SHIM_X86_FILE,
+        _ => SHIM_X64_FILE,
+    }
+}
+
+/// Combines profile-listed runtime DLLs with detected ones, preserving profile order and
+/// dropping case-insensitive duplicates.
+fn merge_runtime_dlls(profile: &[String], detected: &[String]) -> Vec<String> {
+    let mut merged = Vec::with_capacity(profile.len() + detected.len());
+    for candidate in profile.iter().chain(detected.iter()) {
+        if !merged
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(candidate))
+        {
+            merged.push(candidate.clone());
+        }
+    }
+    merged
+}
+
+/// Appends the staged runtime directory to PATH, keeping existing entries in order.
+fn append_path_directory(entries: &[(String, String)], directory: &str) -> Vec<(String, String)> {
+    let mut updated = entries.to_vec();
+    match updated
+        .iter_mut()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+    {
+        Some((_, value)) => {
+            let already_present = value
+                .split(';')
+                .any(|segment| segment.trim_matches('"').eq_ignore_ascii_case(directory));
+            if !already_present {
+                if value.is_empty() {
+                    *value = directory.to_string();
+                } else {
+                    value.push(';');
+                    value.push_str(directory);
+                }
+            }
+        }
+        None => updated.push(("PATH".to_string(), directory.to_string())),
+    }
+    updated
 }
 
 /// Parses a double-NUL-terminated UTF-16 environment block into key/value pairs.
@@ -1760,8 +1844,9 @@ fn spawn_process_in_job(
         return Err(error);
     }
     crate::debug_log("spawn: injecting registry shim");
+    let shim_name = shim_file_name(executable_machine(Path::new(&plan.executable)));
     if package_sid.is_some()
-        && let Err(error) = inject_registry_shim(process.raw())
+        && let Err(error) = inject_registry_shim(process.raw(), shim_name)
     {
         // SAFETY: process is suspended in the job.
         unsafe {
@@ -1809,29 +1894,111 @@ fn spawn_process_in_job(
     })
 }
 
-fn inject_registry_shim(process: HANDLE) -> Result<(), LaunchError> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
-    };
-    use windows_sys::Win32::System::Threading::{
-        CreateRemoteThread, GetExitCodeThread, WaitForSingleObject,
-    };
+fn inject_registry_shim(process: HANDLE, shim_name: &str) -> Result<(), LaunchError> {
     let executable = std::env::current_exe()
         .map_err(|error| LaunchError::internal(format!("cannot resolve current exe: {error}")))?;
     let Some(directory) = executable.parent() else {
         return Err(LaunchError::internal("cannot resolve install directory"));
     };
-    let shim_path = directory.join("husk_registry.dll");
+    let shim_path = directory.join(shim_name);
     if !shim_path.is_file() {
+        return Err(LaunchError::policy(format!(
+            "{shim_name} is missing; isolated launch fails closed"
+        )));
+    }
+    let exit_code = run_remote_load_library(process, &shim_path, shim_name == SHIM_X86_FILE)?;
+    if exit_code == 0 {
+        return Err(LaunchError::policy(format!(
+            "{shim_name} failed to load in the sandbox process"
+        )));
+    }
+    Ok(())
+}
+
+fn local_load_library_address() -> Result<usize, LaunchError> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    let kernel32_name = crate::wide("kernel32.dll");
+    // SAFETY: kernel32 is always loaded in the launcher process.
+    let kernel32 = unsafe { GetModuleHandleW(kernel32_name.as_ptr()) };
+    if kernel32.is_null() {
+        return Err(LaunchError::internal("cannot resolve kernel32.dll"));
+    }
+    // SAFETY: GetProcAddress looks up a static NUL-terminated export name.
+    let load_library = unsafe { GetProcAddress(kernel32, c"LoadLibraryW".as_ptr() as *const u8) };
+    let Some(load_library) = load_library else {
+        return Err(LaunchError::internal("cannot resolve LoadLibraryW"));
+    };
+    Ok(load_library as usize)
+}
+
+/// Runs `start_address(parameter)` on a new thread in the target process and returns its
+/// exit code. The thread is terminated if it does not finish within the bounded wait.
+fn run_remote_thread(
+    process: HANDLE,
+    start_address: usize,
+    parameter: *const core::ffi::c_void,
+) -> Result<u32, LaunchError> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CreateRemoteThread, GetExitCodeThread, TerminateThread, WaitForSingleObject,
+    };
+    // SAFETY: the caller resolved `start_address` inside the target process and the
+    // thread entry signature matches the target architecture.
+    let start_routine: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 =
+        unsafe { std::mem::transmute(start_address) };
+    let mut thread_id: u32 = 0;
+    // SAFETY: process is an open suspended target process handle.
+    let thread = unsafe {
+        CreateRemoteThread(
+            process,
+            std::ptr::null(),
+            0,
+            Some(start_routine),
+            parameter,
+            0,
+            &mut thread_id,
+        )
+    };
+    if thread.is_null() {
+        return Err(LaunchError::policy(format!(
+            "cannot start shim injection thread: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: thread is an open thread handle; 15 second bounded wait.
+    let wait = unsafe { WaitForSingleObject(thread, 15_000) };
+    if wait != windows_sys::Win32::Foundation::WAIT_OBJECT_0 {
+        // SAFETY: the timed-out thread is terminated before its argument buffer is freed.
+        unsafe {
+            TerminateThread(thread, 0);
+            CloseHandle(thread);
+        }
         return Err(LaunchError::policy(
-            "husk_registry.dll is missing; isolated launch fails closed",
+            "timed out loading the registry shim in the sandbox process",
         ));
     }
-    let shim_wide = crate::wide(&shim_path.to_string_lossy());
-    let byte_len = shim_wide.len() * std::mem::size_of::<u16>();
+    let mut exit_code: u32 = 0;
+    // SAFETY: thread is open and exit_code is a valid out pointer.
+    unsafe {
+        GetExitCodeThread(thread, &mut exit_code);
+        CloseHandle(thread);
+    }
+    Ok(exit_code)
+}
+
+/// Creates a remote thread running `LoadLibraryW` on `library_path` in the suspended
+/// target and returns the thread exit code (the module handle, or zero on failure).
+fn run_remote_load_library(
+    process: HANDLE,
+    library_path: &Path,
+    target_is_x86: bool,
+) -> Result<u32, LaunchError> {
+    use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
+    };
+    let library_wide = crate::wide(&library_path.to_string_lossy());
+    let byte_len = library_wide.len() * std::mem::size_of::<u16>();
     // SAFETY: process is a suspended target process handle.
     let remote_buffer = unsafe {
         VirtualAllocEx(
@@ -1849,12 +2016,12 @@ fn inject_registry_shim(process: HANDLE) -> Result<(), LaunchError> {
         )));
     }
     let mut written = 0usize;
-    // SAFETY: remote_buffer is allocated for byte_len bytes and shim_wide is valid.
+    // SAFETY: remote_buffer is allocated for byte_len bytes and library_wide is valid.
     let wrote = unsafe {
         WriteProcessMemory(
             process,
             remote_buffer,
-            shim_wide.as_ptr() as *const core::ffi::c_void,
+            library_wide.as_ptr() as *const core::ffi::c_void,
             byte_len,
             &mut written,
         )
@@ -1869,68 +2036,364 @@ fn inject_registry_shim(process: HANDLE) -> Result<(), LaunchError> {
             "cannot write shim path into the target process: {error}"
         )));
     }
-    let kernel32_name = crate::wide("kernel32.dll");
-    // SAFETY: null module name is not used; kernel32 is always loaded.
-    let kernel32 = unsafe { GetModuleHandleW(kernel32_name.as_ptr()) };
-    if kernel32.is_null() {
-        // SAFETY: remote_buffer was allocated above.
-        unsafe {
-            VirtualFreeEx(process, remote_buffer, 0, MEM_RELEASE);
-        }
-        return Err(LaunchError::internal("cannot resolve kernel32.dll"));
-    }
-    // SAFETY: GetProcAddress looks up a static NUL-terminated export name.
-    let load_library = unsafe { GetProcAddress(kernel32, c"LoadLibraryW".as_ptr() as *const u8) };
-    let Some(load_library) = load_library else {
-        // SAFETY: remote_buffer was allocated above.
-        unsafe {
-            VirtualFreeEx(process, remote_buffer, 0, MEM_RELEASE);
-        }
-        return Err(LaunchError::internal("cannot resolve LoadLibraryW"));
+    let start_address = if target_is_x86 {
+        resolve_wow64_load_library(process)
+    } else {
+        local_load_library_address()
     };
-    // SAFETY: LoadLibraryW has the standard thread-start signature for the entry argument.
-    let start_routine: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 =
-        unsafe { std::mem::transmute(load_library) };
-    let mut thread_id: u32 = 0;
-    // SAFETY: process is suspended and remote_buffer holds a NUL-terminated UTF-16 path.
-    let thread = unsafe {
-        CreateRemoteThread(
-            process,
-            std::ptr::null(),
-            0,
-            Some(start_routine),
-            remote_buffer as *const core::ffi::c_void,
-            0,
-            &mut thread_id,
-        )
-    };
-    if thread.is_null() {
-        let error = io::Error::last_os_error();
-        // SAFETY: remote_buffer was allocated above.
-        unsafe {
-            VirtualFreeEx(process, remote_buffer, 0, MEM_RELEASE);
+    let start_address = match start_address {
+        Ok(address) => address,
+        Err(error) => {
+            // SAFETY: remote_buffer was allocated above.
+            unsafe {
+                VirtualFreeEx(process, remote_buffer, 0, MEM_RELEASE);
+            }
+            return Err(error);
         }
-        return Err(LaunchError::policy(format!(
-            "cannot start shim injection thread: {error}"
-        )));
-    }
-    // SAFETY: thread is an open thread handle; 5 second bounded wait.
+    };
+    let result = run_remote_thread(
+        process,
+        start_address,
+        remote_buffer as *const core::ffi::c_void,
+    );
+    // SAFETY: remote_buffer was allocated by VirtualAllocEx above and the thread has exited.
     unsafe {
-        WaitForSingleObject(thread, 5_000);
-    }
-    let mut exit_code: u32 = 0;
-    // SAFETY: thread is open and exit_code is a valid out pointer.
-    unsafe {
-        GetExitCodeThread(thread, &mut exit_code);
-        CloseHandle(thread);
         VirtualFreeEx(process, remote_buffer, 0, MEM_RELEASE);
     }
-    if exit_code == 0 {
+    result
+}
+
+fn read_remote(process: HANDLE, address: u64, buffer: &mut [u8]) -> Option<()> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    let mut read = 0usize;
+    // SAFETY: buffer is writable for buffer.len() bytes and address is a target address.
+    let ok = unsafe {
+        ReadProcessMemory(
+            process,
+            address as *const core::ffi::c_void,
+            buffer.as_mut_ptr() as *mut core::ffi::c_void,
+            buffer.len(),
+            &mut read,
+        )
+    };
+    (ok != 0 && read == buffer.len()).then_some(())
+}
+
+fn remote_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(
+        bytes.get(offset..offset + 2)?.try_into().ok()?,
+    ))
+}
+
+fn remote_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        bytes.get(offset..offset + 4)?.try_into().ok()?,
+    ))
+}
+
+fn read_remote_string(process: HANDLE, address: u64, max_length: usize) -> Option<String> {
+    let mut bytes = Vec::new();
+    while bytes.len() < max_length {
+        let mut chunk = [0u8; 64];
+        let length = chunk.len().min(max_length - bytes.len());
+        read_remote(
+            process,
+            address.checked_add(bytes.len() as u64)?,
+            &mut chunk[..length],
+        )?;
+        if let Some(nul) = chunk[..length].iter().position(|byte| *byte == 0) {
+            bytes.extend_from_slice(&chunk[..nul]);
+            return String::from_utf8(bytes).ok();
+        }
+        bytes.extend_from_slice(&chunk[..length]);
+    }
+    None
+}
+
+/// Resolves an export address in a 32-bit module mapped inside a WOW64 target process by
+/// parsing its PE32 export table through `ReadProcessMemory`. Forwarded exports are
+/// resolved against the other mapped modules.
+fn remote_wow64_export(
+    process: HANDLE,
+    modules: &[(String, u64)],
+    module_base: u64,
+    export_name: &str,
+    depth: usize,
+) -> Option<u64> {
+    if depth > 4 {
+        return None;
+    }
+    let mut dos = [0u8; 64];
+    read_remote(process, module_base, &mut dos)?;
+    if &dos[..2] != b"MZ" {
+        return None;
+    }
+    let pe_offset = u64::from(remote_u32(&dos, 0x3c)?);
+    if pe_offset > 0x1_0000 {
+        return None;
+    }
+    let mut header = [0u8; 128];
+    read_remote(process, module_base.checked_add(pe_offset)?, &mut header)?;
+    if &header[..4] != b"PE\0\0" || remote_u16(&header, 4)? != IMAGE_FILE_MACHINE_I386 {
+        return None;
+    }
+    if remote_u16(&header, 24)? != 0x10b {
+        return None;
+    }
+    let export_rva = remote_u32(&header, 24 + 96)?;
+    let export_size = remote_u32(&header, 24 + 100)?;
+    if export_rva == 0 || export_size == 0 {
+        return None;
+    }
+    let export_address = module_base.checked_add(u64::from(export_rva))?;
+    let mut export_dir = [0u8; 40];
+    read_remote(process, export_address, &mut export_dir)?;
+    let number_of_names = remote_u32(&export_dir, 24)?;
+    let address_of_functions = u64::from(remote_u32(&export_dir, 28)?);
+    let address_of_names = u64::from(remote_u32(&export_dir, 32)?);
+    let address_of_name_ordinals = u64::from(remote_u32(&export_dir, 36)?);
+    if number_of_names > 65_536 {
+        return None;
+    }
+    let mut ordinal_bytes = [0u8; 2];
+    let mut function_bytes = [0u8; 4];
+    let mut name_rva_bytes = [0u8; 4];
+    for index in 0..number_of_names {
+        let name_rva_address = module_base
+            .checked_add(address_of_names)?
+            .checked_add(u64::from(index) * 4)?;
+        read_remote(process, name_rva_address, &mut name_rva_bytes)?;
+        let name_rva = u32::from_le_bytes(name_rva_bytes);
+        let Some(name) =
+            read_remote_string(process, module_base.checked_add(u64::from(name_rva))?, 256)
+        else {
+            continue;
+        };
+        if name != export_name {
+            continue;
+        }
+        let ordinal_address = module_base
+            .checked_add(address_of_name_ordinals)?
+            .checked_add(u64::from(index) * 2)?;
+        read_remote(process, ordinal_address, &mut ordinal_bytes)?;
+        let ordinal = u16::from_le_bytes(ordinal_bytes);
+        let function_address = module_base
+            .checked_add(address_of_functions)?
+            .checked_add(u64::from(ordinal) * 4)?;
+        read_remote(process, function_address, &mut function_bytes)?;
+        let function_rva = u32::from_le_bytes(function_bytes);
+        if function_rva == 0 {
+            return None;
+        }
+        if function_rva >= export_rva && function_rva < export_rva.checked_add(export_size)? {
+            let forwarder = read_remote_string(
+                process,
+                module_base.checked_add(u64::from(function_rva))?,
+                256,
+            )?;
+            let (dll, symbol) = forwarder.split_once('.')?;
+            let dll_name = if dll.to_ascii_lowercase().ends_with(".dll") {
+                dll.to_string()
+            } else {
+                format!("{dll}.dll")
+            };
+            let (_, forwarded_base) = modules
+                .iter()
+                .find(|(module_name, _)| module_name.eq_ignore_ascii_case(&dll_name))?;
+            return remote_wow64_export(process, modules, *forwarded_base, symbol, depth + 1);
+        }
+        return module_base.checked_add(u64::from(function_rva));
+    }
+    None
+}
+
+/// Reads the 32-bit PEB address of a WOW64 target process.
+fn wow64_peb_address(process: HANDLE) -> Result<u64, LaunchError> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    type NtQueryInformationProcessFn =
+        unsafe extern "system" fn(HANDLE, u32, *mut core::ffi::c_void, u32, *mut u32) -> i32;
+    const PROCESS_WOW64_INFORMATION: u32 = 26;
+    let ntdll_name = crate::wide("ntdll.dll");
+    // SAFETY: ntdll is always loaded in the launcher process.
+    let ntdll = unsafe { GetModuleHandleW(ntdll_name.as_ptr()) };
+    if ntdll.is_null() {
+        return Err(LaunchError::internal("cannot resolve ntdll.dll"));
+    }
+    // SAFETY: GetProcAddress looks up a static NUL-terminated export name.
+    let procedure =
+        unsafe { GetProcAddress(ntdll, c"NtQueryInformationProcess".as_ptr() as *const u8) };
+    let Some(procedure) = procedure else {
+        return Err(LaunchError::internal(
+            "cannot resolve NtQueryInformationProcess",
+        ));
+    };
+    // SAFETY: NtQueryInformationProcess has this documented signature on supported Windows.
+    let query: NtQueryInformationProcessFn = unsafe { std::mem::transmute(procedure) };
+    let mut peb: usize = 0;
+    // SAFETY: process is open and peb is valid for one pointer-sized value.
+    let status = unsafe {
+        query(
+            process,
+            PROCESS_WOW64_INFORMATION,
+            &mut peb as *mut usize as *mut core::ffi::c_void,
+            std::mem::size_of::<usize>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status < 0 || peb == 0 {
         return Err(LaunchError::policy(
-            "husk_registry.dll failed to load in the sandbox process",
+            "cannot read the 32-bit PEB of the target process",
+        ));
+    }
+    Ok(peb as u64)
+}
+
+/// Walks the 32-bit loader module list of a WOW64 target process.
+fn wow64_modules(process: HANDLE, peb: u64) -> Result<Vec<(String, u64)>, LaunchError> {
+    let mut ldr_bytes = [0u8; 4];
+    if read_remote(process, peb + 0x0c, &mut ldr_bytes).is_none() {
+        return Err(LaunchError::policy(
+            "cannot read the 32-bit PEB of the target process",
+        ));
+    }
+    let ldr = u64::from(u32::from_le_bytes(ldr_bytes));
+    if ldr == 0 {
+        return Err(LaunchError::policy(
+            "the 32-bit loader is not initialized in the target process",
+        ));
+    }
+    let head = ldr + 0x0c;
+    let mut current_bytes = [0u8; 4];
+    if read_remote(process, head, &mut current_bytes).is_none() {
+        return Err(LaunchError::policy(
+            "cannot read the 32-bit loader module list",
+        ));
+    }
+    let mut current = u64::from(u32::from_le_bytes(current_bytes));
+    let mut modules = Vec::new();
+    while current != head && current != 0 && modules.len() < 256 {
+        let mut base_bytes = [0u8; 4];
+        let mut name_length_bytes = [0u8; 2];
+        let mut name_pointer_bytes = [0u8; 4];
+        let mut next_bytes = [0u8; 4];
+        if read_remote(process, current + 0x18, &mut base_bytes).is_none()
+            || read_remote(process, current + 0x2c, &mut name_length_bytes).is_none()
+            || read_remote(process, current + 0x30, &mut name_pointer_bytes).is_none()
+            || read_remote(process, current, &mut next_bytes).is_none()
+        {
+            return Err(LaunchError::policy(
+                "cannot read the 32-bit loader module list",
+            ));
+        }
+        let base = u64::from(u32::from_le_bytes(base_bytes));
+        let name_length = (u16::from_le_bytes(name_length_bytes) as usize).min(520);
+        let name_pointer = u64::from(u32::from_le_bytes(name_pointer_bytes));
+        let mut name_bytes = vec![0u8; name_length];
+        if name_length >= 2 && read_remote(process, name_pointer, &mut name_bytes).is_some() {
+            let name: Vec<u16> = name_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect();
+            modules.push((String::from_utf16_lossy(&name), base));
+        }
+        current = u64::from(u32::from_le_bytes(next_bytes));
+    }
+    Ok(modules)
+}
+
+/// A suspended child's PEB has no loader list until its first user thread runs, so a
+/// one-byte return stub initializes the loader without executing application code.
+fn initialize_wow64_loader(process: HANDLE, peb: u64) -> Result<(), LaunchError> {
+    use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAllocEx, VirtualFreeEx,
+    };
+    let mut ldr_bytes = [0u8; 4];
+    if read_remote(process, peb + 0x0c, &mut ldr_bytes).is_none() {
+        return Err(LaunchError::policy(
+            "cannot read the 32-bit PEB of the target process",
+        ));
+    }
+    if u32::from_le_bytes(ldr_bytes) != 0 {
+        return Ok(());
+    }
+    // SAFETY: process is a newly created suspended child process handle.
+    let stub = unsafe {
+        VirtualAllocEx(
+            process,
+            std::ptr::null(),
+            1,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_EXECUTE_READWRITE,
+        )
+    };
+    if stub.is_null() {
+        return Err(LaunchError::policy(format!(
+            "cannot allocate loader-init stub in the target process: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let code = [0xC3u8];
+    let mut written = 0usize;
+    // SAFETY: stub is allocated for one byte and code is a valid readable slice.
+    let wrote = unsafe {
+        WriteProcessMemory(
+            process,
+            stub,
+            code.as_ptr() as *const core::ffi::c_void,
+            code.len(),
+            &mut written,
+        )
+    };
+    if wrote == 0 || written != code.len() {
+        let error = io::Error::last_os_error();
+        // SAFETY: stub was allocated by VirtualAllocEx above.
+        unsafe {
+            VirtualFreeEx(process, stub, 0, MEM_RELEASE);
+        }
+        return Err(LaunchError::policy(format!(
+            "cannot write loader-init stub into the target process: {error}"
+        )));
+    }
+    let result = run_remote_thread(process, stub as usize, std::ptr::null());
+    // SAFETY: stub was allocated by VirtualAllocEx above and the thread has exited.
+    unsafe {
+        VirtualFreeEx(process, stub, 0, MEM_RELEASE);
+    }
+    result?;
+    if read_remote(process, peb + 0x0c, &mut ldr_bytes).is_none()
+        || u32::from_le_bytes(ldr_bytes) == 0
+    {
+        return Err(LaunchError::policy(
+            "the 32-bit loader did not initialize in the target process",
         ));
     }
     Ok(())
+}
+
+/// Resolves `LoadLibraryW` inside a 32-bit (WOW64) target process from its loaded
+/// `kernel32.dll`/`kernelbase.dll` images after ensuring the loader has initialized.
+/// Cross-bitness injection is verified by a manual 32-bit launch hand-check, never by a
+/// test that spawns and injects a process.
+fn resolve_wow64_load_library(process: HANDLE) -> Result<usize, LaunchError> {
+    let peb = wow64_peb_address(process)?;
+    initialize_wow64_loader(process, peb)?;
+    let modules = wow64_modules(process, peb)?;
+    for (name, base) in &modules {
+        if !name.eq_ignore_ascii_case("kernel32.dll")
+            && !name.eq_ignore_ascii_case("kernelbase.dll")
+        {
+            continue;
+        }
+        if let Some(address) = remote_wow64_export(process, &modules, *base, "LoadLibraryW", 0) {
+            return Ok(address as usize);
+        }
+    }
+    Err(LaunchError::policy(
+        "cannot resolve LoadLibraryW inside the 32-bit target process",
+    ))
 }
 
 fn verify_process_token(
@@ -2453,6 +2916,112 @@ mod tests {
         assert_eq!(
             read_environment_value(block.as_ptr() as *const core::ffi::c_void, "MISSING"),
             None
+        );
+    }
+
+    #[test]
+    fn shim_file_name_follows_pe_machine() {
+        assert_eq!(shim_file_name(Some(0x14c)), "husk_registry_x86.dll");
+        assert_eq!(shim_file_name(Some(0x8664)), "husk_registry.dll");
+        assert_eq!(shim_file_name(Some(0xaa64)), "husk_registry.dll");
+        assert_eq!(shim_file_name(None), "husk_registry.dll");
+
+        let directory = std::env::temp_dir();
+        let build = |name: &str, machine: u16| -> std::path::PathBuf {
+            let path = directory.join(format!("husk-launcher-{}-{name}.bin", std::process::id()));
+            let mut bytes = vec![0u8; 0x80];
+            bytes[..2].copy_from_slice(b"MZ");
+            bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            bytes.extend_from_slice(b"PE\0\0");
+            bytes.extend_from_slice(&machine.to_le_bytes());
+            std::fs::write(&path, &bytes).unwrap();
+            path
+        };
+        let x86 = build("x86", 0x14c);
+        let x64 = build("x64", 0x8664);
+        let not_pe = directory.join(format!("husk-launcher-{}-no-pe.bin", std::process::id()));
+        std::fs::write(&not_pe, b"not a PE file").unwrap();
+        assert_eq!(executable_machine(&x86), Some(0x14c));
+        assert_eq!(executable_machine(&x64), Some(0x8664));
+        assert_eq!(executable_machine(&not_pe), None);
+        assert_eq!(
+            shim_file_name(executable_machine(&x86)),
+            "husk_registry_x86.dll"
+        );
+        assert_eq!(
+            shim_file_name(executable_machine(&x64)),
+            "husk_registry.dll"
+        );
+        let _ = std::fs::remove_file(&x86);
+        let _ = std::fs::remove_file(&x64);
+        let _ = std::fs::remove_file(&not_pe);
+    }
+
+    #[test]
+    fn runtime_dll_union_keeps_profile_order_and_dedupes_case_insensitively() {
+        let profile = vec![
+            r"C:\App\a.dll".to_string(),
+            r"C:\App\b.dll".to_string(),
+            r"C:\App\A.DLL".to_string(),
+        ];
+        let detected = vec![
+            r"c:\app\A.dll".to_string(),
+            r"C:\Windows\c.dll".to_string(),
+            r"C:\Windows\C.DLL".to_string(),
+            r"C:\App\b.dll".to_string(),
+        ];
+        assert_eq!(
+            merge_runtime_dlls(&profile, &detected),
+            vec![
+                r"C:\App\a.dll".to_string(),
+                r"C:\App\b.dll".to_string(),
+                r"C:\Windows\c.dll".to_string(),
+            ]
+        );
+        assert!(merge_runtime_dlls(&[], &[]).is_empty());
+        assert_eq!(
+            merge_runtime_dlls(&[], &[r"C:\Windows\d.dll".to_string()]),
+            vec![r"C:\Windows\d.dll".to_string()]
+        );
+    }
+
+    #[test]
+    fn staged_runtime_directory_is_appended_to_path() {
+        let staged = r"C:\Sandbox\pkg\.husk-runtime\dlls";
+        let entries = vec![
+            ("Path".to_string(), r"C:\Windows;C:\Tools".to_string()),
+            ("TEMP".to_string(), r"C:\Temp".to_string()),
+        ];
+        let updated = append_path_directory(&entries, staged);
+        assert_eq!(
+            updated[0],
+            (
+                "Path".to_string(),
+                r"C:\Windows;C:\Tools;C:\Sandbox\pkg\.husk-runtime\dlls".to_string(),
+            )
+        );
+        assert_eq!(updated.len(), 2);
+        assert_eq!(updated[1], entries[1]);
+
+        let existing = vec![(
+            "PATH".to_string(),
+            format!(r"C:\Windows;{}", staged.to_ascii_uppercase()),
+        )];
+        assert_eq!(append_path_directory(&existing, staged), existing);
+
+        let empty = vec![("PATH".to_string(), String::new())];
+        assert_eq!(
+            append_path_directory(&empty, staged),
+            vec![("PATH".to_string(), staged.to_string())]
+        );
+
+        let missing = vec![("TEMP".to_string(), r"C:\Temp".to_string())];
+        assert_eq!(
+            append_path_directory(&missing, staged),
+            vec![
+                ("TEMP".to_string(), r"C:\Temp".to_string()),
+                ("PATH".to_string(), staged.to_string()),
+            ]
         );
     }
 }

@@ -1375,6 +1375,7 @@ struct PeInfo {
     requires_32bit: bool,
     clr_version: Option<String>,
     imports: Vec<String>,
+    delay_imports: Vec<String>,
 }
 
 fn pe_read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
@@ -1393,6 +1394,27 @@ fn read_file_at(file: &mut fs::File, offset: u64, buffer: &mut [u8]) -> Option<(
     file.seek(SeekFrom::Start(offset)).ok()?;
     file.read_exact(buffer).ok()?;
     Some(())
+}
+
+fn read_pe_name(
+    file: &mut fs::File,
+    rva_to_offset: &dyn Fn(u32) -> Option<u64>,
+    rva: u32,
+) -> Option<String> {
+    if rva == 0 {
+        return None;
+    }
+    let name_offset = rva_to_offset(rva)?;
+    let mut name = [0u8; 256];
+    read_file_at(file, name_offset, &mut name)?;
+    let end = name
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(name.len());
+    if end == 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&name[..end]).to_string())
 }
 
 fn parse_pe_info(path: &Path) -> Option<PeInfo> {
@@ -1428,6 +1450,18 @@ fn parse_pe_info(path: &Path) -> Option<PeInfo> {
         pe_read_u32(&optional, directory_offset + 8).unwrap_or(0)
     } else {
         0
+    };
+    let delay_import_rva = if rva_count > 13 {
+        pe_read_u32(&optional, directory_offset + 13 * 8).unwrap_or(0)
+    } else {
+        0
+    };
+    let image_base = match magic {
+        0x10b => u64::from(pe_read_u32(&optional, 28)?),
+        0x20b => {
+            u64::from(pe_read_u32(&optional, 24)?) | (u64::from(pe_read_u32(&optional, 28)?) << 32)
+        }
+        _ => return None,
     };
     let sections_offset = pe_offset + 24 + optional_size as u64;
     let mut sections = Vec::with_capacity(section_count);
@@ -1488,41 +1522,65 @@ fn parse_pe_info(path: &Path) -> Option<PeInfo> {
                 break;
             }
             let name_rva = pe_read_u32(&descriptor, 12).unwrap_or(0);
-            if name_rva != 0
-                && let Some(name_offset) = rva_to_offset(name_rva)
-            {
-                let mut name = [0u8; 256];
-                if read_file_at(&mut file, name_offset, &mut name).is_some() {
-                    let end = name
-                        .iter()
-                        .position(|byte| *byte == 0)
-                        .unwrap_or(name.len());
-                    if end > 0 {
-                        info.imports
-                            .push(String::from_utf8_lossy(&name[..end]).to_string());
-                    }
-                }
+            if let Some(name) = read_pe_name(&mut file, &rva_to_offset, name_rva) {
+                info.imports.push(name);
             }
             descriptor_offset += 20;
+        }
+    }
+    if delay_import_rva != 0
+        && let Some(mut descriptor_offset) = rva_to_offset(delay_import_rva)
+    {
+        for _ in 0..4096 {
+            let mut descriptor = [0u8; 32];
+            if read_file_at(&mut file, descriptor_offset, &mut descriptor).is_none() {
+                break;
+            }
+            if descriptor.iter().all(|byte| *byte == 0) {
+                break;
+            }
+            let attributes = pe_read_u32(&descriptor, 0).unwrap_or(0);
+            let name_field = pe_read_u32(&descriptor, 4).unwrap_or(0);
+            let name_rva = if attributes & 1 != 0 {
+                Some(name_field)
+            } else {
+                u64::from(name_field)
+                    .checked_sub(image_base)
+                    .and_then(|rva| u32::try_from(rva).ok())
+            };
+            if let Some(name_rva) = name_rva
+                && let Some(name) = read_pe_name(&mut file, &rva_to_offset, name_rva)
+            {
+                info.delay_imports.push(name);
+            }
+            descriptor_offset += 32;
         }
     }
     Some(info)
 }
 
-fn collect_protected_runtime_dlls(directory: &Path, output: &mut Vec<String>) {
+fn collect_pe_files_in_tree(directory: &Path, output: &mut Vec<PathBuf>) {
+    use std::os::windows::fs::MetadataExt;
+    if output.len() >= 4096 {
+        return;
+    }
     let Ok(entries) = fs::read_dir(directory) else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        if output.len() >= 4096 {
+            break;
+        }
         let Ok(metadata) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if metadata.file_type().is_symlink() {
+        if metadata.file_type().is_symlink() || has_reparse_attribute(metadata.file_attributes()) {
             continue;
         }
         if metadata.is_dir() {
-            collect_protected_runtime_dlls(&path, output);
+            collect_pe_files_in_tree(&path, output);
             continue;
         }
         if !metadata.is_file() {
@@ -1532,53 +1590,141 @@ fn collect_protected_runtime_dlls(directory: &Path, output: &mut Vec<String>) {
             .extension()
             .and_then(|value| value.to_str())
             .unwrap_or("");
-        if !extension.eq_ignore_ascii_case("dll") && !extension.eq_ignore_ascii_case("exe") {
-            continue;
-        }
-        if !file_allows_appcontainer_read(&path) {
-            output.push(path.to_string_lossy().into_owned());
+        if extension.eq_ignore_ascii_case("dll") || extension.eq_ignore_ascii_case("exe") {
+            output.push(path);
         }
     }
+}
+
+fn push_unique_worklist(worklist: &mut Vec<PathBuf>, visited: &mut HashSet<String>, path: PathBuf) {
+    let key = canonical_path_string(&path).to_ascii_lowercase();
+    if visited.insert(key) {
+        worklist.push(path);
+    }
+}
+
+fn resolve_import_path(name: &str, search_directories: &[PathBuf]) -> Option<PathBuf> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return None;
+    }
+    let has_extension = Path::new(name).extension().is_some();
+    for directory in search_directories {
+        let candidate = directory.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if !has_extension {
+            let with_extension = directory.join(format!("{name}.dll"));
+            if with_extension.is_file() {
+                return Some(with_extension);
+            }
+        }
+    }
+    None
+}
+
+fn path_is_within_directory(path: &Path, directory: &Path) -> bool {
+    let candidate = canonical_path_string(path).to_ascii_lowercase();
+    let mut root = canonical_path_string(directory).to_ascii_lowercase();
+    if root.is_empty() {
+        return false;
+    }
+    if root.ends_with('\\') {
+        return candidate == root || candidate.starts_with(&root);
+    }
+    root.push('\\');
+    candidate == root.trim_end_matches('\\') || candidate.starts_with(&root)
+}
+
+fn detect_protected_runtime_dependencies(
+    executable: &Path,
+    allows_read: &dyn Fn(&Path) -> bool,
+) -> Vec<String> {
+    if !executable.is_file() {
+        return Vec::new();
+    }
+    let Some(executable_pe) = parse_pe_info(executable) else {
+        return Vec::new();
+    };
+    let executable_directory = executable.parent().unwrap_or(Path::new(""));
+    let windows = windows_directory();
+    let system_directory = if executable_pe.machine == 0x14c {
+        windows.join("SysWOW64")
+    } else {
+        windows.join("System32")
+    };
+    let search_directories = [
+        executable_directory.to_path_buf(),
+        system_directory,
+        windows.clone(),
+    ];
+    let clr_directory = executable_pe.clr_version.as_ref().and_then(|version| {
+        let framework = if cfg!(target_pointer_width = "64") && !executable_pe.requires_32bit {
+            "Framework64"
+        } else {
+            "Framework"
+        };
+        let runtime_directory = windows.join("Microsoft.NET").join(framework).join(version);
+        runtime_directory.is_dir().then_some(runtime_directory)
+    });
+    let mut worklist = Vec::new();
+    let mut visited = HashSet::new();
+    let mut protected = Vec::new();
+    push_unique_worklist(&mut worklist, &mut visited, executable.to_path_buf());
+    // shortcut: dependency walking is static and scans at most 4096 PE files in the install tree, upgrade to shim-reported load failures if an app ships a protected DLL reachable only dynamically
+    let mut tree_files = Vec::new();
+    collect_pe_files_in_tree(executable_directory, &mut tree_files);
+    for path in tree_files {
+        push_unique_worklist(&mut worklist, &mut visited, path);
+    }
+    if let Some(directory) = &clr_directory {
+        let mut clr_files = Vec::new();
+        collect_pe_files_in_tree(directory, &mut clr_files);
+        for path in clr_files {
+            if !allows_read(&path) {
+                protected.push(canonical_path_string(&path));
+            }
+            push_unique_worklist(&mut worklist, &mut visited, path);
+        }
+    }
+    let mut cursor = 0;
+    while cursor < worklist.len() {
+        let image_path = worklist[cursor].clone();
+        cursor += 1;
+        let Some(pe) = parse_pe_info(&image_path) else {
+            continue;
+        };
+        for name in pe.imports.iter().chain(pe.delay_imports.iter()) {
+            let Some(resolved) = resolve_import_path(name, &search_directories) else {
+                continue;
+            };
+            if !allows_read(&resolved) {
+                protected.push(canonical_path_string(&resolved));
+                push_unique_worklist(&mut worklist, &mut visited, resolved);
+            } else if path_is_within_directory(&resolved, executable_directory)
+                || clr_directory
+                    .as_ref()
+                    .is_some_and(|directory| path_is_within_directory(&resolved, directory))
+            {
+                push_unique_worklist(&mut worklist, &mut visited, resolved);
+            }
+            // shortcut: readable Windows system DLLs are not recursively walked, recurse there only if a real app shows a protected System32 dependency behind a readable DLL
+        }
+    }
+    protected.sort_by(|left, right| {
+        left.to_ascii_lowercase()
+            .cmp(&right.to_ascii_lowercase())
+            .then_with(|| left.cmp(right))
+    });
+    protected.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+    protected
 }
 
 /// Returns runtime DLLs the sandboxed process would not be allowed to read from their
 /// original Windows location. The result is used to preselect the profile's runtime DLL
 /// list; nothing on the host is modified.
 pub fn detect_protected_runtime_dlls(executable: &str) -> Vec<String> {
-    let path = Path::new(executable);
-    if !path.is_file() {
-        return Vec::new();
-    }
-    let Some(pe) = parse_pe_info(path) else {
-        return Vec::new();
-    };
-    let windows = windows_directory();
-    let mut protected = Vec::new();
-    if let Some(version) = &pe.clr_version {
-        let framework = if cfg!(target_pointer_width = "64") && !pe.requires_32bit {
-            "Framework64"
-        } else {
-            "Framework"
-        };
-        let runtime_directory = windows.join("Microsoft.NET").join(framework).join(version);
-        if runtime_directory.is_dir() {
-            collect_protected_runtime_dlls(&runtime_directory, &mut protected);
-        }
-    }
-    let system_directory = if pe.machine == 0x14c {
-        windows.join("SysWOW64")
-    } else {
-        windows.join("System32")
-    };
-    for name in &pe.imports {
-        let candidate = system_directory.join(name);
-        if candidate.is_file() && !file_allows_appcontainer_read(&candidate) {
-            protected.push(candidate.to_string_lossy().into_owned());
-        }
-    }
-    protected.sort();
-    protected.dedup();
-    protected
+    detect_protected_runtime_dependencies(Path::new(executable), &file_allows_appcontainer_read)
 }
 
 fn copy_file_for_staging(source: &Path, destination: &Path) -> Result<(), SandboxError> {
@@ -1656,6 +1802,7 @@ pub fn stage_runtime_dlls(
             .unwrap_or_else(|| "runtime.dll".to_string());
         let mut name = file_name.clone();
         let mut counter = 1u32;
+        // shortcut: a collided staged base name is prefixed and not discoverable by name through the search path, upgrade only if a real app hits a collision
         while !names.insert(name.to_ascii_lowercase()) {
             name = format!("{counter}-{file_name}");
             counter += 1;
@@ -2755,6 +2902,200 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn write_le_u16(bytes: &mut [u8], offset: usize, value: u16) {
+        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_le_u32(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_le_u64(bytes: &mut [u8], offset: usize, value: u64) {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_pe_name(section: &mut [u8], cursor: &mut usize, base_rva: u32, name: &str) -> u32 {
+        let rva = base_rva + *cursor as u32;
+        section[*cursor..*cursor + name.len()].copy_from_slice(name.as_bytes());
+        section[*cursor + name.len()] = 0;
+        *cursor += name.len() + 1;
+        rva
+    }
+
+    fn write_pe_fixture(
+        path: &Path,
+        pe32_plus: bool,
+        imports: &[&str],
+        delay_imports: &[(&str, bool)],
+    ) {
+        let pe_offset = 0x40usize;
+        let (magic, machine, optional_size, rva_count_offset, directory_offset, image_base_offset) =
+            if pe32_plus {
+                (0x20bu16, 0x8664u16, 240usize, 108usize, 112usize, 24usize)
+            } else {
+                (0x10bu16, 0x014cu16, 224usize, 92usize, 96usize, 28usize)
+            };
+        let image_base = 0x1000_0000u64;
+        let section_rva = 0x1000u32;
+        let section_raw = 0x400usize;
+        let mut section = vec![0u8; 0x1000];
+        let import_table_size = (imports.len() + 1) * 20;
+        let delay_table_offset = import_table_size;
+        let delay_table_size = (delay_imports.len() + 1) * 32;
+        let mut name_cursor = delay_table_offset + delay_table_size;
+        for (index, name) in imports.iter().enumerate() {
+            let rva = write_pe_name(&mut section, &mut name_cursor, section_rva, name);
+            write_le_u32(&mut section, index * 20 + 12, rva);
+        }
+        for (index, (name, rva_form)) in delay_imports.iter().enumerate() {
+            let rva = write_pe_name(&mut section, &mut name_cursor, section_rva, name);
+            let descriptor = delay_table_offset + index * 32;
+            if *rva_form {
+                write_le_u32(&mut section, descriptor, 1);
+                write_le_u32(&mut section, descriptor + 4, rva);
+            } else {
+                write_le_u32(&mut section, descriptor + 4, image_base as u32 + rva);
+            }
+        }
+        let mut file = vec![0u8; section_raw + section.len()];
+        file[..2].copy_from_slice(b"MZ");
+        write_le_u32(&mut file, 0x3c, pe_offset as u32);
+        file[pe_offset..pe_offset + 4].copy_from_slice(b"PE\0\0");
+        let coff = pe_offset + 4;
+        write_le_u16(&mut file, coff, machine);
+        write_le_u16(&mut file, coff + 2, 1);
+        write_le_u16(&mut file, coff + 16, optional_size as u16);
+        let optional = pe_offset + 24;
+        write_le_u16(&mut file, optional, magic);
+        if pe32_plus {
+            write_le_u64(&mut file, optional + image_base_offset, image_base);
+        } else {
+            write_le_u32(&mut file, optional + image_base_offset, image_base as u32);
+        }
+        write_le_u32(&mut file, optional + rva_count_offset, 16);
+        if !imports.is_empty() {
+            write_le_u32(&mut file, optional + directory_offset + 8, section_rva);
+            write_le_u32(
+                &mut file,
+                optional + directory_offset + 12,
+                import_table_size as u32,
+            );
+        }
+        if !delay_imports.is_empty() {
+            write_le_u32(
+                &mut file,
+                optional + directory_offset + 13 * 8,
+                section_rva + delay_table_offset as u32,
+            );
+            write_le_u32(
+                &mut file,
+                optional + directory_offset + 13 * 8 + 4,
+                delay_table_size as u32,
+            );
+        }
+        let section_header = optional + optional_size;
+        write_le_u32(&mut file, section_header + 8, section.len() as u32);
+        write_le_u32(&mut file, section_header + 12, section_rva);
+        write_le_u32(&mut file, section_header + 16, section.len() as u32);
+        write_le_u32(&mut file, section_header + 20, section_raw as u32);
+        file[section_raw..].copy_from_slice(&section);
+        fs::write(path, file).unwrap();
+    }
+
+    fn fake_read_predicate(protected: Vec<PathBuf>) -> impl Fn(&Path) -> bool {
+        let protected: HashSet<String> = protected
+            .iter()
+            .map(|path| canonical_path_string(path).to_ascii_lowercase())
+            .collect();
+        move |path: &Path| !protected.contains(&canonical_path_string(path).to_ascii_lowercase())
+    }
+
+    fn expected_protected(paths: &[&Path]) -> Vec<String> {
+        let mut values: Vec<String> = paths
+            .iter()
+            .map(|path| canonical_path_string(path))
+            .collect();
+        values.sort_by(|left, right| {
+            left.to_ascii_lowercase()
+                .cmp(&right.to_ascii_lowercase())
+                .then_with(|| left.cmp(right))
+        });
+        values.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+        values
+    }
+
+    #[test]
+    fn pe_parser_reads_delay_imports() {
+        for pe32_plus in [false, true] {
+            let temp = TempDir::new("delay-parse");
+            let path = temp.0.join(if pe32_plus { "plus.dll" } else { "pe32.dll" });
+            write_pe_fixture(
+                &path,
+                pe32_plus,
+                &["static.dll"],
+                &[("rva-delay.dll", true), ("va-delay.dll", false)],
+            );
+            let info = parse_pe_info(&path).expect("synthetic fixture parses");
+            assert_eq!(info.imports, vec!["static.dll".to_string()]);
+            assert_eq!(
+                info.delay_imports,
+                vec!["rva-delay.dll".to_string(), "va-delay.dll".to_string()]
+            );
+        }
+    }
+
+    #[test]
+    fn detection_finds_static_import_in_app_directory() {
+        let temp = TempDir::new("static-import");
+        let executable = temp.0.join("app.exe");
+        let dependency = temp.0.join("husk-static-dep.dll");
+        write_pe_fixture(&executable, false, &["husk-static-dep.dll"], &[]);
+        write_pe_fixture(&dependency, false, &[], &[]);
+        let allows_read = fake_read_predicate(vec![dependency.clone()]);
+        let result = detect_protected_runtime_dependencies(&executable, &allows_read);
+        assert_eq!(result, expected_protected(&[&dependency]));
+    }
+
+    #[test]
+    fn detection_finds_delay_import_in_app_directory() {
+        let temp = TempDir::new("delay-import");
+        let executable = temp.0.join("app.exe");
+        let dependency = temp.0.join("husk-delay-dep.dll");
+        write_pe_fixture(&executable, false, &[], &[("husk-delay-dep.dll", true)]);
+        write_pe_fixture(&dependency, false, &[], &[]);
+        let allows_read = fake_read_predicate(vec![dependency.clone()]);
+        let result = detect_protected_runtime_dependencies(&executable, &allows_read);
+        assert_eq!(result, expected_protected(&[&dependency]));
+    }
+
+    #[test]
+    fn detection_follows_transitive_import_through_app_directory_dll() {
+        let temp = TempDir::new("transitive-import");
+        let executable = temp.0.join("app.exe");
+        let middle = temp.0.join("husk-middle.dll");
+        let leaf = temp.0.join("husk-leaf.dll");
+        write_pe_fixture(&executable, false, &["husk-middle.dll"], &[]);
+        write_pe_fixture(&middle, false, &["husk-leaf.dll"], &[]);
+        write_pe_fixture(&leaf, false, &[], &[]);
+        let allows_read = fake_read_predicate(vec![leaf.clone()]);
+        let result = detect_protected_runtime_dependencies(&executable, &allows_read);
+        assert_eq!(result, expected_protected(&[&leaf]));
+    }
+
+    #[test]
+    fn detection_parses_imports_of_protected_dll() {
+        let temp = TempDir::new("protected-import");
+        let executable = temp.0.join("app.exe");
+        let protected = temp.0.join("husk-protected");
+        let hidden = temp.0.join("husk-hidden");
+        write_pe_fixture(&executable, false, &["husk-protected"], &[]);
+        write_pe_fixture(&protected, false, &["husk-hidden"], &[]);
+        write_pe_fixture(&hidden, false, &[], &[]);
+        let allows_read = fake_read_predicate(vec![protected.clone(), hidden.clone()]);
+        let result = detect_protected_runtime_dependencies(&executable, &allows_read);
+        assert_eq!(result, expected_protected(&[&protected, &hidden]));
     }
 
     #[test]

@@ -220,7 +220,10 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   Husk's package-storage ACL with the owner SID (also fixing older sandboxes created before that
   ACE existed), then launches Explorer++ on the owner's default desktop as the interactive owner
   token (not inside the sandbox AppContainer or as SYSTEM) with the validated VFS directory as both
-  its argument and working directory. Package storage ACLs include the owner SID alongside SYSTEM,
+  its argument and working directory. The launcher process then waits briefly for the new
+  Explorer++ top-level window and raises it (`AllowSetForegroundWindow`, topmost round-trip,
+  `SetForegroundWindow`) so it draws in front of the Husk window when summoned. Package storage
+  ACLs include the owner SID alongside SYSTEM,
   the sandbox identity SID, and the package SID so the owner can browse both shared and dedicated
   VFS trees; this modifies only Husk's own AppContainer package storage, never Windows OS files or
   ACLs. **Why — using Explorer++ from MO2-style deployments gives a familiar file-manager view

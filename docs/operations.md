@@ -191,8 +191,9 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
   `C:\ProgramData\Husk\third-party\explorerplusplus\1.4.0\<arch>`. The downloaded license is
   `License.txt` in the same directory; Explorer++ is GPLv3 and is not bundled in Husk.
   It runs on the default desktop as the signed-in owner, not as SYSTEM or inside the sandbox
-  AppContainer. The first use requires outbound HTTPS access to GitHub; failure is reported in a
-  message box and no VFS window opens.
+  AppContainer. The launcher raises the new Explorer++ window to the foreground so it draws above
+  the Husk window when summoned. The first use requires outbound HTTPS access to GitHub; failure
+  is reported in a message box and no VFS window opens.
 - Before launch, `huskd` adds the interactive owner SID to its own per-sandbox package storage ACL
   so the browser can read and manage the VFS for both shared and dedicated identities. This also
   repairs older sandbox trees that predate the owner ACE, so no manual relaunch is required. It does

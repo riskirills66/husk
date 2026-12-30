@@ -1263,7 +1263,15 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
                 return;
             }
             match send_request(app, "open_vfs_browser", json!({"profile_id": profile.id})) {
-                Ok(_) => {}
+                Ok(value) => {
+                    if let Some(pid) = value
+                        .get("pid")
+                        .and_then(Value::as_u64)
+                        .and_then(|pid| u32::try_from(pid).ok())
+                    {
+                        focus_process_window(pid);
+                    }
+                }
                 Err(message) => {
                     message_box(hwnd, &message, "Husk", MB_OK | MB_ICONERROR);
                 }
@@ -1497,6 +1505,80 @@ fn activate_profile(hwnd: HWND, app: &mut AppState, profile: &Profile) {
             message_box(hwnd, &message, "Husk", MB_OK | MB_ICONERROR);
         }
     }
+}
+
+fn focus_process_window(pid: u32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetWindowThreadProcessId,
+        HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible, SW_RESTORE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SetForegroundWindow, ShowWindow,
+    };
+    struct Search {
+        pid: u32,
+        window: HWND,
+    }
+    unsafe extern "system" fn visit(window: HWND, lparam: LPARAM) -> i32 {
+        // SAFETY: lparam points to the live Search value owned by focus_process_window.
+        let search = unsafe { &mut *(lparam as *mut Search) };
+        let mut owner_pid = 0u32;
+        // SAFETY: window is supplied by EnumWindows and owner_pid is valid for the call.
+        unsafe {
+            GetWindowThreadProcessId(window, &mut owner_pid);
+        }
+        if owner_pid == search.pid
+            && unsafe { IsWindowVisible(window) } != 0
+            && unsafe { GetWindowTextLengthW(window) } > 0
+        {
+            search.window = window;
+            return 0;
+        }
+        1
+    }
+    let mut search = Search {
+        pid,
+        window: std::ptr::null_mut(),
+    };
+    // The service starts Explorer++ asynchronously; allow its main window to appear before
+    // retrying activation. AllowSetForegroundWindow first so Windows' foreground lock permits it.
+    // SAFETY: pid belongs to the process the service just created in this interactive session.
+    unsafe {
+        AllowSetForegroundWindow(pid);
+    }
+    for _ in 0..30 {
+        // SAFETY: search is a valid out-parameter for the duration of EnumWindows.
+        unsafe {
+            EnumWindows(Some(visit), &mut search as *mut Search as LPARAM);
+        }
+        if !search.window.is_null() {
+            // SAFETY: search.window is a visible top-level window of the requested process.
+            unsafe {
+                ShowWindow(search.window, SW_RESTORE);
+                BringWindowToTop(search.window);
+                SetWindowPos(
+                    search.window,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                SetForegroundWindow(search.window);
+                SetWindowPos(
+                    search.window,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
 }
 
 fn send_request(app: &mut AppState, method: &str, params: Value) -> Result<Value, String> {

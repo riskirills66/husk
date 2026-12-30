@@ -771,6 +771,7 @@ pub struct ServiceCore {
     pub config: Config,
     pub instances: Vec<Instance>,
     pub processes: HashMap<String, LaunchedProcess>,
+    pub browser_processes: Vec<LaunchedProcess>,
     pub pending_launches: Vec<(u32, String)>,
     pub session_hosts: HashMap<u32, Arc<SessionConn>>,
     pub connections: HashMap<u64, ClientIdentity>,
@@ -829,6 +830,7 @@ impl ServiceCore {
             config,
             instances,
             processes: HashMap::new(),
+            browser_processes: Vec::new(),
             pending_launches: Vec::new(),
             session_hosts: HashMap::new(),
             connections: HashMap::new(),
@@ -886,6 +888,8 @@ impl ServiceCore {
         request: &Request,
         now_ms: u64,
     ) -> Response {
+        self.browser_processes
+            .retain(|process| process.is_running());
         match request.method.as_str() {
             "hello" => self.handle_hello(request),
             "list" => self.handle_list(request),
@@ -907,6 +911,7 @@ impl ServiceCore {
             "switch" => self.handle_switch(connection_id, request),
             "minimize" => self.handle_minimize(connection_id, request),
             "vfs_list" => self.handle_vfs_list(connection_id, request, now_ms),
+            "open_vfs_browser" => self.handle_open_vfs_browser(connection_id, request, now_ms),
             "vfs_read" => self.handle_vfs_read(connection_id, request, now_ms),
             "vfs_write" => self.handle_vfs_write(connection_id, request, now_ms),
             "vfs_import" => self.handle_vfs_import(connection_id, request, now_ms),
@@ -2625,6 +2630,122 @@ impl ServiceCore {
                 )
             })?;
         Ok(std::path::PathBuf::from(metadata.package_root))
+    }
+
+    fn handle_open_vfs_browser(
+        &mut self,
+        connection_id: u64,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
+        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
+        };
+        let Some(profile) = self.config.find_profile(profile_id).cloned() else {
+            return Response::error(request.id, ErrorCode::NotFound, "profile not found");
+        };
+        if !profile.is_isolated() {
+            return Response::error(
+                request.id,
+                ErrorCode::PolicyFailed,
+                "virtual filesystem is only available for isolated profiles",
+            );
+        }
+        let Some(session_id) = self.client_session(connection_id) else {
+            return Response::error(
+                request.id,
+                ErrorCode::SessionUnavailable,
+                "VFS browser requires an authenticated interactive session",
+            );
+        };
+        let root = match self.sandbox_root(&profile) {
+            Ok(root) => root,
+            Err(error) => return Self::error_response(request.id, error),
+        };
+        let requested_path = request
+            .params
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let target = if requested_path.trim().is_empty() {
+            root.clone()
+        } else {
+            match sandbox::confine_sandbox_path(&root, requested_path) {
+                Ok(path) => path,
+                Err(error) => {
+                    return Self::error_response(
+                        request.id,
+                        ServiceError::new(error.code, error.message),
+                    );
+                }
+            }
+        };
+        if !target.is_dir() {
+            return Response::error(
+                request.id,
+                ErrorCode::PolicyFailed,
+                "Explorer++ can only open a VFS directory",
+            );
+        }
+        let installation = match crate::explorer::ensure_explorer_installed(&self.store) {
+            Ok(installation) => installation,
+            Err(error) => {
+                return Self::error_response(
+                    request.id,
+                    ServiceError::new(error.code, error.message),
+                );
+            }
+        };
+        let token = match launcher::requesting_user_token(session_id, &self.owner_sid) {
+            Ok(token) => token,
+            Err(error) => {
+                return Response::error(request.id, error.code, error.message);
+            }
+        };
+        let working_directory = installation
+            .executable
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.clone());
+        let launched = match launcher::launch_host_program(
+            &installation.executable,
+            &[target.to_string_lossy().into_owned()],
+            &working_directory,
+            &token,
+            &self.owner_sid,
+            session_id,
+        ) {
+            Ok(launched) => launched,
+            Err(error) => {
+                return Response::error(request.id, error.code, error.message);
+            }
+        };
+        let pid = launched.pid;
+        self.browser_processes.push(launched);
+        let event = AuditEvent::new(AuditEventKind::VfsBrowser, self.owner_sid.clone(), "ok")
+            .profile(profile_id)
+            .session(session_id)
+            .pid(pid)
+            .detail(if installation.downloaded {
+                "downloaded Explorer++ and opened the VFS browser"
+            } else {
+                "opened the VFS browser in Explorer++"
+            });
+        if let Err(error) = self.record_audit(event) {
+            return Self::error_response(request.id, error);
+        }
+        Response::ok(
+            request.id,
+            json!({
+                "pid": pid,
+                "executable": installation.executable.to_string_lossy(),
+                "downloaded": installation.downloaded,
+                "target": target.to_string_lossy(),
+            }),
+        )
     }
 
     fn handle_vfs_list(&mut self, connection_id: u64, request: &Request, now_ms: u64) -> Response {
@@ -4705,6 +4826,19 @@ mod tests {
         assert!(!log.contains("correct horse battery"));
         assert!(!log.contains("a new long password"));
         assert!(!log.contains("wrong password"));
+    }
+
+    #[test]
+    fn open_vfs_browser_requires_grant_before_network_or_process_launch() {
+        let temp = TempDir::new("vfs-browser-grant");
+        let store = Store::new(&temp.0);
+        let mut core = ServiceCore::new(OWNER.to_string(), store).unwrap();
+        let response = core.handle_request(
+            9,
+            &Request::new(1, "open_vfs_browser", json!({"profile_id": "missing"})),
+            100,
+        );
+        assert_eq!(response.error.unwrap().code, ErrorCode::AuthRequired);
     }
 
     #[test]

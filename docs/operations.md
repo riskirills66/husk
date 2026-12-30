@@ -181,6 +181,25 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
   The listener binds loopback only and intentionally does not expose remote desktop video,
   keyboard/mouse input, or clipboard control.
 
+## Explorer++ VFS browser
+
+- In an isolated profile's **Virtual filesystem** dialog, **Explorer++** opens the current VFS
+  directory in Explorer++ and downloads it on first use. Husk fetches the official `1.4.0` release
+  zip from `github.com/derceg/explorerplusplus` over HTTPS, verifies the pinned SHA-256
+  (`explorerpp_x64.zip` or `explorerpp_x86.zip`), extracts only flat files with size limits, and
+  caches them in `C:\ProgramData\Husk\third-party\explorerplusplus\1.4.0\<arch>`. The downloaded
+  license is `License.txt` in the same directory; Explorer++ is GPLv3 and is not bundled in Husk.
+  It runs on the default desktop as the signed-in owner, not as SYSTEM or inside the sandbox
+  AppContainer. The first use requires outbound HTTPS access to GitHub; on failure the built-in VFS
+  dialog and editor remain available.
+- Husk adds the interactive owner SID to its own per-sandbox package storage ACL so the browser can
+  read and manage the VFS for both shared and dedicated identities. This does not alter Windows OS
+  files, registry ACLs, or host application permissions. If an old sandbox's files predate that ACE,
+  relaunch the application once to refresh its staged `app` tree, or use the built-in VFS editor.
+- The browser is launched under a job owned by `huskd`; stopping the service closes it. It can
+  navigate outside the VFS directory using the owner's normal file access, so treat it as a local
+  file manager opened for convenience, not as a security boundary.
+
 ## Backups
 
 - **Automatic**: `huskd.exe install` and `huskd.exe repair` copy an existing `config.json` and

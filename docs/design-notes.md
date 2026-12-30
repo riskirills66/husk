@@ -209,6 +209,23 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   account when UAC used different credentials (use the interactive Explorer token), and do not
   remove the embedded DLL from the installed directory.
 
+- **Decision — Explorer++ is downloaded at runtime, never embedded or redistributed**
+  (`src/explorer.rs`, `src/service.rs`, `src/ui/main_window.rs`). The VFS dialog's **Explorer++**
+  button asks `huskd` to download the pinned official `1.4.0` release zip over HTTPS with WinHTTP,
+  verify its SHA-256 against a compiled-in hash, reject archive entries with separators/traversal,
+  extract flat files with size limits, and cache them under
+  `%ProgramData%\Husk\third-party\explorerplusplus\1.4.0\<arch>`. The browser is launched on the
+  owner's default desktop as the interactive owner token (not inside the sandbox AppContainer or
+  as SYSTEM) with the validated VFS directory as its argument. Package storage ACLs include the
+  owner SID alongside SYSTEM, the sandbox identity SID, and the package SID so the owner can browse
+  both shared and dedicated VFS trees; this modifies only Husk's own AppContainer package storage,
+  never Windows OS files or ACLs. **Why — using Explorer++ from MO2-style deployments gives a
+  familiar file-manager view without vendoring GPLv3 binaries; runtime download keeps third-party
+  binaries out of Husk's distribution and the pinned hash makes a compromised mirror fail closed.
+  **Trap — Never skip the hash check, never extract non-flat or traversal archive entries, never
+  run the downloaded binary as SYSTEM, never download over HTTP, and keep the built-in VFS dialog
+  working when offline or when the download fails. `x86` is selected for x86/ARM64 targets;
+  the official release has no ARM64 asset.
 - **Decision — Sandbox backup and restore use a single `.huskbackup` VFS image plus profile data**
   (`src/backup.rs`, `src/service.rs`, `src/launcher.rs`, `src/ui/main_window.rs`). The image contains a
   versioned JSON manifest (profile, sandbox metadata, file entries, optional virtual registry hive,

@@ -756,6 +756,176 @@ fn token_logon_sid(token: HANDLE) -> Result<String, LaunchError> {
     ))
 }
 
+fn quote_command_argument(argument: &str) -> String {
+    let mut output = String::from("\"");
+    let mut backslashes = 0usize;
+    for character in argument.chars() {
+        match character {
+            '\\' => backslashes += 1,
+            '"' => {
+                output.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                output.push('"');
+                backslashes = 0;
+            }
+            other => {
+                if backslashes > 0 {
+                    output.extend(std::iter::repeat_n('\\', backslashes));
+                    backslashes = 0;
+                }
+                output.push(other);
+            }
+        }
+    }
+    output.extend(std::iter::repeat_n('\\', backslashes * 2));
+    output.push('"');
+    output
+}
+
+fn build_command_line(executable: &Path, arguments: &[String]) -> Vec<u16> {
+    let mut line = quote_command_argument(&executable.to_string_lossy());
+    for argument in arguments {
+        line.push(' ');
+        line.push_str(&quote_command_argument(argument));
+    }
+    crate::wide(&line)
+}
+
+/// Launches a trusted maintenance program (such as the downloaded Explorer++ VFS browser)
+/// under the selected identity on the default desktop. It is not an AppContainer process and
+/// does not inherit sandbox WFP rules; callers must resolve the identity from the profile.
+pub fn launch_host_program(
+    executable: &Path,
+    arguments: &[String],
+    working_directory: &Path,
+    token: &OwnedHandle,
+    expected_user_sid: &str,
+    session_id: u32,
+) -> Result<LaunchedProcess, LaunchError> {
+    use windows_sys::Win32::System::Environment::DestroyEnvironmentBlock;
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, PROCESS_INFORMATION,
+        ResumeThread, STARTUPINFOW,
+    };
+    if !executable.is_file() {
+        return Err(LaunchError::policy("host program does not exist"));
+    }
+    if !working_directory.is_dir() {
+        return Err(LaunchError::policy(
+            "host program working directory does not exist",
+        ));
+    }
+    let executable_wide = crate::wide(&executable.to_string_lossy());
+    let mut command_line = build_command_line(executable, arguments);
+    let working_directory_wide = crate::wide(&working_directory.to_string_lossy());
+    let environment = token_environment_block(token.raw())?;
+    let job = match create_job(&JobPlan::launcher_only()) {
+        Ok(job) => job,
+        Err(error) => {
+            // SAFETY: environment came from CreateEnvironmentBlock.
+            unsafe {
+                DestroyEnvironmentBlock(environment);
+            }
+            return Err(error);
+        }
+    };
+    // SAFETY: STARTUPINFOW is a plain C struct; zeroed with cb set is the documented form.
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut desktop = crate::wide(DEFAULT_DESKTOP);
+    startup.lpDesktop = desktop.as_mut_ptr();
+    let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let _assign_token =
+        crate::privilege::enable(windows_sys::Win32::Security::SE_ASSIGNPRIMARYTOKEN_NAME).ok();
+    let _increase_quota =
+        crate::privilege::enable(windows_sys::Win32::Security::SE_INCREASE_QUOTA_NAME).ok();
+    // SAFETY: token, strings, environment block, and out structures are valid for the call.
+    let created = unsafe {
+        CreateProcessAsUserW(
+            token.raw(),
+            executable_wide.as_ptr(),
+            command_line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            environment,
+            working_directory_wide.as_ptr(),
+            &startup,
+            &mut process_info,
+        )
+    };
+    let creation_error = io::Error::last_os_error();
+    // SAFETY: environment came from CreateEnvironmentBlock.
+    unsafe {
+        DestroyEnvironmentBlock(environment);
+    }
+    if created == 0 {
+        return Err(LaunchError::identity(format!(
+            "cannot start the VFS browser: {creation_error}"
+        )));
+    }
+    let Some(process) = (unsafe { OwnedHandle::from_raw(process_info.hProcess) }) else {
+        return Err(LaunchError::internal(
+            "created VFS browser handle is invalid",
+        ));
+    };
+    let thread = unsafe { OwnedHandle::from_raw(process_info.hThread) };
+    // SAFETY: process is suspended and not yet assigned to the job.
+    if unsafe { AssignProcessToJobObject(job.raw(), process.raw()) } == 0 {
+        let error = io::Error::last_os_error();
+        // SAFETY: process is suspended and unstarted.
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), 1);
+        }
+        return Err(LaunchError::internal(format!(
+            "cannot assign the VFS browser to its job: {error}"
+        )));
+    }
+    if let Err(error) = verify_process_token(
+        process.raw(),
+        process_info.dwProcessId,
+        expected_user_sid,
+        None,
+        session_id,
+    ) {
+        // SAFETY: process is suspended in the job.
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), 1);
+        }
+        return Err(error);
+    }
+    let Some(thread) = thread else {
+        // SAFETY: process is suspended in the job.
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), 1);
+        }
+        return Err(LaunchError::internal(
+            "created VFS browser thread is invalid",
+        ));
+    };
+    // SAFETY: thread is open and process is suspended in the job.
+    if unsafe { ResumeThread(thread.raw()) } == u32::MAX {
+        let error = io::Error::last_os_error();
+        // SAFETY: process is open and still suspended.
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), 1);
+        }
+        return Err(LaunchError::internal(format!(
+            "cannot resume the VFS browser: {error}"
+        )));
+    }
+    drop(thread);
+    Ok(LaunchedProcess {
+        pid: process_info.dwProcessId,
+        job,
+        process,
+        appcontainer_package_sid: None,
+        wfp_filter_ids: Vec::new(),
+        identity: None,
+    })
+}
+
 /// Launches an isolated plan using the resolved profile identity and overridden environment.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_isolated(
@@ -797,9 +967,14 @@ pub fn launch_isolated(
         .map_err(|error| LaunchError::new(error.code, error.message))?;
     let capabilities = crate::network::appcontainer_capabilities();
     crate::debug_log("launch_isolated: preparing sandbox");
-    let storage =
-        crate::sandbox::prepare_sandbox(store, profile, identity.token.raw(), &capabilities)
-            .map_err(|error| LaunchError::new(error.code, error.message))?;
+    let storage = crate::sandbox::prepare_sandbox(
+        store,
+        profile,
+        identity.token.raw(),
+        &context.owner_sid,
+        &capabilities,
+    )
+    .map_err(|error| LaunchError::new(error.code, error.message))?;
     crate::debug_log("launch_isolated: sandbox prepared");
     let package_sid = storage.appcontainer.package_sid.clone();
     let staged_executable = crate::sandbox::stage_application_directory(
@@ -838,9 +1013,12 @@ pub fn launch_isolated(
         vec![runtime_root.as_path(), storage.paths.app_dir.as_path()]
     };
     for root in secure_roots {
-        if let Err(error) =
-            crate::sandbox::secure_storage_tree_acl(root, &package_sid, &identity.sid)
-        {
+        if let Err(error) = crate::sandbox::secure_storage_tree_acl(
+            root,
+            &package_sid,
+            &identity.sid,
+            &context.owner_sid,
+        ) {
             crate::network::remove_profile_filters(&wfp_filter_ids);
             return Err(LaunchError::new(error.code, error.message));
         }
@@ -1912,6 +2090,23 @@ mod tests {
             instance_number: 1,
             start_time: "2026-12-28T00:00:00Z".into(),
         }
+    }
+
+    #[test]
+    fn command_line_quotes_paths_and_trailing_backslashes() {
+        let line = build_command_line(
+            Path::new(r"C:\Program Files\Explorer++\Explorer++.exe"),
+            &[r"C:\Sandbox Root\AC".to_string(), r"C:\trail\".to_string()],
+        );
+        let text: String = line
+            .into_iter()
+            .take_while(|unit| *unit != 0)
+            .map(|unit| char::from_u32(unit as u32).unwrap_or('?'))
+            .collect();
+        assert_eq!(
+            text,
+            "\"C:\\Program Files\\Explorer++\\Explorer++.exe\" \"C:\\Sandbox Root\\AC\" \"C:\\trail\\\\\""
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ pub mod audit;
 pub mod auth;
 pub mod backup;
 pub mod config;
+pub mod explorer;
 pub mod identity;
 pub mod ipc;
 pub mod launcher;

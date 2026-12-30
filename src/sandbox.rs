@@ -647,29 +647,43 @@ fn sandbox_storage_acl_plan(
     path: &Path,
     package_sid: &str,
     identity_sid: &str,
+    owner_sid: &str,
     inheritance: AclInheritance,
 ) -> AclPlan {
+    let mut entries = vec![
+        AclEntry {
+            principal: SYSTEM_SID.to_string(),
+            rights: AclRights::FullControl,
+            inheritance,
+        },
+        AclEntry {
+            principal: identity_sid.to_string(),
+            rights: AclRights::FullControl,
+            inheritance,
+        },
+        AclEntry {
+            principal: package_sid.to_string(),
+            rights: AclRights::FullControl,
+            inheritance,
+        },
+    ];
+    // The interactive owner may manage the sandbox's VFS directly (Explorer++ browser) while
+    // still never receiving host ACL changes; the sandboxed process only runs as identity_sid.
+    if !entries
+        .iter()
+        .any(|entry| entry.principal.eq_ignore_ascii_case(owner_sid))
+    {
+        entries.push(AclEntry {
+            principal: owner_sid.to_string(),
+            rights: AclRights::FullControl,
+            inheritance,
+        });
+    }
     AclPlan {
         path: path.to_path_buf(),
         owner_sid: Some(SYSTEM_SID.to_string()),
         protected: true,
-        entries: vec![
-            AclEntry {
-                principal: SYSTEM_SID.to_string(),
-                rights: AclRights::FullControl,
-                inheritance,
-            },
-            AclEntry {
-                principal: identity_sid.to_string(),
-                rights: AclRights::FullControl,
-                inheritance,
-            },
-            AclEntry {
-                principal: package_sid.to_string(),
-                rights: AclRights::FullControl,
-                inheritance,
-            },
-        ],
+        entries,
         low_integrity: true,
     }
 }
@@ -678,6 +692,7 @@ pub fn storage_acl_plan(
     paths: &SandboxPaths,
     package_sid: &str,
     identity_sid: &str,
+    owner_sid: &str,
 ) -> Vec<AclPlan> {
     let directories = [
         &paths.package_root,
@@ -694,6 +709,7 @@ pub fn storage_acl_plan(
                 directory,
                 package_sid,
                 identity_sid,
+                owner_sid,
                 AclInheritance::ContainerAndObject,
             )
         })
@@ -707,6 +723,7 @@ pub fn secure_storage_tree_acl(
     root: &Path,
     package_sid: &str,
     identity_sid: &str,
+    owner_sid: &str,
 ) -> Result<(), SandboxError> {
     if !root.exists() {
         return Ok(());
@@ -732,6 +749,7 @@ pub fn secure_storage_tree_acl(
             &path,
             package_sid,
             identity_sid,
+            owner_sid,
             inheritance,
         ))?;
         if is_dir {
@@ -2617,6 +2635,7 @@ pub fn prepare_sandbox(
     store: &Store,
     profile: &Profile,
     identity_token: windows_sys::Win32::Foundation::HANDLE,
+    owner_sid: &str,
     capabilities: &[String],
 ) -> Result<SandboxStorage, SandboxError> {
     let profile_guid = normalize_profile_guid(profile);
@@ -2642,7 +2661,7 @@ pub fn prepare_sandbox(
     }
     let identity_sid = crate::launcher::token_sid(identity_token)
         .map_err(|error| SandboxError::internal(error.message))?;
-    for plan in storage_acl_plan(&paths, &appcontainer.package_sid, &identity_sid) {
+    for plan in storage_acl_plan(&paths, &appcontainer.package_sid, &identity_sid, owner_sid) {
         apply_sddl_plan(&plan)?;
     }
     apply_sddl_plan(&metadata_acl_plan(&paths.metadata_root))?;
@@ -3320,19 +3339,23 @@ mod tests {
         let paths = sandbox_paths_from_package_root(package_root, metadata);
         let package_sid = "S-1-15-2-1-2-3";
         let identity_sid = "S-1-5-21-1-2-3-1001";
-        let plans = storage_acl_plan(&paths, package_sid, identity_sid);
+        let owner_sid = "S-1-5-21-9-8-7-2002";
+        let plans = storage_acl_plan(&paths, package_sid, identity_sid, owner_sid);
         assert_eq!(plans.len(), 6);
         for plan in &plans {
             assert!(plan.protected);
             assert!(plan.low_integrity);
             assert_eq!(plan.owner_sid.as_deref(), Some(SYSTEM_SID));
-            assert_eq!(plan.entries.len(), 3);
+            assert_eq!(plan.entries.len(), 4);
             assert!(
                 plan.entries
                     .iter()
                     .any(|entry| entry.principal == identity_sid
                         && entry.rights == AclRights::FullControl)
             );
+            assert!(plan.entries.iter().any(
+                |entry| entry.principal == owner_sid && entry.rights == AclRights::FullControl
+            ));
             let package_entry = plan
                 .entries
                 .iter()
@@ -3354,6 +3377,9 @@ mod tests {
             assert!(sddl.contains("ML;OICI;NW;;;LW"));
             assert!(!sddl.contains("GW"));
         }
+
+        let shared = storage_acl_plan(&paths, package_sid, identity_sid, identity_sid);
+        assert_eq!(shared[0].entries.len(), 3);
 
         let metadata_plan = metadata_acl_plan(metadata);
         let sddl = acl_plan_to_sddl(&metadata_plan).unwrap();

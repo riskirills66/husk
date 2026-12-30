@@ -110,6 +110,7 @@ const VFS_DELETE: i32 = 45;
 const VFS_LIST: i32 = 46;
 const VFS_UP: i32 = 47;
 const VFS_EDIT: i32 = 48;
+const VFS_EXPLORER: i32 = 49;
 
 const DESTRUCTIVE_CHECK: i32 = 50;
 
@@ -2654,7 +2655,17 @@ fn run_vfs_dialog(parent: HWND, client: *mut UiClient, profile: &Profile) {
         s(20),
     );
     label(hwnd, "Sandbox path", s(16), s(70), s(120), s(20));
-    edit(hwnd, VFS_PATH, s(16), s(90), s(592), s(24), false, false);
+    edit(hwnd, VFS_PATH, s(16), s(90), s(496), s(24), false, false);
+    button(
+        hwnd,
+        "Explorer++",
+        VFS_EXPLORER,
+        s(520),
+        s(89),
+        s(88),
+        s(26),
+        false,
+    );
     label(
         hwnd,
         "Host source path (import)",
@@ -2916,6 +2927,22 @@ unsafe extern "system" fn vfs_wndproc(
                         // SAFETY: closing the dialog ends its modal loop.
                         unsafe {
                             win::close_modal(hwnd);
+                        }
+                    }
+                    VFS_EXPLORER => {
+                        let path = win::get_text(win::hwnd_from_id(hwnd, VFS_PATH));
+                        match unsafe {
+                            client_request(
+                                state.client,
+                                "open_vfs_browser",
+                                json!({
+                                    "profile_id": state.profile_id,
+                                    "path": path,
+                                }),
+                            )
+                        } {
+                            Ok(_) => show_dialog_error(hwnd, DLG_ERROR, ""),
+                            Err(message) => show_dialog_error(hwnd, DLG_ERROR, &message),
                         }
                     }
                     VFS_REFRESH => vfs_refresh(hwnd, state),

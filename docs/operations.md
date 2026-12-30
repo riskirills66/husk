@@ -182,9 +182,13 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
   staging), the existing-user virtual registry hive when present, and a DPAPI LocalMachine-protected
   dedicated-user secret blob. Back up only a stopped sandbox. Restore validates the archive, resets
   existing storage for that profile, stages the image under the protected metadata root, and applies
-  the VFS/registry data inside the next launch. Dedicated-user identity restoration requires the
-  local `HuskSbx…` account with the recorded SID to still exist; a backup cannot recreate a deleted
-  account SID or cross machine-bound DPAPI scope.
+  the VFS/registry data inside the next launch. Dedicated-user restore keeps the local `HuskSbx…`
+  account when it still exists with the recorded SID and a usable secret; if the account is missing
+  or its SID differs, restore creates a dedicated `HuskSbx…` account (reusing the recorded name when
+  free), reuses the backed-up password only when its DPAPI blob decrypts on this machine, otherwise
+  generates a fresh password, and records the new SID. A deleted account's original SID is never
+  restored, and cross-machine restore recreates the identity rather than preserving the old machine's
+  SID.
 - **Local HTTP API:** while `huskd` is running, OpenAPI is served at
   `http://127.0.0.1:8765/openapi.json` and Swagger UI at `http://127.0.0.1:8765/docs` (Swagger
   assets load from unpkg when online). `/health`, `/openapi.json`, `/docs`, and `/remote/<id>` are

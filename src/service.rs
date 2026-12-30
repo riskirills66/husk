@@ -3790,34 +3790,6 @@ impl ServiceCore {
                 "backup sandbox GUID is already used by another profile",
             );
         }
-        if restored.is_isolated() && restored.identity_mode == Some(IdentityMode::DedicatedUser) {
-            if let Err(error) = crate::identity::verify_dedicated_account(&restored) {
-                return Response::error(request.id, error.code, error.message);
-            }
-            if let Some(name) = restored.dedicated_user_name.as_deref()
-                && let Err(error) = crate::identity::hide_dedicated_user(name)
-            {
-                return Response::error(request.id, error.code, error.message);
-            }
-            if let Some(blob) = &manifest.secret_blob
-                && let Err(error) = crate::identity::SecretsStore::validate_password_blob(blob)
-            {
-                return Response::error(request.id, error.code, error.message);
-            }
-            let has_secret = manifest.secret_blob.is_some()
-                || crate::identity::SecretsStore::new(&self.store)
-                    .password_blob(&restored.id)
-                    .ok()
-                    .flatten()
-                    .is_some();
-            if !has_secret {
-                return Response::error(
-                    request.id,
-                    ErrorCode::IdentityFailed,
-                    "backup has no dedicated-user secret and the account password is unavailable",
-                );
-            }
-        }
         let previous_profile = existing_index.map(|index| self.config.profiles[index].clone());
         if let Some(index) = existing_index
             && let Err(error) = self.perform_sandbox_cleanup(index, CleanupMode::Reset, false)
@@ -3834,16 +3806,26 @@ impl ServiceCore {
             }
             return Self::error_response(request.id, ServiceError::new(error.code, error.message));
         }
-        if let Some(blob) = &manifest.secret_blob
-            && let Err(error) = crate::identity::SecretsStore::new(&self.store)
-                .restore_password_blob(&restored.id, blob)
-        {
-            if let Some(index) = existing_index
-                && let Some(previous) = previous_profile.clone()
-            {
-                self.config.profiles[index] = previous;
+        let mut dedicated_identity_recreated = false;
+        if restored.is_isolated() && restored.identity_mode == Some(IdentityMode::DedicatedUser) {
+            match crate::identity::restore_dedicated_user(
+                &self.store,
+                &mut restored,
+                manifest.secret_blob.as_deref(),
+            ) {
+                Ok(recreated) => dedicated_identity_recreated = recreated,
+                Err(error) => {
+                    let _ = fs::remove_file(crate::backup::pending_restore_path(
+                        &self.store,
+                        &profile_guid,
+                    ));
+                    if let Some(index) = existing_index {
+                        self.config.profiles[index].cleanup_required = true;
+                        let _ = self.store.save_config(&self.config);
+                    }
+                    return Response::error(request.id, error.code, error.message);
+                }
             }
-            return Response::error(request.id, error.code, error.message);
         }
         let restored_id = restored.id.clone();
         if let Some(index) = existing_index {
@@ -3854,10 +3836,25 @@ impl ServiceCore {
         self.config
             .removed_profiles
             .retain(|removed| removed.profile_id != restored_id);
+        let detail = if dedicated_identity_recreated {
+            format!(
+                "sandbox restored from backup; dedicated Windows account {} recreated; VFS will apply on next launch",
+                restored.dedicated_user_name.as_deref().unwrap_or("unknown")
+            )
+        } else {
+            "sandbox restored from backup; VFS will apply on next launch".to_string()
+        };
         let event = AuditEvent::new(AuditEventKind::Restore, self.owner_sid.clone(), "ok")
             .profile(restored_id.clone())
-            .detail("sandbox restored from backup; VFS will apply on next launch");
+            .detail(detail);
         if let Err(error) = self.persist_config(event) {
+            let _ = fs::remove_file(crate::backup::pending_restore_path(
+                &self.store,
+                &profile_guid,
+            ));
+            if dedicated_identity_recreated {
+                let _ = crate::identity::remove_dedicated_user(&self.store, &restored);
+            }
             if let Some(index) = existing_index {
                 if let Some(previous) = previous_profile {
                     self.config.profiles[index] = previous;

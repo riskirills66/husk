@@ -37,7 +37,8 @@ network policy, and isolated desktop while the original installation stays untou
 - **Launcher-only profiles** — tracked and terminable applications that explicitly opt out of
   isolation and are labeled "Not isolated" in every surface.
 - **Backup, restore, reset** — portable single-file `.huskbackup` images preserve profile, VFS,
-  registry hive, and identity secret; reset keeps the sandbox identity, explicit delete removes it.
+  registry hive, and identity secret; restore reuses an existing dedicated account or recreates one
+  when missing, reset keeps the sandbox identity, explicit delete removes it.
 - **Native management UI** — compact Win32 application list, command bar, context menus, UAC-gated
   actions, Explorer++ VFS browsing (downloaded from the pinned official release, SHA-256 verified),
   and a security audit log.

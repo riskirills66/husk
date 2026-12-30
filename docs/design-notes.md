@@ -273,13 +273,16 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   file bytes. Backup requires a management grant and a stopped sandbox; restore validates the whole
   archive, cleans existing sandbox storage, stages the image under the protected metadata root, and
   applies it inside `launch_isolated` immediately after `prepare_sandbox` creates the AppContainer
-  package folder and before ACL hardening. **Why — managers need a portable single-file image for
-  disaster recovery and identity-preserving restoration without exposing host paths or weakening
-  AppContainer live-directory enforcement; dedicated-user secrets remain DPAPI-bound to the same
-  machine. **Trap — Do not write directly to the destination on save, do not accept traversal or
-  reparse paths during extraction, do not treat a backup as restoring a deleted Windows account SID
-  (the account and SID must still exist), and do not replace the live VFS directory with a mounted
-  disk image.
+  package folder and before ACL hardening. Restoration keeps a recorded dedicated account only when
+  the local `HuskSbx…` account still exists with the recorded SID and a usable secret; otherwise it
+  creates a dedicated account (reusing the recorded name when free), reuses the backed-up password
+  only when its DPAPI blob decrypts on this machine, and records the new SID. **Why — managers need
+  a portable single-file image for disaster recovery without exposing host paths or weakening
+  AppContainer live-directory enforcement; Windows does not let Husk recreate a deleted account's
+  SID and DPAPI LocalMachine blobs do not decrypt on another machine. **Trap — Do not write directly
+  to the destination on save, do not accept traversal or reparse paths during extraction, do not
+  adopt an existing account whose SID differs from the recorded SID, and do not replace the live VFS
+  directory with a mounted disk image.
 - **Decision — Live VFS remains an NTFS directory tree, not a mounted virtual-machine disk**
   (`src/sandbox.rs`, `src/backup.rs`). **Why — AppContainer package storage, Low-integrity labels,
   package SID ACLs, and `prepare_sandbox` all operate on real NTFS paths; attaching VHD/VHDX images

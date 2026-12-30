@@ -444,51 +444,27 @@ impl SecretsStore {
         let file = self.load()?;
         Ok(file.entries.get(profile_id).cloned())
     }
-
-    /// Validates that a backed-up DPAPI blob decrypts on this machine without storing it.
-    pub fn validate_password_blob(encoded: &str) -> Result<(), IdentityError> {
-        let blob = hex_decode(encoded)?;
-        let mut plain = dpapi_unprotect(&blob).map_err(|error| {
-            IdentityError::identity(format!(
-                "backup dedicated-user secret cannot be decrypted on this machine: {}",
-                error.message
-            ))
-        })?;
-        wipe_bytes(&mut plain);
-        Ok(())
-    }
-
-    /// Validates and stores a backed-up DPAPI blob after the restore is committed.
-    pub fn restore_password_blob(
-        &self,
-        profile_id: &str,
-        encoded: &str,
-    ) -> Result<(), IdentityError> {
-        Self::validate_password_blob(encoded)?;
-        let mut file = self.load()?;
-        file.entries
-            .insert(profile_id.to_string(), encoded.to_string());
-        self.save(&file)
-    }
 }
 
-/// Verifies that a backed-up dedicated account still exists with the recorded SID.
-pub fn verify_dedicated_account(profile: &Profile) -> Result<(), IdentityError> {
-    let name = profile.dedicated_user_name.as_deref().ok_or_else(|| {
-        IdentityError::identity(
-            "backup dedicated user name is missing; identity cannot be restored",
-        )
-    })?;
-    let expected_sid = profile.dedicated_user_sid.as_deref().ok_or_else(|| {
-        IdentityError::identity("backup dedicated user SID is missing; identity cannot be restored")
-    })?;
-    let actual_sid = lookup_account_sid(name).map_err(|error| {
+/// Decrypts a backed-up DPAPI LocalMachine secret blob to its plaintext password.
+fn decrypt_password_blob(encoded: &str) -> Result<String, IdentityError> {
+    let blob = hex_decode(encoded)?;
+    let plain = dpapi_unprotect(&blob).map_err(|error| {
         IdentityError::identity(format!(
-            "backup dedicated Windows account {name} is missing; identity cannot be restored ({})",
+            "backup dedicated-user secret cannot be decrypted on this machine: {}",
             error.message
         ))
     })?;
-    validate_dedicated_sid(expected_sid, &actual_sid)
+    match String::from_utf8(plain) {
+        Ok(password) => Ok(password),
+        Err(error) => {
+            let mut bytes = error.into_bytes();
+            wipe_bytes(&mut bytes);
+            Err(IdentityError::internal(
+                "backup dedicated-user secret is not UTF-8",
+            ))
+        }
+    }
 }
 
 // ---------- Win32 dedicated user and identity resolution ----------
@@ -857,6 +833,60 @@ fn delete_local_user(name: &str) {
     let _ = unhide_dedicated_user(name);
 }
 
+fn create_dedicated_user_account(
+    store: &Store,
+    profile_id: &str,
+    name: &str,
+    password: &str,
+) -> Result<DedicatedUser, IdentityError> {
+    if !is_valid_dedicated_user_name(name) {
+        return Err(IdentityError::invalid(
+            "generated dedicated user name is invalid",
+        ));
+    }
+    add_local_user(name, password)?;
+    let sid = match lookup_account_sid(name) {
+        Ok(sid) => sid,
+        Err(error) => {
+            delete_local_user(name);
+            return Err(error);
+        }
+    };
+    // Confirm the new account is not an administrator before persisting its secret.
+    let token = match logon_user(name, password) {
+        Ok(token) => token,
+        Err(error) => {
+            delete_local_user(name);
+            return Err(error);
+        }
+    };
+    let is_admin = match token_is_administrator(token.raw()) {
+        Ok(is_admin) => is_admin,
+        Err(error) => {
+            drop(token);
+            delete_local_user(name);
+            return Err(error);
+        }
+    };
+    drop(token);
+    if let Err(error) = ensure_not_administrator(is_admin) {
+        delete_local_user(name);
+        return Err(error);
+    }
+    if let Err(error) = hide_dedicated_user(name) {
+        delete_local_user(name);
+        return Err(error);
+    }
+    if let Err(error) = SecretsStore::new(store).store_password(profile_id, password) {
+        delete_local_user(name);
+        return Err(error);
+    }
+    Ok(DedicatedUser {
+        name: name.to_string(),
+        sid,
+    })
+}
+
 /// Creates the dedicated non-administrator Windows user for a sandbox and persists its
 /// DPAPI-protected password in `secrets.bin`. Already provisioned profiles are returned as-is.
 pub fn provision_dedicated_user(
@@ -871,67 +901,92 @@ pub fn provision_dedicated_user(
         return Ok(DedicatedUser { name, sid });
     }
     let name = new_dedicated_user_name()?;
-    if !is_valid_dedicated_user_name(&name) {
-        return Err(IdentityError::internal(
-            "generated dedicated user name is invalid",
-        ));
-    }
     let mut password_bytes = [0u8; DEDICATED_PASSWORD_BYTES];
     random_bytes(&mut password_bytes)?;
     let mut password = hex_encode(&password_bytes);
+    wipe_bytes(&mut password_bytes);
+    let created = create_dedicated_user_account(store, &profile.id, &name, &password);
+    wipe_string(&mut password);
+    let created = created?;
+    profile.dedicated_user_name = Some(created.name.clone());
+    profile.dedicated_user_sid = Some(created.sid.clone());
+    Ok(created)
+}
 
-    if let Err(error) = add_local_user(&name, &password) {
-        wipe_string(&mut password);
-        return Err(error);
+/// Chooses the recorded dedicated user name when it is a valid Husk name that is still free,
+/// otherwise a fresh random name.
+fn restored_dedicated_user_name(
+    recorded: Option<&str>,
+    is_taken: impl Fn(&str) -> bool,
+) -> Result<String, IdentityError> {
+    if let Some(name) = recorded
+        && is_valid_dedicated_user_name(name)
+        && !is_taken(name)
+    {
+        return Ok(name.to_string());
     }
-    let sid = match lookup_account_sid(&name) {
-        Ok(sid) => sid,
-        Err(error) => {
-            delete_local_user(&name);
+    new_dedicated_user_name()
+}
+
+/// Prepares the dedicated Windows account for a profile restored from a backup.
+///
+/// Keeps the recorded account when it still exists with the recorded SID and a usable secret.
+/// Otherwise creates a dedicated account, reusing the recorded name and the backed-up password
+/// when available; a secret blob from another machine gets a fresh password. Returns `true`
+/// when the account was recreated and the profile identity changed.
+pub fn restore_dedicated_user(
+    store: &Store,
+    profile: &mut Profile,
+    backup_secret: Option<&str>,
+) -> Result<bool, IdentityError> {
+    let secrets = SecretsStore::new(store);
+    let mut backup_password = backup_secret.and_then(|encoded| decrypt_password_blob(encoded).ok());
+    let existing_name = match (
+        profile.dedicated_user_name.as_deref(),
+        profile.dedicated_user_sid.as_deref(),
+    ) {
+        (Some(name), Some(sid))
+            if is_valid_dedicated_user_name(name)
+                && lookup_account_sid(name).is_ok_and(|actual| actual == sid) =>
+        {
+            Some(name.to_string())
+        }
+        _ => None,
+    };
+    if let Some(name) = existing_name {
+        let has_local_secret = secrets.password_blob(&profile.id).ok().flatten().is_some();
+        if backup_password.is_none() && !has_local_secret {
+            return Err(IdentityError::identity(
+                "backup has no dedicated-user secret and the account password is unavailable",
+            ));
+        }
+        hide_dedicated_user(&name)?;
+        if let Some(mut password) = backup_password.take() {
+            let stored = secrets.store_password(&profile.id, &password);
             wipe_string(&mut password);
-            return Err(error);
+            stored?;
+        }
+        return Ok(false);
+    }
+    let name = restored_dedicated_user_name(profile.dedicated_user_name.as_deref(), |candidate| {
+        lookup_account_sid(candidate).is_ok()
+    })?;
+    let mut password = match backup_password.take() {
+        Some(password) => password,
+        None => {
+            let mut bytes = [0u8; DEDICATED_PASSWORD_BYTES];
+            random_bytes(&mut bytes)?;
+            let password = hex_encode(&bytes);
+            wipe_bytes(&mut bytes);
+            password
         }
     };
-    // Confirm the new account is not an administrator before persisting its secret.
-    match logon_user(&name, &password) {
-        Ok(token) => {
-            let is_admin = match token_is_administrator(token.raw()) {
-                Ok(is_admin) => is_admin,
-                Err(error) => {
-                    drop(token);
-                    delete_local_user(&name);
-                    wipe_string(&mut password);
-                    return Err(error);
-                }
-            };
-            drop(token);
-            if let Err(error) = ensure_not_administrator(is_admin) {
-                delete_local_user(&name);
-                wipe_string(&mut password);
-                return Err(error);
-            }
-        }
-        Err(error) => {
-            delete_local_user(&name);
-            wipe_string(&mut password);
-            return Err(error);
-        }
-    }
-    if let Err(error) = hide_dedicated_user(&name) {
-        delete_local_user(&name);
-        wipe_string(&mut password);
-        return Err(error);
-    }
-    let secrets = SecretsStore::new(store);
-    let stored = secrets.store_password(&profile.id, &password);
+    let created = create_dedicated_user_account(store, &profile.id, &name, &password);
     wipe_string(&mut password);
-    if let Err(error) = stored {
-        delete_local_user(&name);
-        return Err(error);
-    }
-    profile.dedicated_user_name = Some(name.clone());
-    profile.dedicated_user_sid = Some(sid.clone());
-    Ok(DedicatedUser { name, sid })
+    let created = created?;
+    profile.dedicated_user_name = Some(created.name);
+    profile.dedicated_user_sid = Some(created.sid);
+    Ok(true)
 }
 
 /// Removes the dedicated user's Windows profile directory when possible.
@@ -1315,5 +1370,18 @@ mod tests {
         assert_eq!(hex_encode(&[0x0a, 0xf0]), "0af0");
         assert!(hex_decode("0").is_err());
         assert!(hex_decode("zz").is_err());
+    }
+
+    #[test]
+    fn restored_dedicated_name_reuses_free_recorded_name_only() {
+        assert_eq!(
+            restored_dedicated_user_name(Some("HuskSbx0aff007b"), |_| false).unwrap(),
+            "HuskSbx0aff007b"
+        );
+        let taken = restored_dedicated_user_name(Some("HuskSbx0aff007b"), |_| true).unwrap();
+        assert!(is_valid_dedicated_user_name(&taken));
+        assert_ne!(taken, "HuskSbx0aff007b");
+        let invalid = restored_dedicated_user_name(Some("Administrator"), |_| false).unwrap();
+        assert!(is_valid_dedicated_user_name(&invalid));
     }
 }

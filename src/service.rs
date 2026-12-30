@@ -2608,12 +2608,7 @@ impl ServiceCore {
         let mut profile = self.config.profiles[profile_index].clone();
         if profile.is_isolated() {
             let profile_guid = crate::sandbox::normalize_profile_guid(&profile);
-            let has_metadata =
-                match crate::sandbox::read_sandbox_metadata(&self.store, &profile_guid) {
-                    Ok(metadata) => metadata.is_some(),
-                    Err(_) => true,
-                };
-            if !has_metadata {
+            if needs_fresh_sandbox_guid(&self.store, &profile_guid) {
                 // A previous first provision may have failed before metadata was written,
                 // leaving an unusable AppContainer name. Assign fresh per-sandbox storage so the
                 // next launch can recover without requiring the user to re-add the profile.
@@ -4242,6 +4237,16 @@ pub fn cleanup_orphaned_sandboxes(store: &Store, config: &Config) -> Result<usiz
     Ok(removed)
 }
 
+/// Returns true when launch must allocate fresh sandbox storage because the recorded GUID has
+/// neither initialized metadata nor a staged restore waiting for its first launch.
+fn needs_fresh_sandbox_guid(store: &Store, profile_guid: &str) -> bool {
+    let has_metadata = match crate::sandbox::read_sandbox_metadata(store, profile_guid) {
+        Ok(metadata) => metadata.is_some(),
+        Err(_) => true,
+    };
+    !has_metadata && !crate::backup::pending_restore_path(store, profile_guid).is_file()
+}
+
 /// Generates a random version-4 GUID (no `uuid` crate, no COM dependency).
 pub fn new_guid() -> Result<String, ServiceError> {
     let guid = crate::random_guid().map_err(|status| {
@@ -5709,6 +5714,24 @@ mod tests {
     }
 
     #[test]
+    fn pending_restore_keeps_sandbox_guid_on_launch() {
+        let temp = TempDir::new("pending-guid");
+        let store = Store::new(&temp.0);
+        let profile = isolated_profile("restored", "guid-restored", IdentityMode::ExistingUser);
+
+        assert!(needs_fresh_sandbox_guid(&store, "guid-restored"));
+        let root = temp.0.join("package-restored");
+        write_profile_storage(&store, &profile, &root, "data");
+        assert!(!needs_fresh_sandbox_guid(&store, "guid-restored"));
+
+        fs::remove_dir_all(store.sandbox_dir("guid-restored")).unwrap();
+        let pending = crate::backup::pending_restore_path(&store, "guid-restored");
+        fs::create_dir_all(pending.parent().unwrap()).unwrap();
+        fs::write(&pending, b"staged").unwrap();
+        assert!(!needs_fresh_sandbox_guid(&store, "guid-restored"));
+    }
+
+    #[test]
     fn backup_and_restore_service_requires_grant_and_restages_vfs_image() {
         let temp = TempDir::new("backup-service");
         let store = Store::new(&temp.0);
@@ -5765,6 +5788,7 @@ mod tests {
         let restored = core.config.profiles[0].clone();
         assert_eq!(restored.id, "backup");
         assert!(crate::backup::pending_restore_path(&store, "guid-backup").is_file());
+        assert!(!needs_fresh_sandbox_guid(&store, "guid-backup"));
         let fresh_root = temp.0.join("fresh-package");
         fs::create_dir_all(&fresh_root).unwrap();
         crate::backup::apply_pending_restore(&store, &restored, &fresh_root).unwrap();

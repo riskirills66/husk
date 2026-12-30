@@ -281,8 +281,9 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   AppContainer live-directory enforcement; Windows does not let Husk recreate a deleted account's
   SID and DPAPI LocalMachine blobs do not decrypt on another machine. **Trap — Do not write directly
   to the destination on save, do not accept traversal or reparse paths during extraction, do not
-  adopt an existing account whose SID differs from the recorded SID, and do not replace the live VFS
-  directory with a mounted disk image.
+  adopt an existing account whose SID differs from the recorded SID, do not allocate a new sandbox
+  GUID while a pending restore exists (launch must keep it so `apply_pending_restore` finds the
+  staged image), and do not replace the live VFS directory with a mounted disk image.
 - **Decision — Live VFS remains an NTFS directory tree, not a mounted virtual-machine disk**
   (`src/sandbox.rs`, `src/backup.rs`). **Why — AppContainer package storage, Low-integrity labels,
   package SID ACLs, and `prepare_sandbox` all operate on real NTFS paths; attaching VHD/VHDX images

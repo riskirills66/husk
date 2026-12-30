@@ -185,7 +185,8 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
 - **Per-container web remote viewer:** open
   `http://127.0.0.1:8765/remote/<application-id>` (the unique display name also works, for example
   `/remote/saldo_monitor`; use `http://<lan-ip>:8765/remote/<application-id>` after setting
-  `api_bind`). Enter the sandbox administrator password; the page opens a WebSocket
+  `api_bind`). The launcher's **Copy VNC URL** toolbar button and right-click action copy the
+  selected profile's URL (`http://<api_bind>/remote/<profile-id>`) to the clipboard. Enter the sandbox administrator password; the page opens a WebSocket
   stream (`/api/applications/<id>/remote/ws?token=...`) carrying RFB-style binary framebuffer
   updates with lossless zlib-compressed RGB pixels (64x64 changed tiles, or a full frame initially
   or when most tiles change) and sends mouse, keyboard, wheel, Unicode text, and clipboard text

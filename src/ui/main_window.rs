@@ -71,6 +71,7 @@ const IDC_RETRY: i32 = 124;
 const IDC_BACKUP: i32 = 125;
 const IDC_RESTORE: i32 = 126;
 const IDC_SETTINGS: i32 = 127;
+const IDC_COPY_URL: i32 = 128;
 
 const ACTIONS_COLUMN: i32 = 7;
 
@@ -282,6 +283,7 @@ fn create_main_controls(hwnd: HWND) {
     button(hwnd, "Launch", IDC_LAUNCH, 0, 0, 10, 10, false);
     button(hwnd, "Terminate", IDC_TERMINATE, 0, 0, 10, 10, false);
     button(hwnd, "Explorer++ VFS…", IDC_VFS, 0, 0, 10, 10, false);
+    button(hwnd, "Copy VNC URL", IDC_COPY_URL, 0, 0, 10, 10, false);
     button(hwnd, "Backup…", IDC_BACKUP, 0, 0, 10, 10, false);
     button(hwnd, "Restore…", IDC_RESTORE, 0, 0, 10, 10, false);
     button(hwnd, "Remove", IDC_REMOVE, 0, 0, 10, 10, false);
@@ -364,7 +366,7 @@ fn layout_main(hwnd: HWND) {
     let gap = s(8);
     let status_h = s(24);
     let toolbar_h = s(28);
-    let details_h = s(84);
+    let details_h = s(100);
     let disclaimer_h = s(34);
 
     let disclaimer = win::hwnd_from_id(hwnd, IDC_DISCLAIMER);
@@ -394,6 +396,7 @@ fn layout_main(hwnd: HWND) {
         (IDC_LAUNCH, s(72)),
         (IDC_TERMINATE, s(90)),
         (IDC_VFS, s(138)),
+        (IDC_COPY_URL, s(118)),
         (IDC_BACKUP, s(82)),
         (IDC_RESTORE, s(82)),
         (IDC_REMOVE, s(82)),
@@ -761,7 +764,7 @@ fn update_selection_details(hwnd: HWND, app: &AppState) {
             let state = instance_state_for(app, &profile.id);
             let identity = profile_identity_badge(profile).unwrap_or("Not isolated");
             format!(
-                "{}  ({})\nExecutable: {}\nIsolation: {}   Identity: {}   Network: {}   AppLock: {}\nPermitted paths: {}   Runtime DLLs: {}   Sandbox ID: {}\nState: {}",
+                "{}  ({})\nExecutable: {}\nIsolation: {}   Identity: {}   Network: {}   AppLock: {}\nPermitted paths: {}   Runtime DLLs: {}   Sandbox ID: {}\nState: {}\nRemote URL: {}",
                 profile.name,
                 profile.id,
                 profile.executable,
@@ -781,6 +784,7 @@ fn update_selection_details(hwnd: HWND, app: &AppState) {
                 },
                 profile.sandbox_guid.as_deref().unwrap_or("not allocated"),
                 state,
+                remote_url(&app.api_bind, &profile.id),
             )
         } else {
             "Select an application to view details.".to_string()
@@ -809,6 +813,7 @@ fn update_selection_details(hwnd: HWND, app: &AppState) {
         (IDC_LAUNCH, connected && selected.is_some()),
         (IDC_TERMINATE, connected && selected.is_some() && active),
         (IDC_VFS, connected && selected.is_some() && isolated),
+        (IDC_COPY_URL, connected && selected.is_some() && isolated),
         (
             IDC_BACKUP,
             connected && selected.is_some() && isolated && !active,
@@ -901,6 +906,86 @@ struct ContextMenuEntry {
     separator_before: bool,
 }
 
+fn remote_url(api_bind: &str, profile_id: &str) -> String {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+    let segment = remote_url_segment(profile_id);
+    let Ok(addr) = api_bind.parse::<SocketAddr>() else {
+        return format!("http://{}/remote/{segment}", api_bind.trim_end_matches('/'));
+    };
+    let mut ip = addr.ip();
+    if ip.is_unspecified() {
+        ip = UdpSocket::bind("0.0.0.0:0")
+            .and_then(|socket| {
+                socket.connect("192.0.2.1:80")?;
+                Ok(socket.local_addr()?.ip())
+            })
+            .ok()
+            .filter(|ip| matches!(ip, IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified()))
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+    format!(
+        "http://{}/remote/{segment}",
+        SocketAddr::new(ip, addr.port())
+    )
+}
+
+fn remote_url_segment(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn copy_text_to_clipboard(owner: HWND, text: &str) -> bool {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * std::mem::size_of::<u16>();
+    // SAFETY: the buffer is copied into an owned global allocation before being handed to the
+    // clipboard, and the clipboard is opened and closed in this thread.
+    unsafe {
+        if OpenClipboard(owner) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if handle.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let ptr = GlobalLock(handle) as *mut u16;
+        if ptr.is_null() {
+            GlobalFree(handle);
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        GlobalUnlock(handle);
+        let owned = !SetClipboardData(CF_UNICODETEXT, handle as _).is_null();
+        CloseClipboard();
+        if owned {
+            true
+        } else {
+            GlobalFree(handle);
+            false
+        }
+    }
+}
+
 fn application_context_menu_entries(
     connected: bool,
     isolated: bool,
@@ -953,6 +1038,12 @@ fn application_context_menu_entries(
             id: IDC_VFS,
             enabled: connected && isolated,
             separator_before: true,
+        },
+        ContextMenuEntry {
+            label: "Copy VNC &URL",
+            id: IDC_COPY_URL,
+            enabled: connected && isolated,
+            separator_before: false,
         },
         ContextMenuEntry {
             label: "Change &identity mode...",
@@ -1302,6 +1393,37 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
                 Err(message) => {
                     message_box(hwnd, &message, "Husk", MB_OK | MB_ICONERROR);
                 }
+            }
+        }
+        IDC_COPY_URL => {
+            let Some(profile) = selected_profile(hwnd, app) else {
+                message_box(hwnd, "Select an application first.", "Husk", MB_OK);
+                return;
+            };
+            if !profile.is_isolated() {
+                message_box(
+                    hwnd,
+                    "Remote display applies only to isolated profiles.",
+                    "Husk",
+                    MB_OK,
+                );
+                return;
+            }
+            let url = remote_url(&app.api_bind, &profile.id);
+            if copy_text_to_clipboard(hwnd, &url) {
+                message_box(
+                    hwnd,
+                    &format!("VNC URL copied to clipboard:\n\n{url}"),
+                    "Husk",
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            } else {
+                message_box(
+                    hwnd,
+                    &format!("Could not copy the URL. Copy it manually:\n\n{url}"),
+                    "Husk",
+                    MB_OK | MB_ICONERROR,
+                );
             }
         }
         IDC_BACKUP => {
@@ -3297,6 +3419,21 @@ mod tests {
     }
 
     #[test]
+    fn remote_url_uses_configured_bind_and_escapes_profile_id() {
+        assert_eq!(
+            remote_url("127.0.0.1:8765", "aaa62c51-83d4-40b8-8022-e3ad7ed23f13"),
+            "http://127.0.0.1:8765/remote/aaa62c51-83d4-40b8-8022-e3ad7ed23f13"
+        );
+        assert_eq!(
+            remote_url("192.168.1.50:9000", "a/b"),
+            "http://192.168.1.50:9000/remote/a%2Fb"
+        );
+        let unspecified = remote_url("0.0.0.0:8765", "profile");
+        assert!(unspecified.starts_with("http://"));
+        assert!(unspecified.ends_with(":8765/remote/profile"));
+    }
+
+    #[test]
     fn application_context_menu_enables_actions_by_state() {
         let enabled = |entries: &[ContextMenuEntry], id: i32| {
             entries
@@ -3313,6 +3450,7 @@ mod tests {
         assert!(!enabled(&idle, IDC_SWITCH));
         assert!(!enabled(&idle, IDC_LOCK));
         assert!(enabled(&idle, IDC_VFS));
+        assert!(enabled(&idle, IDC_COPY_URL));
         assert!(enabled(&idle, IDC_BACKUP));
         assert!(enabled(&idle, IDC_RESTORE));
         assert!(enabled(&idle, IDC_CHANGE_IDENTITY));

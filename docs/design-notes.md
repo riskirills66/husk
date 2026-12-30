@@ -24,27 +24,38 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 ## Decisions
 
-- **Decision — Filesystem virtualization uses Windows AppContainer plus per-sandbox storage and
-  read-only ACL grants, not USVFS or API hooks** (`src/sandbox.rs`, `src/launcher.rs`). `huskd`
-  seeds a writable copy of the executable's directory into the package's `app` directory and
-  launches that copy, so relative install-directory reads and writes (for example `.con` config
-  files) happen inside the sandbox and appear in the virtual filesystem; the host install
-  directory stays read-only. **Why — AppContainer file isolation is enforced by Windows with no
-  driver signing, no third-party license, and no hook-bypass surface; apps that save config next
-  to their executable otherwise fail with access denied, while USVFS is GPL-3.0 and hook-based
-  and would place the boundary in user-mode code the sandbox can bypass. **Trap — Do not replace
-  AppContainer with a user-mode hook, file-system filter, or USVFS to make an app work; do not give
-  the sandbox write access to the host install directory, and keep syncing host files into `app`
-  one-way (host files newer than sandbox copies are copied, sandbox files newer than host stay).
+- **Decision — Filesystem virtualization uses Windows AppContainer plus per-sandbox storage,
+  read-only ACL grants, and a narrow Win32 path remap in the injected shim, not a driver or
+  USVFS** (`src/sandbox.rs`, `src/launcher.rs`, `crates/husk-registry/src/lib.rs`). `huskd`
+  stages only the executable into the package's `app` directory and never copies the parent
+  directory. The injected shim maps the virtual executable directory (for example
+  `E:\Rizki\...`) to the sandbox `app` directory for file open/attributes/enumeration,
+  directory/file operations, module loading, executable path, current directory, and child
+  launches, so the app sees the original path while writes stay in the sandbox VFS and the host
+  directory stays untouched. Listing the executable's own folder in `permitted_paths` mounts
+  that host folder read-only through the VFS: overlay files win, otherwise reads and merged
+  directory listings fall through to the host, and writes/copy-up still go to the VFS.
+  AppContainer still enforces host isolation; the shim is a compatibility layer, not the
+  security boundary. **Why — AppContainer file isolation is enforced by Windows with no driver
+  signing or third-party license; staging the whole parent directory would copy an entire
+  workspace when an executable lives beside unrelated projects, while copying only the exe
+  would make absolute/relative install-directory paths fail unless remapped; USVFS is GPL-3.0
+  and hook-based. **Trap — Do not replace AppContainer with a user-mode hook or USVFS to make
+  an app work, do not give the sandbox write access to the host install directory, do not copy
+  the executable's parent directory even when it is permitted, and treat direct NT syscalls or
+  unhooked APIs as fail-closed on host writes, not as covered by the shim.
 
-- **Decision — Isolated processes start in the writable sandbox copy of the executable's directory**
-  (`src/launcher.rs`). **Why — Windows desktop launches (Explorer) run an app from its install
-  directory, and launchers commonly resolve sibling binaries/config by relative name or
-  `ShellExecute`; using the sandbox `home` or the read-only host install directory as cwd breaks
-  relative siblings or makes relative writes fail closed. **Trap — Do not set cwd to the sandbox
-  home or run the host executable directly; environment variables (`USERPROFILE`, `APPDATA`,
-  `LOCALAPPDATA`, `TEMP`, `TMP`) remain redirected to sandbox storage, and the `app` copy must
-  keep the same package/identity ACLs as the rest of the package root.
+- **Decision — Isolated processes start in the writable sandbox `app` directory with virtual
+  executable paths** (`src/launcher.rs`, `crates/husk-registry/src/lib.rs`). **Why — Windows
+  desktop launches (Explorer) run an app from its install directory, and launchers commonly
+  resolve sibling binaries/config by relative name or `ShellExecute`; using the sandbox `home`
+  or the read-only host install directory as cwd breaks relative siblings or makes relative
+  writes fail closed. Keeping the actual cwd in the writable `app` directory preserves relative
+  writes while the shim reports the original virtual path through module and current-directory
+  queries. **Trap — Do not set cwd to the host install directory or run the host executable
+  directly; environment variables (`USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP`)
+  remain redirected to sandbox storage, and the `app` copy must keep the same package/identity
+  ACLs as the rest of the package root.
 
 - **Decision — Protected runtime DLLs are copied into per-sandbox storage and redirected by the
   injected shim, never by changing Windows ACLs** (`src/sandbox.rs`, `src/launcher.rs`,

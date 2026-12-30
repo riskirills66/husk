@@ -977,12 +977,10 @@ pub fn launch_isolated(
     .map_err(|error| LaunchError::new(error.code, error.message))?;
     crate::debug_log("launch_isolated: sandbox prepared");
     let package_sid = storage.appcontainer.package_sid.clone();
-    let staged_executable = crate::sandbox::stage_application_directory(
-        &storage.paths.package_root,
-        &profile.executable,
-    )
-    .map_err(|error| LaunchError::new(error.code, error.message))?;
-    crate::debug_log("launch_isolated: application directory staged");
+    let staged_executable =
+        crate::sandbox::stage_application(&storage.paths.package_root, &profile.executable)
+            .map_err(|error| LaunchError::new(error.code, error.message))?;
+    crate::debug_log("launch_isolated: application staged");
     let restored =
         crate::backup::apply_pending_restore(store, profile, &storage.paths.package_root)
             .map_err(|error| LaunchError::new(error.code, error.message))?
@@ -1034,6 +1032,21 @@ pub fn launch_isolated(
         "HUSK_REGISTRY_PIPE".to_string(),
         crate::sandbox::registry_broker_pipe_name(&crate::sandbox::normalize_profile_guid(profile)),
     ));
+    if let Some(source_root) = Path::new(&profile.executable).parent() {
+        effective_plan.environment_overrides.push((
+            "HUSK_VFS_SOURCE_ROOT".to_string(),
+            source_root.to_string_lossy().into_owned(),
+        ));
+    }
+    effective_plan.environment_overrides.push((
+        "HUSK_VFS_TARGET_ROOT".to_string(),
+        storage.paths.app_dir.to_string_lossy().into_owned(),
+    ));
+    if crate::sandbox::app_root_is_permitted(&profile.executable, &profile.permitted_paths) {
+        effective_plan
+            .environment_overrides
+            .push(("HUSK_VFS_READ_THROUGH".to_string(), "1".to_string()));
+    }
     if let Some(map_file) = runtime_staging.map_file {
         let map = match std::fs::read_to_string(&map_file) {
             Ok(map) => map,

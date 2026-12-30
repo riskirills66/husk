@@ -10,6 +10,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     DeleteObject, DrawFocusRect, DrawTextW, EndPaint, FillRect, GetStockObject, InvalidateRect,
     NULL_PEN, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_EDITCONTROL, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_OVERWRITEPROMPT,
@@ -31,6 +32,9 @@ use windows_sys::Win32::UI::Controls::{
     ODT_BUTTON,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MENU};
+use windows_sys::Win32::UI::Shell::{
+    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX,
     BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_OWNERDRAW, BS_PUSHBUTTON, BringWindowToTop,
@@ -113,6 +117,8 @@ const PF_ERROR: i32 = 39;
 const PF_ENDPOINTS: i32 = 40;
 const PF_RUNTIME_DLLS: i32 = 41;
 const PF_DETECT_DLLS: i32 = 42;
+const PF_PERMITTED_ADD_FILE: i32 = 43;
+const PF_PERMITTED_ADD_FOLDER: i32 = 44;
 
 const DESTRUCTIVE_CHECK: i32 = 50;
 
@@ -2638,6 +2644,47 @@ fn pick_file(parent: HWND, title: &str, filter: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..end]))
 }
 
+fn pick_folder(parent: HWND, title: &str) -> Option<String> {
+    let title_wide = crate::wide(title);
+    // SAFETY: BROWSEINFOW is a plain C struct zero-initialized with a live title buffer.
+    let mut browse: BROWSEINFOW = unsafe { std::mem::zeroed() };
+    browse.hwndOwner = parent;
+    browse.lpszTitle = title_wide.as_ptr();
+    browse.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    // SAFETY: browse is valid for the call and returns an owned PIDL.
+    let pidl = unsafe { SHBrowseForFolderW(&browse) };
+    if pidl.is_null() {
+        return None;
+    }
+    let mut buffer = vec![0u16; 32768];
+    // SAFETY: pidl is a valid PIDL and buffer is writable for its full length.
+    let ok = unsafe { SHGetPathFromIDListW(pidl, buffer.as_mut_ptr()) };
+    // SAFETY: pidl was allocated by the shell dialog.
+    unsafe { CoTaskMemFree(pidl as *const core::ffi::c_void) };
+    if ok == 0 {
+        return None;
+    }
+    let end = buffer.iter().position(|unit| *unit == 0).unwrap_or(0);
+    Some(String::from_utf16_lossy(&buffer[..end]))
+}
+
+fn append_permitted_path(hwnd: HWND, path: &str) {
+    let current = win::get_text(win::hwnd_from_id(hwnd, PF_PERMITTED));
+    let trimmed = current.trim();
+    if trimmed
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case(path))
+    {
+        return;
+    }
+    let updated = if trimmed.is_empty() {
+        path.to_string()
+    } else {
+        format!("{trimmed}\r\n{path}")
+    };
+    win::set_text(win::hwnd_from_id(hwnd, PF_PERMITTED), &updated);
+}
+
 fn sanitize_filename(value: &str) -> String {
     let cleaned: String = value
         .chars()
@@ -3148,10 +3195,10 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
 
     label(
         hwnd,
-        "Permitted files/directories (one per line, read-only)",
+        "Permitted files/directories (mounted read-only, one per line)",
         s(16),
         s(230),
-        s(500),
+        s(596),
         s(18),
     );
     edit(
@@ -3159,10 +3206,30 @@ fn run_profile_dialog(parent: HWND, app: &mut AppState, mut form: ProfileForm) -
         PF_PERMITTED,
         s(16),
         s(248),
-        s(732),
+        s(596),
         s(40),
         false,
         true,
+    );
+    button(
+        hwnd,
+        "Add file…",
+        PF_PERMITTED_ADD_FILE,
+        s(624),
+        s(248),
+        s(124),
+        s(19),
+        false,
+    );
+    button(
+        hwnd,
+        "Add folder…",
+        PF_PERMITTED_ADD_FOLDER,
+        s(624),
+        s(269),
+        s(124),
+        s(19),
+        false,
     );
 
     label(
@@ -3382,6 +3449,20 @@ unsafe extern "system" fn profile_wndproc(
                                 );
                             }
                         }
+                        profile_sync_controls(hwnd, &mut state.form);
+                    }
+                }
+                PF_PERMITTED_ADD_FILE => {
+                    if let Some(path) =
+                        pick_file(hwnd, "Select permitted file", "All files (*.*)\0*.*\0\0")
+                    {
+                        append_permitted_path(hwnd, &path);
+                        profile_sync_controls(hwnd, &mut state.form);
+                    }
+                }
+                PF_PERMITTED_ADD_FOLDER => {
+                    if let Some(path) = pick_folder(hwnd, "Select permitted folder") {
+                        append_permitted_path(hwnd, &path);
                         profile_sync_controls(hwnd, &mut state.form);
                     }
                 }

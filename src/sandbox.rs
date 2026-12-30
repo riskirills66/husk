@@ -1615,86 +1615,58 @@ pub fn validate_runtime_dlls(paths: &[String]) -> Result<(), SandboxError> {
     Ok(())
 }
 
-fn copy_application_entries(source: &Path, destination: &Path) -> Result<(), SandboxError> {
-    use std::os::windows::fs::MetadataExt;
-    let entries = fs::read_dir(source).map_err(|error| {
-        SandboxError::invalid(format!(
-            "cannot list application directory {}: {error}",
-            source.display()
-        ))
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|error| {
-            SandboxError::invalid(format!(
-                "cannot read application directory {}: {error}",
-                source.display()
-            ))
-        })?;
-        let source_path = entry.path();
-        let metadata = fs::symlink_metadata(&source_path).map_err(|error| {
-            SandboxError::invalid(format!(
-                "cannot inspect application file {}: {error}",
+fn copy_application_file(
+    source_path: &Path,
+    destination_path: &Path,
+    metadata: &fs::Metadata,
+) -> Result<(), SandboxError> {
+    let should_copy = match fs::metadata(destination_path) {
+        Ok(existing) if existing.is_file() => match (metadata.modified(), existing.modified()) {
+            (Ok(source_time), Ok(destination_time)) => source_time > destination_time,
+            _ => true,
+        },
+        Ok(_) => {
+            return Err(SandboxError::internal(format!(
+                "application staging path is not a file: {}",
+                destination_path.display()
+            )));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => true,
+    };
+    if should_copy {
+        fs::copy(source_path, destination_path).map_err(|error| {
+            SandboxError::internal(format!(
+                "cannot copy application file {} into sandbox storage: {error}",
                 source_path.display()
             ))
         })?;
-        if metadata.file_type().is_symlink()
-            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        {
-            continue;
-        }
-        let destination_path = destination.join(entry.file_name());
-        if metadata.is_dir() {
-            let blocked_by_file = destination_path.exists() && !destination_path.is_dir();
-            if is_reparse_path(&destination_path) || blocked_by_file {
-                return Err(SandboxError::internal(format!(
-                    "application staging path is not a directory: {}",
-                    destination_path.display()
-                )));
-            }
-            fs::create_dir_all(&destination_path).map_err(|error| {
-                SandboxError::internal(format!(
-                    "cannot create application staging directory {}: {error}",
-                    destination_path.display()
-                ))
-            })?;
-            copy_application_entries(&source_path, &destination_path)?;
-        } else if metadata.is_file() {
-            let should_copy = match fs::metadata(&destination_path) {
-                Ok(existing) if existing.is_file() => {
-                    match (metadata.modified(), existing.modified()) {
-                        (Ok(source_time), Ok(destination_time)) => source_time > destination_time,
-                        _ => true,
-                    }
-                }
-                Ok(_) => {
-                    return Err(SandboxError::internal(format!(
-                        "application staging path is not a file: {}",
-                        destination_path.display()
-                    )));
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-                Err(_) => true,
-            };
-            if should_copy {
-                fs::copy(&source_path, &destination_path).map_err(|error| {
-                    SandboxError::internal(format!(
-                        "cannot copy application file {} into sandbox storage: {error}",
-                        source_path.display()
-                    ))
-                })?;
-            }
-        }
     }
     Ok(())
 }
 
-/// Copies the executable's directory into the sandbox `app` directory and returns the staged
-/// executable path. Existing sandbox files are preserved unless the host source is newer, so
-/// files written by the application survive restarts while host updates still propagate.
-pub fn stage_application_directory(
-    package_root: &Path,
-    executable: &str,
-) -> Result<String, SandboxError> {
+/// True when the executable's own directory is listed in `permitted_paths`, which mounts that
+/// directory read-only in the virtual filesystem while writes still land in the sandbox overlay.
+pub fn app_root_is_permitted(executable: &str, permitted_paths: &[String]) -> bool {
+    let Some(source_dir) = Path::new(executable).parent() else {
+        return false;
+    };
+    let source_canonical = normalize_compare_path(&canonical_path_string(source_dir));
+    permitted_paths.iter().any(|permitted| {
+        let trimmed = permitted.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let permitted_path = Path::new(trimmed);
+        permitted_path.is_absolute()
+            && normalize_compare_path(&canonical_path_string(permitted_path)) == source_canonical
+    })
+}
+
+/// Copies the executable into the sandbox `app` directory and returns the staged executable path.
+/// Existing sandbox files are preserved unless the host source is newer, so files written by the
+/// application survive restarts while host updates still propagate.
+pub fn stage_application(package_root: &Path, executable: &str) -> Result<String, SandboxError> {
     let executable_path = Path::new(executable);
     if !executable_path.is_absolute() {
         return Err(SandboxError::invalid("executable path must be absolute"));
@@ -1732,7 +1704,18 @@ pub fn stage_application_directory(
             app_dir.display()
         ))
     })?;
-    copy_application_entries(source_dir, &app_dir)?;
+    if is_reparse_path(executable_path) {
+        return Err(SandboxError::policy(
+            "executable must not be a reparse point",
+        ));
+    }
+    let metadata = fs::symlink_metadata(executable_path).map_err(|error| {
+        SandboxError::invalid(format!(
+            "cannot inspect application file {}: {error}",
+            executable_path.display()
+        ))
+    })?;
+    copy_application_file(executable_path, &app_dir.join(file_name), &metadata)?;
     let staged = app_dir.join(file_name);
     if !staged.is_file() {
         return Err(SandboxError::internal(format!(
@@ -3193,72 +3176,36 @@ mod tests {
     }
 
     #[test]
-    fn application_staging_copies_directory_and_preserves_sandbox_changes() {
-        let temp = TempDir::new("application-stage");
-        let source = temp.0.join("source");
+    fn application_staging_copies_only_the_executable() {
+        let temp = TempDir::new("application-exe-only");
+        let root = temp.0.join("root");
+        let source = root.join("source");
         let package_root = temp.0.join("package");
         fs::create_dir_all(source.join("sub")).unwrap();
         fs::write(source.join("App.exe"), b"exe").unwrap();
         fs::write(source.join("config.con"), b"host").unwrap();
         fs::write(source.join("sub").join("lib.bin"), b"lib").unwrap();
         let executable = source.join("App.exe");
-        let staged =
-            stage_application_directory(&package_root, &executable.to_string_lossy()).unwrap();
+        let staged = stage_application(&package_root, &executable.to_string_lossy()).unwrap();
         assert_eq!(Path::new(&staged), package_root.join("app").join("App.exe"));
         assert_eq!(fs::read(&staged).unwrap(), b"exe");
-        assert_eq!(
-            fs::read(package_root.join("app").join("config.con")).unwrap(),
-            b"host"
-        );
-        assert_eq!(
-            fs::read(package_root.join("app").join("sub").join("lib.bin")).unwrap(),
-            b"lib"
-        );
-        // A config written inside the sandbox is newer than the host file and must survive.
-        fs::write(package_root.join("app").join("config.con"), b"sandbox").unwrap();
-        stage_application_directory(&package_root, &executable.to_string_lossy()).unwrap();
-        assert_eq!(
-            fs::read(package_root.join("app").join("config.con")).unwrap(),
-            b"sandbox"
-        );
-        // A new host file is still copied into the existing sandbox app directory.
-        fs::write(source.join("new.con"), b"new").unwrap();
-        stage_application_directory(&package_root, &executable.to_string_lossy()).unwrap();
-        assert_eq!(
-            fs::read(package_root.join("app").join("new.con")).unwrap(),
-            b"new"
-        );
-        let root_entries = vfs_list(&package_root, "").unwrap();
-        assert!(
-            root_entries
-                .iter()
-                .any(|entry| entry.name == "app" && entry.is_dir)
-        );
-        let app_entries = vfs_list(&package_root, "app").unwrap();
-        assert!(app_entries.iter().any(|entry| entry.name == "config.con"));
+        assert!(!package_root.join("app").join("config.con").exists());
+        assert!(!package_root.join("app").join("sub").exists());
     }
 
     #[test]
-    fn application_staging_skips_reparse_entries() {
-        let temp = TempDir::new("application-reparse");
+    fn application_root_permission_requires_the_exact_folder() {
+        let temp = TempDir::new("application-root-permit");
         let source = temp.0.join("source");
-        let package_root = temp.0.join("package");
         fs::create_dir_all(&source).unwrap();
-        fs::write(source.join("App.exe"), b"exe").unwrap();
-        let target = temp.0.join("outside");
-        fs::write(&target, b"secret").unwrap();
-        #[cfg(windows)]
-        {
-            let link = source.join("link.dll");
-            if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
-                stage_application_directory(
-                    &package_root,
-                    &source.join("App.exe").to_string_lossy(),
-                )
-                .unwrap();
-                assert!(!package_root.join("app").join("link.dll").exists());
-            }
-        }
+        let executable = source.join("App.exe");
+        fs::write(&executable, b"exe").unwrap();
+        let executable_text = executable.to_string_lossy().into_owned();
+        let source_text = source.to_string_lossy().into_owned();
+        let parent_text = temp.0.to_string_lossy().into_owned();
+        assert!(!app_root_is_permitted(&executable_text, &[]));
+        assert!(!app_root_is_permitted(&executable_text, &[parent_text]));
+        assert!(app_root_is_permitted(&executable_text, &[source_text]));
     }
 
     #[test]

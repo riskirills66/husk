@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_GEN_FAILURE, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE,
-    ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, SetLastError,
+    ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_NO_MORE_ITEMS,
+    ERROR_SUCCESS, SetLastError,
 };
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows_sys::Win32::Security::Credentials::{
@@ -26,10 +27,16 @@ use windows_sys::Win32::Security::Credentials::{
 };
 use windows_sys::Win32::Security::{GetTokenInformation, TokenIsAppContainer};
 use windows_sys::Win32::Storage::FileSystem::{
+    CopyFileExW, CopyFileW, CreateDirectoryW, DeleteFileW, FindClose, FindFirstFileExW,
+    FindFirstFileW, FindNextFileW, GetFinalPathNameByHandleW, MoveFileExW, MoveFileW,
+    RemoveDirectoryW, SetFileAttributesW, WIN32_FIND_DATAW,
+};
+use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileAttributesExW, GetFileAttributesW, OPEN_EXISTING, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree};
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+use windows_sys::Win32::System::Environment::{GetCurrentDirectoryW, SetCurrentDirectoryW};
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GetProcAddress, LoadLibraryExW,
@@ -59,7 +66,7 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_PIPE_BUSY: u32 = 231;
 
-static TRAMPOLINES: [AtomicPtr<c_void>; 23] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 23];
+static TRAMPOLINES: [AtomicPtr<c_void>; 39] = [const { AtomicPtr::new(std::ptr::null_mut()) }; 39];
 static HOOKS: OnceLock<Mutex<Vec<RawDetour>>> = OnceLock::new();
 static TOKENS: LazyLock<Mutex<HashMap<usize, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
@@ -93,6 +100,22 @@ const TRAMP_FILE_ATTRIBUTES_EX: usize = 19;
 const TRAMP_TOKEN_INFO: usize = 20;
 const TRAMP_CREATE_PROCESS: usize = 21;
 const TRAMP_CREATE_PROCESS_AS_USER: usize = 22;
+const TRAMP_CREATE_DIRECTORY: usize = 23;
+const TRAMP_REMOVE_DIRECTORY: usize = 24;
+const TRAMP_DELETE_FILE: usize = 25;
+const TRAMP_MOVE_FILE: usize = 26;
+const TRAMP_MOVE_FILE_EX: usize = 27;
+const TRAMP_COPY_FILE: usize = 28;
+const TRAMP_COPY_FILE_EX: usize = 29;
+const TRAMP_SET_FILE_ATTRIBUTES: usize = 30;
+const TRAMP_FIND_FIRST_FILE: usize = 31;
+const TRAMP_FIND_FIRST_FILE_EX: usize = 32;
+const TRAMP_GET_CURRENT_DIRECTORY: usize = 33;
+const TRAMP_SET_CURRENT_DIRECTORY: usize = 34;
+const TRAMP_GET_MODULE_FILE_NAME: usize = 35;
+const TRAMP_GET_FINAL_PATH_NAME: usize = 36;
+const TRAMP_FIND_NEXT_FILE: usize = 37;
+const TRAMP_FIND_CLOSE: usize = 38;
 thread_local! {
     static CHILD_PROCESS_HOOK_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
@@ -123,6 +146,32 @@ type CreateFileWFn =
 type GetFileAttributesWFn = unsafe extern "system" fn(PCWSTR) -> u32;
 type GetFileAttributesExWFn =
     unsafe extern "system" fn(PCWSTR, i32, *mut c_void) -> windows_sys::core::BOOL;
+type CreateDirectoryWFn =
+    unsafe extern "system" fn(PCWSTR, *const c_void) -> windows_sys::core::BOOL;
+type OnePathBoolFn = unsafe extern "system" fn(PCWSTR) -> windows_sys::core::BOOL;
+type MoveFileWFn = unsafe extern "system" fn(PCWSTR, PCWSTR) -> windows_sys::core::BOOL;
+type MoveFileExWFn = unsafe extern "system" fn(PCWSTR, PCWSTR, u32) -> windows_sys::core::BOOL;
+type CopyFileWFn =
+    unsafe extern "system" fn(PCWSTR, PCWSTR, windows_sys::core::BOOL) -> windows_sys::core::BOOL;
+type CopyFileExWFn = unsafe extern "system" fn(
+    PCWSTR,
+    PCWSTR,
+    *const c_void,
+    *const c_void,
+    *mut windows_sys::core::BOOL,
+    u32,
+) -> windows_sys::core::BOOL;
+type SetFileAttributesWFn = unsafe extern "system" fn(PCWSTR, u32) -> windows_sys::core::BOOL;
+type FindFirstFileWFn = unsafe extern "system" fn(PCWSTR, *mut WIN32_FIND_DATAW) -> HANDLE;
+type FindFirstFileExWFn =
+    unsafe extern "system" fn(PCWSTR, i32, *mut c_void, i32, *const c_void, u32) -> HANDLE;
+type GetCurrentDirectoryWFn = unsafe extern "system" fn(u32, PWSTR) -> u32;
+type SetCurrentDirectoryWFn = unsafe extern "system" fn(PCWSTR) -> windows_sys::core::BOOL;
+type GetModuleFileNameWFn = unsafe extern "system" fn(HMODULE, PWSTR, u32) -> u32;
+type GetFinalPathNameByHandleWFn = unsafe extern "system" fn(HANDLE, PWSTR, u32, u32) -> u32;
+type FindNextFileWFn =
+    unsafe extern "system" fn(HANDLE, *mut WIN32_FIND_DATAW) -> windows_sys::core::BOOL;
+type FindCloseFn = unsafe extern "system" fn(HANDLE) -> windows_sys::core::BOOL;
 type GetTokenInformationFn =
     unsafe extern "system" fn(HANDLE, i32, *mut c_void, u32, *mut u32) -> windows_sys::core::BOOL;
 type CreateProcessWFn = unsafe extern "system" fn(
@@ -642,22 +691,334 @@ fn redirect_module_path(path: &str) -> Option<String> {
     RUNTIME_REDIRECTS.resolve(path)
 }
 
+fn normalize_vfs_path(path: &str) -> Option<String> {
+    let mut value = path.trim().replace('/', "\\");
+    if let Some(stripped) = value.strip_prefix(r"\\?\") {
+        value = stripped.to_string();
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in value[3..].split('\\') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            segment => parts.push(segment),
+        }
+    }
+    let mut result = String::with_capacity(value.len());
+    result.push(bytes[0] as char);
+    result.push(':');
+    result.push('\\');
+    result.push_str(&parts.join("\\"));
+    Some(result)
+}
+
+fn strip_prefix_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut value_chars = value.char_indices();
+    for prefix_char in prefix.chars() {
+        let (_, value_char) = value_chars.next()?;
+        if value_char.to_ascii_lowercase() != prefix_char.to_ascii_lowercase() {
+            return None;
+        }
+    }
+    match value_chars.next() {
+        Some((index, _)) => Some(&value[index..]),
+        None => Some(""),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VfsMap {
+    source: String,
+    target: String,
+}
+
+impl VfsMap {
+    fn new(source: &str, target: &str) -> Option<Self> {
+        let mut source = normalize_vfs_path(source)?;
+        let mut target = normalize_vfs_path(target)?;
+        while source.len() > 3 && source.ends_with('\\') {
+            source.pop();
+        }
+        while target.len() > 3 && target.ends_with('\\') {
+            target.pop();
+        }
+        Some(Self { source, target })
+    }
+
+    fn translate_pair(from: &str, to: &str, path: &str) -> Option<(String, String)> {
+        let normalized = normalize_vfs_path(path)?;
+        let rest = strip_prefix_ci(&normalized, from)?;
+        if !rest.is_empty() && !rest.starts_with('\\') {
+            return None;
+        }
+        let mapped = if rest.is_empty() {
+            to.to_string()
+        } else {
+            format!("{to}{rest}")
+        };
+        Some((normalized, mapped))
+    }
+
+    fn map_pair(&self, path: &str) -> Option<(String, String)> {
+        Self::translate_pair(&self.source, &self.target, path)
+    }
+
+    fn map_path(&self, path: &str) -> Option<String> {
+        self.map_pair(path).map(|(_, target)| target)
+    }
+
+    fn unmap_path(&self, path: &str) -> Option<String> {
+        Self::translate_pair(&self.target, &self.source, path).map(|(_, source)| source)
+    }
+}
+
+fn load_vfs_map() -> Option<VfsMap> {
+    let source = std::env::var("HUSK_VFS_SOURCE_ROOT").ok()?;
+    let target = std::env::var("HUSK_VFS_TARGET_ROOT").ok()?;
+    VfsMap::new(&source, &target)
+}
+
+static VFS_MAP: LazyLock<Option<VfsMap>> = LazyLock::new(load_vfs_map);
+static VFS_READ_THROUGH: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var("HUSK_VFS_READ_THROUGH")
+        .map(|value| value == "1")
+        .unwrap_or(false)
+});
+const VFS_WRITE_ACCESS_MASK: u32 = 0x1000_0000
+    | 0x4000_0000
+    | 0x0200_0000
+    | 0x0000_0002
+    | 0x0000_0004
+    | 0x0000_0010
+    | 0x0000_0100
+    | 0x0001_0000
+    | 0x0004_0000
+    | 0x0008_0000
+    | 0x0100_0000;
+const CREATE_ALWAYS: u32 = 2;
+const CREATE_NEW: u32 = 1;
+
+fn map_vfs_path(path: &str) -> Option<String> {
+    VFS_MAP.as_ref()?.map_path(path)
+}
+
+fn mapped_pair(path: PCWSTR) -> Option<(String, String)> {
+    if path.is_null() {
+        return None;
+    }
+    // SAFETY: path is a NUL-terminated UTF-16 string from the caller.
+    let name = unsafe { pwstr_to_string(path) };
+    VFS_MAP.as_ref()?.map_pair(&name)
+}
+
+fn real_attributes(path: &str) -> u32 {
+    let original: GetFileAttributesWFn = original(TRAMP_FILE_ATTRIBUTES);
+    let wide_path = wide(path);
+    // SAFETY: original is the unhooked GetFileAttributesW and wide_path is NUL-terminated.
+    unsafe { original(wide_path.as_ptr()) }
+}
+
+fn real_path_exists(path: &str) -> bool {
+    real_attributes(path) != u32::MAX
+}
+
+fn ensure_copy_up(host: &str, target: &str) -> bool {
+    if real_path_exists(target) {
+        return true;
+    }
+    if !real_path_exists(host) {
+        return false;
+    }
+    if let Some(parent) = std::path::Path::new(target).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let from = wide(host);
+    let to = wide(target);
+    let original_copy: CopyFileWFn = original(TRAMP_COPY_FILE);
+    // SAFETY: from and to are NUL-terminated UTF-16 real paths.
+    unsafe { original_copy(from.as_ptr(), to.as_ptr(), 1) != 0 }
+}
+
+fn resolve_read_target(path: PCWSTR) -> Option<Vec<u16>> {
+    let (virtual_path, target_path) = mapped_pair(path)?;
+    if *VFS_READ_THROUGH && !real_path_exists(&target_path) && real_path_exists(&virtual_path) {
+        return Some(wide(&virtual_path));
+    }
+    Some(wide(&target_path))
+}
+
+fn resolve_create_target(
+    filename: PCWSTR,
+    desired_access: u32,
+    creation_disposition: u32,
+) -> Option<Vec<u16>> {
+    let (virtual_path, target_path) = mapped_pair(filename)?;
+    let write_intent =
+        desired_access & VFS_WRITE_ACCESS_MASK != 0 || creation_disposition != OPEN_EXISTING;
+    if *VFS_READ_THROUGH {
+        if write_intent {
+            if creation_disposition != CREATE_ALWAYS && creation_disposition != CREATE_NEW {
+                let _ = ensure_copy_up(&virtual_path, &target_path);
+            }
+            return Some(wide(&target_path));
+        }
+        if real_path_exists(&target_path) {
+            return Some(wide(&target_path));
+        }
+        if real_path_exists(&virtual_path) {
+            return Some(wide(&virtual_path));
+        }
+    }
+    Some(wide(&target_path))
+}
+
+fn unmap_vfs_path(path: &str) -> Option<String> {
+    VFS_MAP.as_ref()?.unmap_path(path)
+}
+
+fn rewrite_path_wide(rewrite: impl Fn(&str) -> Option<String>, path: PCWSTR) -> Option<Vec<u16>> {
+    if path.is_null() {
+        return None;
+    }
+    // SAFETY: path is a NUL-terminated UTF-16 string from the caller.
+    let name = unsafe { pwstr_to_string(path) };
+    rewrite(&name).map(|value| wide(&value))
+}
+
+fn mapped_path_wide(path: PCWSTR) -> Option<Vec<u16>> {
+    rewrite_path_wide(map_vfs_path, path)
+}
+
+fn resolve_module_wide(path: PCWSTR) -> Option<Vec<u16>> {
+    if let Some(resolved) = resolve_read_target(path) {
+        return Some(resolved);
+    }
+    if path.is_null() {
+        return None;
+    }
+    // SAFETY: path is a NUL-terminated UTF-16 string from the caller.
+    let name = unsafe { pwstr_to_string(path) };
+    redirect_module_path(&name).map(|value| wide(&value))
+}
+
+const FIND_SYNTHETIC_TAG: usize = 0x4857_0000_0000_0000;
+const FIND_SYNTHETIC_MASK: usize = 0xFFFF_0000_0000_0000;
+static SYNTHETIC_FINDS: LazyLock<Mutex<HashMap<usize, (Vec<WIN32_FIND_DATAW>, usize)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_FIND_ID: AtomicU64 = AtomicU64::new(1);
+thread_local! {
+    static VFS_ENUM_INTERNAL: Cell<bool> = const { Cell::new(false) };
+}
+
+fn is_synthetic_find(handle: HANDLE) -> bool {
+    ((handle as usize) & FIND_SYNTHETIC_MASK) == FIND_SYNTHETIC_TAG
+}
+
+fn new_synthetic_find(entries: Vec<WIN32_FIND_DATAW>) -> HANDLE {
+    let id = NEXT_FIND_ID.fetch_add(1, Ordering::Relaxed) as usize;
+    let handle = FIND_SYNTHETIC_TAG | (id & 0x0000_FFFF_FFFF_FFFF);
+    if let Ok(mut table) = SYNTHETIC_FINDS.lock() {
+        table.insert(handle, (entries, 1));
+    }
+    handle as HANDLE
+}
+
+fn with_enum_guard<T>(run: impl FnOnce() -> T) -> T {
+    VFS_ENUM_INTERNAL.with(|flag| {
+        let previous = flag.replace(true);
+        let result = run();
+        flag.set(previous);
+        result
+    })
+}
+
+fn find_entry_key(entry: &WIN32_FIND_DATAW) -> String {
+    let end = entry
+        .cFileName
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(entry.cFileName.len());
+    String::from_utf16_lossy(&entry.cFileName[..end]).to_ascii_lowercase()
+}
+
+fn has_wildcard_final_component(path: &str) -> bool {
+    path.rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|part| part.contains('*') || part.contains('?'))
+}
+
+fn collect_find_entries(pattern: &str, out: &mut Vec<WIN32_FIND_DATAW>) {
+    let original_first: FindFirstFileWFn = original(TRAMP_FIND_FIRST_FILE);
+    let original_next: FindNextFileWFn = original(TRAMP_FIND_NEXT_FILE);
+    let original_close: FindCloseFn = original(TRAMP_FIND_CLOSE);
+    let wide_pattern = wide(pattern);
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    // SAFETY: original functions are the unhooked Win32 implementations and wide_pattern is valid.
+    let handle = unsafe { original_first(wide_pattern.as_ptr(), &mut data) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return;
+    }
+    loop {
+        out.push(data);
+        let mut next: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        // SAFETY: handle came from original FindFirstFileW and next is a valid out buffer.
+        let ok = unsafe { original_next(handle, &mut next) };
+        if ok == 0 {
+            break;
+        }
+        data = next;
+    }
+    // SAFETY: handle came from original FindFirstFileW.
+    unsafe { original_close(handle) };
+}
+
+fn merged_find_entries(virtual_pattern: &str, target_pattern: &str) -> Vec<WIN32_FIND_DATAW> {
+    with_enum_guard(|| {
+        let mut entries = Vec::new();
+        collect_find_entries(target_pattern, &mut entries);
+        let mut host = Vec::new();
+        collect_find_entries(virtual_pattern, &mut host);
+        let mut seen: HashSet<String> = entries.iter().map(find_entry_key).collect();
+        for entry in host {
+            if seen.insert(find_entry_key(&entry)) {
+                entries.push(entry);
+            }
+        }
+        entries
+    })
+}
+
+fn resolve_create_wide(
+    path: PCWSTR,
+    desired_access: u32,
+    creation_disposition: u32,
+) -> Option<Vec<u16>> {
+    if let Some(resolved) = resolve_create_target(path, desired_access, creation_disposition) {
+        return Some(resolved);
+    }
+    if path.is_null() {
+        return None;
+    }
+    // SAFETY: path is a NUL-terminated UTF-16 string from the caller.
+    let name = unsafe { pwstr_to_string(path) };
+    redirect_module_path(&name).map(|value| wide(&value))
+}
+
 unsafe extern "system" fn hook_load_library_ex(
     filename: PCWSTR,
     file: HANDLE,
     flags: u32,
 ) -> windows_sys::Win32::Foundation::HMODULE {
     let original: LoadLibraryExWFn = original(TRAMP_LOAD_EX);
-    if !filename.is_null() {
-        // SAFETY: filename is NUL-terminated.
-        let name = unsafe { pwstr_to_string(filename) };
-        if let Some(redirected) = redirect_module_path(&name) {
-            let wide = crate::wide(&redirected);
-            // SAFETY: forwarded to the original function with a valid UTF-16 path.
-            return unsafe { original(wide.as_ptr(), file, flags) };
-        }
-    }
-    // SAFETY: pass-through to the original function.
+    let mapped = resolve_module_wide(filename);
+    let filename = mapped.as_ref().map_or(filename, |value| value.as_ptr());
+    // SAFETY: forwarded to the original function with a valid UTF-16 path or pass-through.
     unsafe { original(filename, file, flags) }
 }
 
@@ -665,16 +1026,9 @@ unsafe extern "system" fn hook_load_library(
     filename: PCWSTR,
 ) -> windows_sys::Win32::Foundation::HMODULE {
     let original: LoadLibraryWFn = original(TRAMP_LOAD);
-    if !filename.is_null() {
-        // SAFETY: filename is NUL-terminated.
-        let name = unsafe { pwstr_to_string(filename) };
-        if let Some(redirected) = redirect_module_path(&name) {
-            let wide = crate::wide(&redirected);
-            // SAFETY: forwarded to the original function with a valid UTF-16 path.
-            return unsafe { original(wide.as_ptr()) };
-        }
-    }
-    // SAFETY: pass-through to the original function.
+    let mapped = resolve_module_wide(filename);
+    let filename = mapped.as_ref().map_or(filename, |value| value.as_ptr());
+    // SAFETY: forwarded to the original function with a valid UTF-16 path or pass-through.
     unsafe { original(filename) }
 }
 
@@ -688,26 +1042,9 @@ unsafe extern "system" fn hook_create_file_w(
     template_file: HANDLE,
 ) -> HANDLE {
     let original: CreateFileWFn = original(TRAMP_CREATE_FILE);
-    if !filename.is_null() {
-        // SAFETY: filename is NUL-terminated.
-        let name = unsafe { pwstr_to_string(filename) };
-        if let Some(redirected) = redirect_module_path(&name) {
-            let wide = crate::wide(&redirected);
-            // SAFETY: forwarded to the original function with a valid UTF-16 path.
-            return unsafe {
-                original(
-                    wide.as_ptr(),
-                    desired_access,
-                    share_mode,
-                    security_attributes,
-                    creation_disposition,
-                    flags_and_attributes,
-                    template_file,
-                )
-            };
-        }
-    }
-    // SAFETY: pass-through to the original function.
+    let mapped = resolve_create_wide(filename, desired_access, creation_disposition);
+    let filename = mapped.as_ref().map_or(filename, |value| value.as_ptr());
+    // SAFETY: forwarded to the original function with a valid UTF-16 path or pass-through.
     unsafe {
         original(
             filename,
@@ -723,16 +1060,9 @@ unsafe extern "system" fn hook_create_file_w(
 
 unsafe extern "system" fn hook_get_file_attributes_w(filename: PCWSTR) -> u32 {
     let original: GetFileAttributesWFn = original(TRAMP_FILE_ATTRIBUTES);
-    if !filename.is_null() {
-        // SAFETY: filename is NUL-terminated.
-        let name = unsafe { pwstr_to_string(filename) };
-        if let Some(redirected) = redirect_module_path(&name) {
-            let wide = crate::wide(&redirected);
-            // SAFETY: forwarded to the original function with a valid UTF-16 path.
-            return unsafe { original(wide.as_ptr()) };
-        }
-    }
-    // SAFETY: pass-through to the original function.
+    let mapped = resolve_create_wide(filename, 0, OPEN_EXISTING);
+    let filename = mapped.as_ref().map_or(filename, |value| value.as_ptr());
+    // SAFETY: forwarded to the original function with a valid UTF-16 path or pass-through.
     unsafe { original(filename) }
 }
 
@@ -742,17 +1072,342 @@ unsafe extern "system" fn hook_get_file_attributes_ex_w(
     info: *mut c_void,
 ) -> windows_sys::core::BOOL {
     let original: GetFileAttributesExWFn = original(TRAMP_FILE_ATTRIBUTES_EX);
-    if !filename.is_null() {
-        // SAFETY: filename is NUL-terminated.
-        let name = unsafe { pwstr_to_string(filename) };
-        if let Some(redirected) = redirect_module_path(&name) {
-            let wide = crate::wide(&redirected);
-            // SAFETY: forwarded to the original function with a valid UTF-16 path.
-            return unsafe { original(wide.as_ptr(), info_level, info) };
-        }
-    }
-    // SAFETY: pass-through to the original function.
+    let mapped = resolve_create_wide(filename, 0, OPEN_EXISTING);
+    let filename = mapped.as_ref().map_or(filename, |value| value.as_ptr());
+    // SAFETY: forwarded to the original function with a valid UTF-16 path or pass-through.
     unsafe { original(filename, info_level, info) }
+}
+
+unsafe extern "system" fn hook_create_directory_w(
+    path: PCWSTR,
+    security_attributes: *const c_void,
+) -> windows_sys::core::BOOL {
+    let original: CreateDirectoryWFn = original(TRAMP_CREATE_DIRECTORY);
+    let mapped = mapped_path_wide(path);
+    let path = mapped.as_ref().map_or(path, |value| value.as_ptr());
+    // SAFETY: forwarded to the original function with a valid UTF-16 path or pass-through.
+    unsafe { original(path, security_attributes) }
+}
+
+unsafe extern "system" fn hook_remove_directory_w(path: PCWSTR) -> windows_sys::core::BOOL {
+    let original: OnePathBoolFn = original(TRAMP_REMOVE_DIRECTORY);
+    let mapped = mapped_path_wide(path);
+    let path = mapped.as_ref().map_or(path, |value| value.as_ptr());
+    // SAFETY: forwarded to the original function with a valid UTF-16 path or pass-through.
+    unsafe { original(path) }
+}
+
+unsafe extern "system" fn hook_delete_file_w(path: PCWSTR) -> windows_sys::core::BOOL {
+    let original: OnePathBoolFn = original(TRAMP_DELETE_FILE);
+    let mapped = mapped_path_wide(path);
+    let path = mapped.as_ref().map_or(path, |value| value.as_ptr());
+    // SAFETY: forwarded to the original function with a valid UTF-16 path or pass-through.
+    unsafe { original(path) }
+}
+
+unsafe extern "system" fn hook_move_file_w(
+    existing: PCWSTR,
+    new: PCWSTR,
+) -> windows_sys::core::BOOL {
+    let original: MoveFileWFn = original(TRAMP_MOVE_FILE);
+    let mapped_existing = mapped_path_wide(existing);
+    let mapped_new = mapped_path_wide(new);
+    let existing = mapped_existing
+        .as_ref()
+        .map_or(existing, |value| value.as_ptr());
+    let new = mapped_new.as_ref().map_or(new, |value| value.as_ptr());
+    // SAFETY: forwarded to the original function with valid UTF-16 paths or pass-through.
+    unsafe { original(existing, new) }
+}
+
+unsafe extern "system" fn hook_move_file_ex_w(
+    existing: PCWSTR,
+    new: PCWSTR,
+    flags: u32,
+) -> windows_sys::core::BOOL {
+    let original: MoveFileExWFn = original(TRAMP_MOVE_FILE_EX);
+    let mapped_existing = mapped_path_wide(existing);
+    let mapped_new = mapped_path_wide(new);
+    let existing = mapped_existing
+        .as_ref()
+        .map_or(existing, |value| value.as_ptr());
+    let new = mapped_new.as_ref().map_or(new, |value| value.as_ptr());
+    // SAFETY: forwarded to the original function with valid UTF-16 paths or pass-through.
+    unsafe { original(existing, new, flags) }
+}
+
+unsafe extern "system" fn hook_copy_file_w(
+    existing: PCWSTR,
+    new: PCWSTR,
+    fail_if_exists: windows_sys::core::BOOL,
+) -> windows_sys::core::BOOL {
+    let original: CopyFileWFn = original(TRAMP_COPY_FILE);
+    let mapped_existing =
+        resolve_create_wide(existing, 0, OPEN_EXISTING).or_else(|| mapped_path_wide(existing));
+    let mapped_new = mapped_path_wide(new);
+    let existing = mapped_existing
+        .as_ref()
+        .map_or(existing, |value| value.as_ptr());
+    let new = mapped_new.as_ref().map_or(new, |value| value.as_ptr());
+    // SAFETY: forwarded to the original function with valid UTF-16 paths or pass-through.
+    unsafe { original(existing, new, fail_if_exists) }
+}
+
+unsafe extern "system" fn hook_copy_file_ex_w(
+    existing: PCWSTR,
+    new: PCWSTR,
+    progress_routine: *const c_void,
+    data: *const c_void,
+    cancel: *mut windows_sys::core::BOOL,
+    flags: u32,
+) -> windows_sys::core::BOOL {
+    let original: CopyFileExWFn = original(TRAMP_COPY_FILE_EX);
+    let mapped_existing =
+        resolve_create_wide(existing, 0, OPEN_EXISTING).or_else(|| mapped_path_wide(existing));
+    let mapped_new = mapped_path_wide(new);
+    let existing = mapped_existing
+        .as_ref()
+        .map_or(existing, |value| value.as_ptr());
+    let new = mapped_new.as_ref().map_or(new, |value| value.as_ptr());
+    // SAFETY: forwarded to the original function with valid UTF-16 paths or pass-through.
+    unsafe { original(existing, new, progress_routine, data, cancel, flags) }
+}
+
+unsafe extern "system" fn hook_set_file_attributes_w(
+    path: PCWSTR,
+    attributes: u32,
+) -> windows_sys::core::BOOL {
+    let original: SetFileAttributesWFn = original(TRAMP_SET_FILE_ATTRIBUTES);
+    let mapped = mapped_path_wide(path);
+    let path = mapped.as_ref().map_or(path, |value| value.as_ptr());
+    // SAFETY: forwarded to the original function with a valid UTF-16 path or pass-through.
+    unsafe { original(path, attributes) }
+}
+
+unsafe extern "system" fn hook_find_first_file_w(
+    pattern: PCWSTR,
+    data: *mut WIN32_FIND_DATAW,
+) -> HANDLE {
+    let original: FindFirstFileWFn = original(TRAMP_FIND_FIRST_FILE);
+    if VFS_ENUM_INTERNAL.with(|flag| flag.get()) {
+        return unsafe { original(pattern, data) };
+    }
+    if let Some((virtual_path, target_path)) = mapped_pair(pattern) {
+        if *VFS_READ_THROUGH && has_wildcard_final_component(&target_path) {
+            let entries = merged_find_entries(&virtual_path, &target_path);
+            if !entries.is_empty() {
+                if !data.is_null() {
+                    // SAFETY: caller supplied a WIN32_FIND_DATAW output buffer.
+                    unsafe { *data = entries[0] };
+                }
+                return new_synthetic_find(entries);
+            }
+        }
+        let chosen = if *VFS_READ_THROUGH
+            && !real_path_exists(&target_path)
+            && real_path_exists(&virtual_path)
+        {
+            virtual_path
+        } else {
+            target_path
+        };
+        let mapped = wide(&chosen);
+        return with_enum_guard(|| unsafe { original(mapped.as_ptr(), data) });
+    }
+    // SAFETY: pass-through with the caller's pattern.
+    unsafe { original(pattern, data) }
+}
+
+unsafe extern "system" fn hook_find_first_file_ex_w(
+    pattern: PCWSTR,
+    info_level: i32,
+    data: *mut c_void,
+    search_op: i32,
+    filter: *const c_void,
+    flags: u32,
+) -> HANDLE {
+    let original: FindFirstFileExWFn = original(TRAMP_FIND_FIRST_FILE_EX);
+    if VFS_ENUM_INTERNAL.with(|flag| flag.get()) {
+        return unsafe { original(pattern, info_level, data, search_op, filter, flags) };
+    }
+    if let Some((virtual_path, target_path)) = mapped_pair(pattern) {
+        if *VFS_READ_THROUGH && has_wildcard_final_component(&target_path) {
+            let entries = merged_find_entries(&virtual_path, &target_path);
+            if !entries.is_empty() {
+                if !data.is_null() {
+                    // SAFETY: caller supplied a WIN32_FIND_DATAW-sized output buffer.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            entries.as_ptr() as *const c_void,
+                            data,
+                            std::mem::size_of::<WIN32_FIND_DATAW>(),
+                        );
+                    }
+                }
+                return new_synthetic_find(entries);
+            }
+        }
+        let chosen = if *VFS_READ_THROUGH
+            && !real_path_exists(&target_path)
+            && real_path_exists(&virtual_path)
+        {
+            virtual_path
+        } else {
+            target_path
+        };
+        let mapped = wide(&chosen);
+        return with_enum_guard(|| unsafe {
+            original(mapped.as_ptr(), info_level, data, search_op, filter, flags)
+        });
+    }
+    // SAFETY: pass-through with the caller's pattern.
+    unsafe { original(pattern, info_level, data, search_op, filter, flags) }
+}
+
+unsafe extern "system" fn hook_find_next_file_w(
+    handle: HANDLE,
+    data: *mut WIN32_FIND_DATAW,
+) -> windows_sys::core::BOOL {
+    if is_synthetic_find(handle) {
+        let key = handle as usize;
+        let Ok(mut table) = SYNTHETIC_FINDS.lock() else {
+            unsafe { SetLastError(ERROR_INVALID_HANDLE) };
+            return 0;
+        };
+        let Some((entries, index)) = table.get_mut(&key) else {
+            unsafe { SetLastError(ERROR_INVALID_HANDLE) };
+            return 0;
+        };
+        if *index >= entries.len() {
+            table.remove(&key);
+            unsafe { SetLastError(ERROR_NO_MORE_FILES) };
+            return 0;
+        }
+        if !data.is_null() {
+            // SAFETY: caller supplied a WIN32_FIND_DATAW output buffer.
+            unsafe { *data = entries[*index] };
+        }
+        *index += 1;
+        return 1;
+    }
+    let original: FindNextFileWFn = original(TRAMP_FIND_NEXT_FILE);
+    // SAFETY: pass-through for real enumeration handles.
+    unsafe { original(handle, data) }
+}
+
+unsafe extern "system" fn hook_find_close(handle: HANDLE) -> windows_sys::core::BOOL {
+    if is_synthetic_find(handle) {
+        if let Ok(mut table) = SYNTHETIC_FINDS.lock() {
+            table.remove(&(handle as usize));
+        }
+        return 1;
+    }
+    let original: FindCloseFn = original(TRAMP_FIND_CLOSE);
+    // SAFETY: pass-through for real enumeration handles.
+    unsafe { original(handle) }
+}
+
+unsafe extern "system" fn hook_set_current_directory_w(path: PCWSTR) -> windows_sys::core::BOOL {
+    let original: SetCurrentDirectoryWFn = original(TRAMP_SET_CURRENT_DIRECTORY);
+    let mapped = mapped_path_wide(path);
+    let path = mapped.as_ref().map_or(path, |value| value.as_ptr());
+    // SAFETY: forwarded to the original function with a valid UTF-16 path or pass-through.
+    unsafe { original(path) }
+}
+
+unsafe extern "system" fn hook_get_current_directory_w(buffer_length: u32, buffer: PWSTR) -> u32 {
+    let original: GetCurrentDirectoryWFn = original(TRAMP_GET_CURRENT_DIRECTORY);
+    // SAFETY: pass-through with the caller's buffer.
+    let length = unsafe { original(buffer_length, buffer) };
+    if length == 0 || buffer.is_null() || buffer_length == 0 || length >= buffer_length {
+        return length;
+    }
+    // SAFETY: original succeeded and wrote a NUL-terminated string within the buffer.
+    let current = unsafe { pwstr_to_string(buffer) };
+    let Some(virtual_path) = unmap_vfs_path(&current) else {
+        return length;
+    };
+    let wide_path = wide(&virtual_path);
+    let needed = wide_path.len();
+    if needed <= buffer_length as usize {
+        // SAFETY: needed fits in the caller-provided buffer.
+        unsafe { std::ptr::copy_nonoverlapping(wide_path.as_ptr(), buffer, needed) };
+        (needed - 1) as u32
+    } else {
+        // SAFETY: buffer_length >= 1; the write stays within the buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(wide_path.as_ptr(), buffer, buffer_length as usize - 1);
+            *buffer.add(buffer_length as usize - 1) = 0;
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        }
+        needed as u32
+    }
+}
+
+unsafe extern "system" fn hook_get_final_path_name_by_handle_w(
+    handle: HANDLE,
+    buffer: PWSTR,
+    buffer_length: u32,
+    flags: u32,
+) -> u32 {
+    let original: GetFinalPathNameByHandleWFn = original(TRAMP_GET_FINAL_PATH_NAME);
+    // SAFETY: pass-through with the caller's buffer.
+    let length = unsafe { original(handle, buffer, buffer_length, flags) };
+    if length == 0 || buffer.is_null() || buffer_length == 0 || length >= buffer_length {
+        return length;
+    }
+    // SAFETY: original succeeded and wrote a NUL-terminated string within the buffer.
+    let current = unsafe { pwstr_to_string(buffer) };
+    let Some(virtual_path) = unmap_vfs_path(&current) else {
+        return length;
+    };
+    let wide_path = wide(&virtual_path);
+    let needed = wide_path.len();
+    if needed <= buffer_length as usize {
+        // SAFETY: needed fits in the caller-provided buffer.
+        unsafe { std::ptr::copy_nonoverlapping(wide_path.as_ptr(), buffer, needed) };
+        (needed - 1) as u32
+    } else {
+        // SAFETY: buffer_length >= 1; the write stays within the buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(wide_path.as_ptr(), buffer, buffer_length as usize - 1);
+            *buffer.add(buffer_length as usize - 1) = 0;
+        }
+        needed as u32
+    }
+}
+
+unsafe extern "system" fn hook_get_module_file_name_w(
+    module: HMODULE,
+    buffer: PWSTR,
+    size: u32,
+) -> u32 {
+    let original: GetModuleFileNameWFn = original(TRAMP_GET_MODULE_FILE_NAME);
+    // SAFETY: pass-through with the caller's buffer.
+    let length = unsafe { original(module, buffer, size) };
+    if length == 0 || buffer.is_null() || size == 0 || length >= size {
+        return length;
+    }
+    // SAFETY: original succeeded and wrote a NUL-terminated string within the buffer.
+    let current = unsafe { pwstr_to_string(buffer) };
+    let Some(virtual_path) = unmap_vfs_path(&current) else {
+        return length;
+    };
+    let wide_path = wide(&virtual_path);
+    let needed = wide_path.len();
+    if needed <= size as usize {
+        // SAFETY: needed fits in the caller-provided buffer.
+        unsafe { std::ptr::copy_nonoverlapping(wide_path.as_ptr(), buffer, needed) };
+        (needed - 1) as u32
+    } else {
+        // SAFETY: size >= 1; the write stays within the buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(wide_path.as_ptr(), buffer, size as usize - 1);
+            *buffer.add(size as usize - 1) = 0;
+            SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        }
+        size
+    }
 }
 
 unsafe extern "system" fn hook_get_token_information(
@@ -940,6 +1595,14 @@ unsafe extern "system" fn hook_create_process_w(
     process_information: *mut PROCESS_INFORMATION,
 ) -> windows_sys::core::BOOL {
     let original: CreateProcessWFn = original(TRAMP_CREATE_PROCESS);
+    let mapped_application = mapped_path_wide(application_name);
+    let application_name = mapped_application
+        .as_ref()
+        .map_or(application_name, |value| value.as_ptr());
+    let mapped_directory = mapped_path_wide(current_directory);
+    let current_directory = mapped_directory
+        .as_ref()
+        .map_or(current_directory, |value| value.as_ptr());
     if CHILD_PROCESS_HOOK_ACTIVE.with(|active| active.get()) {
         // SAFETY: pass-through with identical arguments.
         return unsafe {
@@ -997,6 +1660,14 @@ unsafe extern "system" fn hook_create_process_as_user_w(
     process_information: *mut PROCESS_INFORMATION,
 ) -> windows_sys::core::BOOL {
     let original: CreateProcessAsUserWFn = original(TRAMP_CREATE_PROCESS_AS_USER);
+    let mapped_application = mapped_path_wide(application_name);
+    let application_name = mapped_application
+        .as_ref()
+        .map_or(application_name, |value| value.as_ptr());
+    let mapped_directory = mapped_path_wide(current_directory);
+    let current_directory = mapped_directory
+        .as_ref()
+        .map_or(current_directory, |value| value.as_ptr());
     if CHILD_PROCESS_HOOK_ACTIVE.with(|active| active.get()) {
         // SAFETY: pass-through with identical arguments.
         return unsafe {
@@ -1661,11 +2332,33 @@ unsafe extern "system" fn hook_cred_free(buffer: *const c_void) {
 
 static CRED_STORE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
+fn hook_target(module_name: &str, function_name: &str, fallback: *const ()) -> *const () {
+    let module_wide = wide(module_name);
+    // SAFETY: module_wide is a NUL-terminated UTF-16 module name.
+    let module = unsafe { GetModuleHandleW(module_wide.as_ptr()) };
+    if module.is_null() {
+        return fallback;
+    }
+    let mut name = Vec::with_capacity(function_name.len() + 1);
+    name.extend_from_slice(function_name.as_bytes());
+    name.push(0);
+    // SAFETY: module is loaded and name is NUL-terminated ASCII.
+    let procedure = unsafe { GetProcAddress(module, name.as_ptr()) };
+    match procedure {
+        Some(function) => function as *const (),
+        None => fallback,
+    }
+}
+
+fn kernelbase_target(function_name: &str, fallback: *const ()) -> *const () {
+    hook_target("kernelbase.dll", function_name, fallback)
+}
+
 fn install_hooks() -> bool {
     if HOOKS.get().is_some() {
         return true;
     }
-    let entries: [(*const (), *const (), usize); 23] = [
+    let entries: [(*const (), *const (), usize); 39] = [
         (
             RegOpenKeyExW as *const (),
             hook_reg_open_key_ex as *const (),
@@ -1742,27 +2435,27 @@ fn install_hooks() -> bool {
             TRAMP_CRED_FREE,
         ),
         (
-            LoadLibraryExW as *const (),
+            kernelbase_target("LoadLibraryExW", LoadLibraryExW as *const ()),
             hook_load_library_ex as *const (),
             TRAMP_LOAD_EX,
         ),
         (
-            LoadLibraryW as *const (),
+            kernelbase_target("LoadLibraryW", LoadLibraryW as *const ()),
             hook_load_library as *const (),
             TRAMP_LOAD,
         ),
         (
-            CreateFileW as *const (),
+            kernelbase_target("CreateFileW", CreateFileW as *const ()),
             hook_create_file_w as *const (),
             TRAMP_CREATE_FILE,
         ),
         (
-            GetFileAttributesW as *const (),
+            kernelbase_target("GetFileAttributesW", GetFileAttributesW as *const ()),
             hook_get_file_attributes_w as *const (),
             TRAMP_FILE_ATTRIBUTES,
         ),
         (
-            GetFileAttributesExW as *const (),
+            kernelbase_target("GetFileAttributesExW", GetFileAttributesExW as *const ()),
             hook_get_file_attributes_ex_w as *const (),
             TRAMP_FILE_ATTRIBUTES_EX,
         ),
@@ -1772,7 +2465,7 @@ fn install_hooks() -> bool {
             TRAMP_TOKEN_INFO,
         ),
         (
-            CreateProcessW as *const (),
+            kernelbase_target("CreateProcessW", CreateProcessW as *const ()),
             hook_create_process_w as *const (),
             TRAMP_CREATE_PROCESS,
         ),
@@ -1780,6 +2473,89 @@ fn install_hooks() -> bool {
             CreateProcessAsUserW as *const (),
             hook_create_process_as_user_w as *const (),
             TRAMP_CREATE_PROCESS_AS_USER,
+        ),
+        (
+            kernelbase_target("CreateDirectoryW", CreateDirectoryW as *const ()),
+            hook_create_directory_w as *const (),
+            TRAMP_CREATE_DIRECTORY,
+        ),
+        (
+            kernelbase_target("RemoveDirectoryW", RemoveDirectoryW as *const ()),
+            hook_remove_directory_w as *const (),
+            TRAMP_REMOVE_DIRECTORY,
+        ),
+        (
+            kernelbase_target("DeleteFileW", DeleteFileW as *const ()),
+            hook_delete_file_w as *const (),
+            TRAMP_DELETE_FILE,
+        ),
+        (
+            kernelbase_target("MoveFileW", MoveFileW as *const ()),
+            hook_move_file_w as *const (),
+            TRAMP_MOVE_FILE,
+        ),
+        (
+            kernelbase_target("MoveFileExW", MoveFileExW as *const ()),
+            hook_move_file_ex_w as *const (),
+            TRAMP_MOVE_FILE_EX,
+        ),
+        (
+            kernelbase_target("CopyFileW", CopyFileW as *const ()),
+            hook_copy_file_w as *const (),
+            TRAMP_COPY_FILE,
+        ),
+        (
+            kernelbase_target("CopyFileExW", CopyFileExW as *const ()),
+            hook_copy_file_ex_w as *const (),
+            TRAMP_COPY_FILE_EX,
+        ),
+        (
+            kernelbase_target("SetFileAttributesW", SetFileAttributesW as *const ()),
+            hook_set_file_attributes_w as *const (),
+            TRAMP_SET_FILE_ATTRIBUTES,
+        ),
+        (
+            kernelbase_target("FindFirstFileW", FindFirstFileW as *const ()),
+            hook_find_first_file_w as *const (),
+            TRAMP_FIND_FIRST_FILE,
+        ),
+        (
+            kernelbase_target("FindFirstFileExW", FindFirstFileExW as *const ()),
+            hook_find_first_file_ex_w as *const (),
+            TRAMP_FIND_FIRST_FILE_EX,
+        ),
+        (
+            kernelbase_target("FindNextFileW", FindNextFileW as *const ()),
+            hook_find_next_file_w as *const (),
+            TRAMP_FIND_NEXT_FILE,
+        ),
+        (
+            kernelbase_target("FindClose", FindClose as *const ()),
+            hook_find_close as *const (),
+            TRAMP_FIND_CLOSE,
+        ),
+        (
+            kernelbase_target("GetCurrentDirectoryW", GetCurrentDirectoryW as *const ()),
+            hook_get_current_directory_w as *const (),
+            TRAMP_GET_CURRENT_DIRECTORY,
+        ),
+        (
+            kernelbase_target("SetCurrentDirectoryW", SetCurrentDirectoryW as *const ()),
+            hook_set_current_directory_w as *const (),
+            TRAMP_SET_CURRENT_DIRECTORY,
+        ),
+        (
+            kernelbase_target("GetModuleFileNameW", GetModuleFileNameW as *const ()),
+            hook_get_module_file_name_w as *const (),
+            TRAMP_GET_MODULE_FILE_NAME,
+        ),
+        (
+            kernelbase_target(
+                "GetFinalPathNameByHandleW",
+                GetFinalPathNameByHandleW as *const (),
+            ),
+            hook_get_final_path_name_by_handle_w as *const (),
+            TRAMP_GET_FINAL_PATH_NAME,
         ),
     ];
     let mut detours = Vec::with_capacity(entries.len());
@@ -1817,6 +2593,12 @@ pub extern "system" fn DllMain(_module: *mut c_void, reason: u32, _reserved: *mu
     1
 }
 
+// shortcut: VFS remapping covers common Win32 file, enumeration, directory, module, current
+// directory, and child-process entry points; direct NT syscalls and unhooked APIs bypass it, so
+// AppContainer remains the write boundary. Permitted executable roots read through to the host
+// overlay-first with copy-up on write; host-side deletes under a permitted root are not tombstoned.
+// Upgrade to a minifilter or ntdll hooks if an app's filesystem path cannot be expressed through
+// the Win32 APIs above.
 // shortcut: only common Win32 registry, known-folder, Credential Manager, file metadata/open, and
 // LoadLibrary calls are shimmed; children are injected for CreateProcessW/CreateProcessAsUserW,
 // and cross-bitness or direct ntdll/NtCreateProcess children fail closed. Upgrade to ntdll hooks
@@ -1874,6 +2656,45 @@ mod tests {
         assert_eq!(u32::from_le_bytes(data[20..24].try_into().unwrap()), 120);
         assert_eq!(u32::from_le_bytes(data[24..28].try_into().unwrap()), 120);
         assert_eq!(u32::from_le_bytes(data[28..32].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn vfs_map_translates_virtual_root_and_rejects_siblings() {
+        let map = VfsMap::new(r"D:\Rizki", r"C:\vfs\app").unwrap();
+        assert_eq!(
+            map.map_path(r"D:\Rizki\saldo_monitor.exe"),
+            Some(r"C:\vfs\app\saldo_monitor.exe".to_string())
+        );
+        assert_eq!(
+            map.map_path(r"D:\Rizki\config\app.ini"),
+            Some(r"C:\vfs\app\config\app.ini".to_string())
+        );
+        assert_eq!(
+            map.map_path(r"\\?\D:\Rizki\config\app.ini"),
+            Some(r"C:\vfs\app\config\app.ini".to_string())
+        );
+        assert_eq!(map.map_path(r"D:\Rizki"), Some(r"C:\vfs\app".to_string()));
+        assert_eq!(map.map_path(r"D:\RizkiSibling\x.txt"), None);
+        assert_eq!(map.map_path(r"D:\Other\x.txt"), None);
+        assert_eq!(map.map_path(r"relative.txt"), None);
+        assert_eq!(
+            map.unmap_path(r"C:\vfs\app\saldo_monitor.exe"),
+            Some(r"D:\Rizki\saldo_monitor.exe".to_string())
+        );
+        assert_eq!(map.unmap_path(r"C:\vfs\other\x.txt"), None);
+    }
+
+    #[test]
+    fn vfs_map_normalizes_dots_and_separators() {
+        let map = VfsMap::new(r"E:/Rizki/", r"C:\vfs\app").unwrap();
+        assert_eq!(
+            map.map_path(r"E:\Rizki\sub\..\config.ini"),
+            Some(r"C:\vfs\app\config.ini".to_string())
+        );
+        assert_eq!(
+            map.map_path(r"e:/rizki/config.ini"),
+            Some(r"C:\vfs\app\config.ini".to_string())
+        );
     }
 
     #[test]

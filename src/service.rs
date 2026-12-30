@@ -2823,6 +2823,33 @@ impl ServiceCore {
         )
     }
 
+    fn resolve_remote_profile_id(&self, identifier: &str) -> Result<String, ServiceError> {
+        let identifier = identifier.trim();
+        if identifier.is_empty() {
+            return Err(ServiceError::new(
+                ErrorCode::Invalid,
+                "profile_id is required",
+            ));
+        }
+        if let Some(profile) = self.config.find_profile(identifier) {
+            return Ok(profile.id.clone());
+        }
+        let matches: Vec<&Profile> = self
+            .config
+            .profiles
+            .iter()
+            .filter(|profile| profile.name.eq_ignore_ascii_case(identifier))
+            .collect();
+        match matches.as_slice() {
+            [profile] => Ok(profile.id.clone()),
+            [] => Err(ServiceError::new(ErrorCode::NotFound, "profile not found")),
+            _ => Err(ServiceError::new(
+                ErrorCode::Conflict,
+                "profile name is ambiguous; use the application id",
+            )),
+        }
+    }
+
     fn handle_remote_start(
         &mut self,
         connection_id: u64,
@@ -2832,10 +2859,14 @@ impl ServiceCore {
         if let Err(error) = self.grants.check(connection_id, now_ms) {
             return Self::error_response(request.id, error);
         }
-        let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
+        let Some(identifier) = request.params.get("profile_id").and_then(Value::as_str) else {
             return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
         };
-        let Some(profile) = self.config.find_profile(profile_id).cloned() else {
+        let profile_id = match self.resolve_remote_profile_id(identifier) {
+            Ok(profile_id) => profile_id,
+            Err(error) => return Self::error_response(request.id, error),
+        };
+        let Some(profile) = self.config.find_profile(&profile_id).cloned() else {
             return Response::error(request.id, ErrorCode::NotFound, "profile not found");
         };
         if !profile.is_isolated() {
@@ -2890,14 +2921,14 @@ impl ServiceCore {
         self.remote_sessions.insert(
             token.clone(),
             RemoteSession {
-                profile_id: profile_id.to_string(),
+                profile_id: profile_id.clone(),
                 session_id,
                 desktop_name: desktop_name.clone(),
                 expires_at: now_ms.saturating_add(crate::remote::REMOTE_TOKEN_TTL_MS),
             },
         );
         let event = AuditEvent::new(AuditEventKind::Remote, self.owner_sid.clone(), "ok")
-            .profile(profile_id)
+            .profile(profile_id.clone())
             .session(session_id)
             .detail("started per-container web remote display");
         if let Err(error) = self.record_audit(event) {
@@ -2950,17 +2981,24 @@ impl ServiceCore {
                 json!({"desktop_name": session.desktop_name}),
             );
         }
-        let session = self
-            .remote_sessions
-            .get(token)
-            .filter(|session| session.profile_id == profile_id)
-            .cloned()
-            .ok_or_else(|| {
-                ServiceError::new(
-                    ErrorCode::AuthRequired,
-                    "remote display token is invalid or expired",
-                )
-            })?;
+        let session = self.remote_sessions.get(token).cloned().ok_or_else(|| {
+            ServiceError::new(
+                ErrorCode::AuthRequired,
+                "remote display token is invalid or expired",
+            )
+        })?;
+        let identifier_matches = session.profile_id == profile_id
+            || self
+                .resolve_remote_profile_id(profile_id)
+                .map(|resolved| resolved == session.profile_id)
+                .unwrap_or(false);
+        if !identifier_matches {
+            return Err(ServiceError::new(
+                ErrorCode::AuthRequired,
+                "remote display token does not belong to this container",
+            ));
+        }
+        let profile_id = session.profile_id.as_str();
         let running = self.instances.iter().any(|instance| {
             instance.record.profile_id == profile_id
                 && instance.record.session_id == session.session_id
@@ -5168,6 +5206,35 @@ mod tests {
             100,
         );
         assert_eq!(response.error.unwrap().code, ErrorCode::AuthRequired);
+    }
+
+    #[test]
+    fn remote_profile_lookup_resolves_unique_display_name() {
+        let temp = TempDir::new("remote-profile-name");
+        let store = Store::new(&temp.0);
+        let mut core = ServiceCore::new(OWNER.to_string(), store).unwrap();
+        let mut profile = isolated_profile("guid-1", "guid-1", IdentityMode::ExistingUser);
+        profile.name = "saldo_monitor".into();
+        core.config.profiles.push(profile.clone());
+        assert_eq!(
+            core.resolve_remote_profile_id("saldo_monitor").unwrap(),
+            "guid-1"
+        );
+        assert_eq!(core.resolve_remote_profile_id("guid-1").unwrap(), "guid-1");
+        assert_eq!(
+            core.resolve_remote_profile_id("missing").unwrap_err().code,
+            ErrorCode::NotFound
+        );
+        let mut duplicate = profile;
+        duplicate.id = "guid-2".into();
+        duplicate.sandbox_guid = Some("guid-2".into());
+        core.config.profiles.push(duplicate);
+        assert_eq!(
+            core.resolve_remote_profile_id("saldo_monitor")
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
     }
 
     #[test]

@@ -365,7 +365,7 @@ canvas{display:block;max-width:100%;background:#000;outline:none;cursor:crosshai
 <script>
 const profileId = __PROFILE__;
 document.getElementById('profile').textContent = profileId;
-const api = '/api/applications/' + encodeURIComponent(profileId) + '/remote';
+let api = '/api/applications/' + encodeURIComponent(profileId) + '/remote';
 const canvas = document.getElementById('screen');
 const ctx = canvas.getContext('2d');
 const password = document.getElementById('password');
@@ -497,6 +497,9 @@ async function start() {
     const data = await response.json();
     if (!response.ok || !data.ok) throw new Error((data.error && data.error.message) || ('HTTP ' + response.status));
     token = data.result.token;
+    if (data.result.profile_id) {
+      api = '/api/applications/' + encodeURIComponent(data.result.profile_id) + '/remote';
+    }
     connectWebSocket();
   } catch (error) { setStatus('Connect failed: ' + error.message); }
 }

@@ -1119,7 +1119,7 @@ fn authorize_api(
                 Ok(()) => error_response(
                     401,
                     "auth_failed",
-                    "Windows administrator credentials are incorrect or not authorized.",
+                    "Windows administrator credentials are incorrect or not authorized. Use an enabled local Administrator with a Windows password; Windows Hello PIN and passwordless Microsoft account passwords cannot be verified remotely.",
                 ),
             })
         }

@@ -785,6 +785,7 @@ pub struct ServiceCore {
     pub limiter: RateLimiter,
     pub grants: GrantTable,
     pub config: Config,
+    pub credentials: Box<dyn auth::CredentialValidator>,
     pub instances: Vec<Instance>,
     pub processes: HashMap<String, LaunchedProcess>,
     pub browser_processes: Vec<LaunchedProcess>,
@@ -796,6 +797,27 @@ pub struct ServiceCore {
     session_nonces: HashMap<u32, String>,
     ui_senders: HashMap<u64, mpsc::Sender<UiOutgoing>>,
     event_version: u64,
+}
+
+fn verify_authorized_windows(
+    validator: &dyn auth::CredentialValidator,
+    config: &Config,
+    username: &str,
+    password: &str,
+) -> Result<auth::WindowsUser, AuthError> {
+    let user = validator.validate(username, password)?;
+    if !user.is_admin {
+        return Err(AuthError::NotAuthorized);
+    }
+    if !config.allowed_windows_users.is_empty()
+        && !config
+            .allowed_windows_users
+            .iter()
+            .any(|entry| auth::allowed_user_matches(entry, &user))
+    {
+        return Err(AuthError::NotAuthorized);
+    }
+    Ok(user)
 }
 
 impl ServiceCore {
@@ -845,6 +867,7 @@ impl ServiceCore {
             limiter: RateLimiter::new(),
             grants: GrantTable::new(),
             config,
+            credentials: Box::new(auth::WindowsCredentialValidator),
             instances,
             processes: HashMap::new(),
             browser_processes: Vec::new(),
@@ -857,6 +880,19 @@ impl ServiceCore {
             ui_senders: HashMap::new(),
             event_version: 0,
         })
+    }
+
+    pub fn verify_windows_credentials(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<auth::WindowsUser, AuthError> {
+        verify_authorized_windows(&*self.credentials, &self.config, username, password)
+    }
+
+    #[cfg(test)]
+    pub fn use_test_credentials(&mut self, entries: &[(&str, &str, bool)]) {
+        self.credentials = Box::new(auth::TestCredentialValidator::new(entries));
     }
 
     fn load_instances(store: &Store) -> Result<Vec<Instance>, ServiceError> {
@@ -911,9 +947,8 @@ impl ServiceCore {
         match request.method.as_str() {
             "hello" => self.handle_hello(request),
             "list" => self.handle_list(request),
-            "setup_password" => self.handle_setup_password(request),
             "authenticate" => self.handle_authenticate(connection_id, request, now_ms),
-            "change_password" => self.handle_change_password(connection_id, request, now_ms),
+            "set_allowed_users" => self.handle_set_allowed_users(connection_id, request, now_ms),
             "add_profile" => self.handle_add_profile(connection_id, request, now_ms),
             "update_profile" => self.handle_update_profile(connection_id, request, now_ms),
             "remove_profile" => self.handle_remove_profile(connection_id, request, now_ms),
@@ -980,9 +1015,9 @@ impl ServiceCore {
             request.id,
             json!({
                 "owner": self.owner_sid,
-                "has_password": self.store.auth_path().is_file(),
                 "api_bind": self.config.api_bind,
                 "remote_base_url": self.config.remote_base_url,
+                "allowed_windows_users": self.config.allowed_windows_users,
                 "profiles": self.config.profiles,
                 "instances": self.instances,
             }),
@@ -995,42 +1030,11 @@ impl ServiceCore {
             json!({
                 "api_bind": self.config.api_bind,
                 "remote_base_url": self.config.remote_base_url,
+                "allowed_windows_users": self.config.allowed_windows_users,
                 "profiles": self.config.profiles,
                 "instances": self.instances,
             }),
         )
-    }
-
-    fn handle_setup_password(&mut self, request: &Request) -> Response {
-        let Some(password) = request.params.get("password").and_then(Value::as_str) else {
-            return Response::error(request.id, ErrorCode::Invalid, "password is required");
-        };
-        if self.store.auth_path().exists() {
-            return Response::error(
-                request.id,
-                ErrorCode::Conflict,
-                "sandbox administrator password is already configured",
-            );
-        }
-        if let Err(error) = auth::setup_password(&self.store, password) {
-            return match error {
-                AuthError::InvalidPassword(message) => {
-                    Response::error(request.id, ErrorCode::Invalid, message)
-                }
-                AuthError::AlreadyConfigured => Response::error(
-                    request.id,
-                    ErrorCode::Conflict,
-                    "sandbox administrator password is already configured",
-                ),
-                other => Response::error(request.id, ErrorCode::Internal, other.to_string()),
-            };
-        }
-        let event = AuditEvent::new(AuditEventKind::AuthSuccess, self.actor(), "ok")
-            .detail("sandbox administrator password set up");
-        if let Err(error) = self.record_audit(event) {
-            return Self::error_response(request.id, error);
-        }
-        Response::ok(request.id, json!({"ok": true}))
     }
 
     fn handle_authenticate(
@@ -1047,24 +1051,30 @@ impl ServiceCore {
             }
             return Self::rate_limited_error(request.id, remaining);
         }
+        let Some(username) = request.params.get("username").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "username is required");
+        };
         let Some(password) = request.params.get("password").and_then(Value::as_str) else {
             return Response::error(request.id, ErrorCode::Invalid, "password is required");
         };
-        match auth::verify_stored_password(&self.store, password) {
-            Ok(true) => {
+        match self.verify_windows_credentials(username, password) {
+            Ok(user) => {
                 self.limiter.record_success(AuthPurpose::Management);
                 let expires_at = self.grants.grant(connection_id, now_ms);
                 let event = AuditEvent::new(AuditEventKind::AuthSuccess, self.actor(), "ok")
-                    .detail("management authentication succeeded");
+                    .detail(format!(
+                        "management authentication succeeded for {}",
+                        user.qualified_name()
+                    ));
                 if let Err(error) = self.record_audit(event) {
                     return Self::error_response(request.id, error);
                 }
                 Response::ok(request.id, json!({"grant_expires_at": expires_at}))
             }
-            Ok(false) => {
+            Err(AuthError::InvalidCredentials | AuthError::NotAuthorized) => {
                 let cooldown = self.limiter.record_failure(AuthPurpose::Management, now_ms);
                 let event = AuditEvent::new(AuditEventKind::AuthFailure, self.actor(), "failed")
-                    .detail("management authentication failed");
+                    .detail("management Windows authentication failed");
                 if let Err(error) = self.record_audit(event) {
                     return Self::error_response(request.id, error);
                 }
@@ -1073,20 +1083,26 @@ impl ServiceCore {
                     Ok(()) => Response::error(
                         request.id,
                         ErrorCode::AuthFailed,
-                        "Sandbox administrator password is incorrect.",
+                        "Windows administrator credentials are incorrect or not authorized.",
                     ),
                 }
             }
-            Err(AuthError::NoPasswordConfigured) => Response::error(
-                request.id,
-                ErrorCode::Conflict,
-                "sandbox administrator password is not configured",
-            ),
-            Err(error) => Response::error(request.id, ErrorCode::Internal, error.to_string()),
+            Err(AuthError::Windows(message)) => {
+                let event = AuditEvent::new(AuditEventKind::AuthFailure, self.actor(), "failed")
+                    .detail(format!("Windows credential validation error: {message}"));
+                if let Err(error) = self.record_audit(event) {
+                    return Self::error_response(request.id, error);
+                }
+                Response::error(
+                    request.id,
+                    ErrorCode::Internal,
+                    "Windows credential validation failed",
+                )
+            }
         }
     }
 
-    fn handle_change_password(
+    fn handle_set_allowed_users(
         &mut self,
         connection_id: u64,
         request: &Request,
@@ -1095,60 +1111,46 @@ impl ServiceCore {
         if let Err(error) = self.grants.check(connection_id, now_ms) {
             return Self::error_response(request.id, error);
         }
-        let Some(current) = request.params.get("current").and_then(Value::as_str) else {
-            return Response::error(
-                request.id,
-                ErrorCode::Invalid,
-                "current password is required",
-            );
+        let Some(items) = request.params.get("users").and_then(Value::as_array) else {
+            return Response::error(request.id, ErrorCode::Invalid, "users array is required");
         };
-        let Some(new_password) = request.params.get("new").and_then(Value::as_str) else {
-            return Response::error(request.id, ErrorCode::Invalid, "new password is required");
-        };
-        if let Err(remaining) = self.limiter.check(AuthPurpose::Management, now_ms) {
-            let event = AuditEvent::new(AuditEventKind::AuthFailure, self.actor(), "rate_limited")
-                .detail("password change during cooldown");
-            if let Err(error) = self.record_audit(event) {
+        let mut users: Vec<String> = Vec::new();
+        for item in items {
+            let Some(raw) = item.as_str() else {
+                return Response::error(
+                    request.id,
+                    ErrorCode::Invalid,
+                    "users must contain only string account names",
+                );
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || users
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            {
+                continue;
+            }
+            users.push(trimmed.to_string());
+        }
+        let previous = self.config.allowed_windows_users.clone();
+        if users != previous {
+            self.config.allowed_windows_users = users;
+            if let Err(error) = self.config.validate() {
+                self.config.allowed_windows_users = previous;
+                return Response::error(request.id, ErrorCode::Invalid, error);
+            }
+            let event = AuditEvent::new(AuditEventKind::ProfileChange, self.actor(), "ok")
+                .detail("allowed Windows users updated");
+            if let Err(error) = self.persist_config(event) {
+                self.config.allowed_windows_users = previous;
                 return Self::error_response(request.id, error);
             }
-            return Self::rate_limited_error(request.id, remaining);
         }
-        match auth::change_password(&self.store, current, new_password) {
-            Ok(()) => {
-                self.limiter.record_success(AuthPurpose::Management);
-                let event = AuditEvent::new(AuditEventKind::AuthSuccess, self.actor(), "ok")
-                    .detail("sandbox administrator password changed");
-                if let Err(error) = self.record_audit(event) {
-                    return Self::error_response(request.id, error);
-                }
-                Response::ok(request.id, json!({"ok": true}))
-            }
-            Err(AuthError::WrongPassword) => {
-                let cooldown = self.limiter.record_failure(AuthPurpose::Management, now_ms);
-                let event = AuditEvent::new(AuditEventKind::AuthFailure, self.actor(), "failed")
-                    .detail("password change rejected: current password incorrect");
-                if let Err(error) = self.record_audit(event) {
-                    return Self::error_response(request.id, error);
-                }
-                match cooldown {
-                    Err(remaining) => Self::rate_limited_error(request.id, remaining),
-                    Ok(()) => Response::error(
-                        request.id,
-                        ErrorCode::AuthFailed,
-                        "Current password is incorrect.",
-                    ),
-                }
-            }
-            Err(AuthError::InvalidPassword(message)) => {
-                Response::error(request.id, ErrorCode::Invalid, message)
-            }
-            Err(AuthError::NoPasswordConfigured) => Response::error(
-                request.id,
-                ErrorCode::Conflict,
-                "sandbox administrator password is not configured",
-            ),
-            Err(error) => Response::error(request.id, ErrorCode::Internal, error.to_string()),
-        }
+        Response::ok(
+            request.id,
+            json!({"allowed_windows_users": self.config.allowed_windows_users}),
+        )
     }
 
     fn persist_config(&self, event: AuditEvent) -> Result<(), ServiceError> {
@@ -1628,6 +1630,9 @@ impl ServiceCore {
         let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
             return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
         };
+        let Some(username) = request.params.get("username").and_then(Value::as_str) else {
+            return Response::error(request.id, ErrorCode::Invalid, "username is required");
+        };
         let Some(password) = request.params.get("password").and_then(Value::as_str) else {
             return Response::error(request.id, ErrorCode::Invalid, "password is required");
         };
@@ -1651,17 +1656,20 @@ impl ServiceCore {
         let session_id = self.instances[index].record.session_id;
         let pid = self.instances[index].record.pid;
         let desktop_name = self.instances[index].record.desktop_name.clone();
+        let username = username.to_string();
         let password = password.to_string();
+        let credentials = &*self.credentials;
+        let config = &self.config;
         let verified =
             match applock::unlock_with_password(&mut self.limiter, &password, now_ms, |candidate| {
-                auth::verify_stored_password(&self.store, candidate).unwrap_or(false)
+                verify_authorized_windows(credentials, config, &username, candidate).is_ok()
             }) {
                 Ok(()) => true,
                 Err(applock::UnlockError::WrongPassword) => {
                     let event =
                         AuditEvent::new(AuditEventKind::AuthFailure, &self.owner_sid, "failed")
                             .profile(profile_id)
-                            .detail("unlock failed: incorrect sandbox administrator password");
+                            .detail("unlock failed: incorrect or unauthorized Windows credentials");
                     let _ = self.record_audit(event);
                     return Response::error(request.id, ErrorCode::AuthFailed, "Unlock failed");
                 }
@@ -5097,13 +5105,18 @@ mod tests {
     }
 
     #[test]
-    fn service_auth_flow_rate_limit_and_password_change() {
+    fn service_windows_auth_flow_rate_limit_realtime_password_and_allowed_users() {
         let temp = TempDir::new("flow");
         let store = Store::new(&temp.0);
-        let mut core = ServiceCore::new(OWNER.to_string(), store).unwrap();
+        let mut core = ServiceCore::new(OWNER.to_string(), store.clone()).unwrap();
         let now = 5_000_000u64;
+        core.use_test_credentials(&[
+            ("Admin", "correct horse battery", true),
+            ("Guest", "guest password", false),
+            ("OtherAdmin", "other password", true),
+        ]);
 
-        // Hello requires protocol 1.
+        // Hello requires protocol 1 and no longer advertises a local Husk password.
         let bad_hello = Request::new(1, "hello", json!({"protocol": 2}));
         let response = core.handle_request(1, &bad_hello, now);
         assert!(!response.ok);
@@ -5113,38 +5126,32 @@ mod tests {
         assert!(response.ok);
         let result = response.result.unwrap();
         assert_eq!(result["owner"], OWNER);
-        assert_eq!(result["has_password"], false);
+        assert!(result.get("has_password").is_none());
+        assert_eq!(result["allowed_windows_users"], json!([]));
 
-        // Weak password rejected; valid setup succeeds once.
-        let weak = Request::new(3, "setup_password", json!({"password": "short"}));
-        assert_eq!(
-            core.handle_request(1, &weak, now).error.unwrap().code,
-            ErrorCode::Invalid
-        );
-        let setup = Request::new(
-            4,
-            "setup_password",
+        // Authentication requires a username, not only a password.
+        let no_user = Request::new(
+            3,
+            "authenticate",
             json!({"password": "correct horse battery"}),
         );
-        assert!(core.handle_request(1, &setup, now).ok);
-        assert_eq!(
-            core.handle_request(1, &setup, now).error.unwrap().code,
-            ErrorCode::Conflict
-        );
+        let error = core.handle_request(1, &no_user, now).error.unwrap();
+        assert_eq!(error.code, ErrorCode::Invalid);
+        assert!(error.message.contains("username"));
 
-        // change_password needs a grant first.
-        let change = Request::new(
-            5,
-            "change_password",
-            json!({"current": "correct horse battery", "new": "a new long password"}),
-        );
+        // Changing allowed users needs a grant.
+        let set_users = Request::new(4, "set_allowed_users", json!({"users": ["Admin"]}));
         assert_eq!(
-            core.handle_request(1, &change, now).error.unwrap().code,
+            core.handle_request(1, &set_users, now).error.unwrap().code,
             ErrorCode::AuthRequired
         );
 
-        // Five failures start a 30-second cooldown; correct password is refused during it.
-        let wrong = Request::new(6, "authenticate", json!({"password": "wrong password!!"}));
+        // Five failures start a 30-second cooldown; the correct credentials are refused during it.
+        let wrong = Request::new(
+            5,
+            "authenticate",
+            json!({"username": "Admin", "password": "wrong password!!"}),
+        );
         for _ in 0..4 {
             let response = core.handle_request(1, &wrong, now);
             assert_eq!(response.error.unwrap().code, ErrorCode::AuthFailed);
@@ -5152,51 +5159,108 @@ mod tests {
         let response = core.handle_request(1, &wrong, now);
         assert_eq!(response.error.unwrap().code, ErrorCode::RateLimited);
         let correct = Request::new(
-            7,
+            6,
             "authenticate",
-            json!({"password": "correct horse battery"}),
+            json!({"username": "Admin", "password": "correct horse battery"}),
         );
         let response = core.handle_request(1, &correct, now + 100);
         let error = response.error.unwrap();
         assert_eq!(error.code, ErrorCode::RateLimited);
         assert!(error.message.contains("30 seconds"));
 
-        // After the cooldown, the correct password creates a connection-bound grant.
+        // After the cooldown, correct Windows credentials create a connection-bound grant.
         let response = core.handle_request(1, &correct, now + 30_000);
         assert!(response.ok);
         let grant_expires = response.result.unwrap()["grant_expires_at"]
             .as_u64()
             .unwrap();
         assert_eq!(grant_expires, now + 30_000 + GRANT_TTL_MS);
-        // A different connection does not inherit the grant.
+        let first_grant_expires = grant_expires;
         assert_eq!(
-            core.handle_request(2, &change, now + 30_001)
+            core.handle_request(2, &set_users, now + 30_001)
                 .error
                 .unwrap()
                 .code,
             ErrorCode::AuthRequired
         );
 
-        // Wrong current password via change_password is rate-limited and does not change state.
-        let wrong_change = Request::new(
+        // A valid non-administrator password is rejected without revealing which part failed.
+        let guest = Request::new(
+            7,
+            "authenticate",
+            json!({"username": "Guest", "password": "guest password"}),
+        );
+        let response = core.handle_request(3, &guest, now + 30_001);
+        let error = response.error.unwrap();
+        assert_eq!(error.code, ErrorCode::AuthFailed);
+        assert!(error.message.contains("incorrect or not authorized"));
+
+        // Changing the Windows password takes effect on the very next authentication.
+        core.use_test_credentials(&[
+            ("Admin", "new windows password", true),
+            ("OtherAdmin", "other password", true),
+        ]);
+        let old_password = Request::new(
             8,
-            "change_password",
-            json!({"current": "wrong current pass", "new": "a new long password"}),
+            "authenticate",
+            json!({"username": "Admin", "password": "correct horse battery"}),
+        );
+        let response = core.handle_request(4, &old_password, now + 30_002);
+        assert_eq!(response.error.unwrap().code, ErrorCode::AuthFailed);
+        let new_password = Request::new(
+            9,
+            "authenticate",
+            json!({"username": "Admin", "password": "new windows password"}),
+        );
+        assert!(core.handle_request(4, &new_password, now + 30_004).ok);
+
+        // The allowed-users list restricts which Windows administrators may sign in.
+        let allowed = core.handle_request(
+            1,
+            &Request::new(10, "set_allowed_users", json!({"users": ["OtherAdmin"]})),
+            now + 30_005,
+        );
+        assert!(allowed.ok, "{:?}", allowed.error);
+        assert_eq!(
+            core.config.allowed_windows_users,
+            vec!["OtherAdmin".to_string()]
         );
         assert_eq!(
-            core.handle_request(1, &wrong_change, now + 30_001)
+            store.load_config().unwrap().allowed_windows_users,
+            vec!["OtherAdmin".to_string()]
+        );
+        let admin_denied = Request::new(
+            11,
+            "authenticate",
+            json!({"username": "Admin", "password": "new windows password"}),
+        );
+        assert_eq!(
+            core.handle_request(3, &admin_denied, now + 30_006)
                 .error
                 .unwrap()
                 .code,
             ErrorCode::AuthFailed
         );
-        // Correct current password replaces the verifier atomically.
-        assert!(core.handle_request(1, &change, now + 30_002).ok);
-        assert!(!auth::verify_stored_password(&core.store, "correct horse battery").unwrap());
-        assert!(auth::verify_stored_password(&core.store, "a new long password").unwrap());
-        // Grant expiry blocks further management actions 5 minutes later.
+        let other_allowed = Request::new(
+            12,
+            "authenticate",
+            json!({"username": "OtherAdmin", "password": "other password"}),
+        );
+        assert!(core.handle_request(3, &other_allowed, now + 30_007).ok);
+        let invalid_users = core.handle_request(
+            1,
+            &Request::new(13, "set_allowed_users", json!({"users": ["bad\nname"]})),
+            now + 30_008,
+        );
+        assert_eq!(invalid_users.error.unwrap().code, ErrorCode::Invalid);
         assert_eq!(
-            core.handle_request(1, &change, now + 30_002 + GRANT_TTL_MS)
+            core.config.allowed_windows_users,
+            vec!["OtherAdmin".to_string()]
+        );
+
+        // Grant expiry blocks further management actions five minutes later.
+        assert_eq!(
+            core.handle_request(1, &set_users, first_grant_expires + 1)
                 .error
                 .unwrap()
                 .code,
@@ -5208,8 +5272,9 @@ mod tests {
         assert!(log.contains("\"auth_failure\""));
         assert!(log.contains("\"auth_success\""));
         assert!(!log.contains("correct horse battery"));
-        assert!(!log.contains("a new long password"));
+        assert!(!log.contains("new windows password"));
         assert!(!log.contains("wrong password"));
+        assert!(!log.contains("guest password"));
     }
 
     #[test]
@@ -5266,16 +5331,11 @@ mod tests {
             now,
         );
         assert_eq!(unauth.error.unwrap().code, ErrorCode::AuthRequired);
-        let setup = Request::new(
-            2,
-            "setup_password",
-            json!({"password": "correct horse battery"}),
-        );
-        assert!(core.handle_request(1, &setup, now).ok);
+        core.use_test_credentials(&[("Admin", "correct horse battery", true)]);
         let auth = Request::new(
             3,
             "authenticate",
-            json!({"password": "correct horse battery"}),
+            json!({"username": "Admin", "password": "correct horse battery"}),
         );
         assert!(core.handle_request(1, &auth, now + 1).ok);
         let invalid = core.handle_request(
@@ -5346,16 +5406,11 @@ mod tests {
         assert_eq!(unauth.error.unwrap().code, ErrorCode::AuthRequired);
         assert!(!backup_path.exists());
 
-        let setup = Request::new(
-            2,
-            "setup_password",
-            json!({"password": "correct horse battery"}),
-        );
-        assert!(core.handle_request(1, &setup, now).ok);
+        core.use_test_credentials(&[("Admin", "correct horse battery", true)]);
         let auth = Request::new(
             3,
             "authenticate",
-            json!({"password": "correct horse battery"}),
+            json!({"username": "Admin", "password": "correct horse battery"}),
         );
         assert!(core.handle_request(1, &auth, now + 1).ok);
         let backup = core.handle_request(
@@ -5512,16 +5567,11 @@ mod tests {
             "original existing"
         );
 
-        let setup = Request::new(
-            4,
-            "setup_password",
-            json!({"password": "correct horse battery"}),
-        );
-        assert!(core.handle_request(1, &setup, now).ok);
+        core.use_test_credentials(&[("Admin", "correct horse battery", true)]);
         let auth = Request::new(
             5,
             "authenticate",
-            json!({"password": "correct horse battery"}),
+            json!({"username": "Admin", "password": "correct horse battery"}),
         );
         assert!(core.handle_request(1, &auth, now + 1).ok);
 

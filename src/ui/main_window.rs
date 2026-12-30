@@ -41,11 +41,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::model::{IdentityMode, Instance, InstanceState, LaunchMode, NetworkPolicy, Profile};
 use crate::ui::win;
 use crate::ui::{
-    ADD_APPLICATION, APPLOCK, BEST_EFFORT_DISCLAIMER, CHANGE_IDENTITY_MODE, CURRENT_PASSWORD,
-    DELETE_SANDBOX_DATA, DELETE_WINDOWS_USER, IDLE_TIMEOUT_MINUTES, LAUNCHER_ONLY,
-    LOADING_APPLICATIONS, NEW_PASSWORD, NO_APPLICATIONS, ProfileForm, RESET_SANDBOX_DATA,
-    SET_ADMIN_PASSWORD, SHARED_IDENTITY, UiClient, error_message, profile_identity_badge,
-    profile_mode_badge,
+    ADD_APPLICATION, APPLOCK, BEST_EFFORT_DISCLAIMER, CHANGE_IDENTITY_MODE, DELETE_SANDBOX_DATA,
+    DELETE_WINDOWS_USER, IDLE_TIMEOUT_MINUTES, LAUNCHER_ONLY, LOADING_APPLICATIONS,
+    NO_APPLICATIONS, ProfileForm, RESET_SANDBOX_DATA, SHARED_IDENTITY, UiClient, error_message,
+    profile_identity_badge, profile_mode_badge,
 };
 
 const CLASS_NAME: &str = "HuskMainWindow";
@@ -60,7 +59,7 @@ const IDC_EDIT: i32 = 111;
 const IDC_REMOVE: i32 = 112;
 const IDC_VFS: i32 = 113;
 const IDC_CHANGE_IDENTITY: i32 = 114;
-const IDC_CHANGE_PASSWORD: i32 = 115;
+const IDC_ALLOWED_USERS: i32 = 115;
 const IDC_RESET: i32 = 116;
 const IDC_DELETE: i32 = 117;
 const IDC_LAUNCH: i32 = 120;
@@ -113,9 +112,9 @@ const SETTINGS_BASE: i32 = 81;
 struct AppState {
     client: Option<UiClient>,
     owner: String,
-    has_password: bool,
     api_bind: String,
     remote_base_url: String,
+    allowed_windows_users: Vec<String>,
     profiles: Vec<Profile>,
     instances: Vec<Instance>,
     grant_expires_at: Option<u64>,
@@ -129,9 +128,9 @@ impl AppState {
         Self {
             client: None,
             owner: String::new(),
-            has_password: false,
             api_bind: "127.0.0.1:8765".to_string(),
             remote_base_url: String::new(),
+            allowed_windows_users: Vec::new(),
             profiles: Vec::new(),
             instances: Vec::new(),
             grant_expires_at: None,
@@ -299,11 +298,7 @@ fn create_main_controls(hwnd: HWND) {
     let sandbox = menu_popup(&[
         (MF_STRING, IDC_SETTINGS, "&Remote / API settings..."),
         (MF_SEPARATOR, 0, ""),
-        (
-            MF_STRING,
-            IDC_CHANGE_PASSWORD,
-            "Sandbox &administrator password...",
-        ),
+        (MF_STRING, IDC_ALLOWED_USERS, "Allowed Windows &users..."),
     ]);
     let menu = unsafe { CreateMenu() };
     if !menu.is_null() {
@@ -534,7 +529,6 @@ fn connect_and_load(hwnd: HWND, app: &mut AppState) {
         }
     };
     app.owner = hello["owner"].as_str().unwrap_or_default().to_string();
-    app.has_password = hello["has_password"].as_bool().unwrap_or(false);
     app.api_bind = hello["api_bind"]
         .as_str()
         .unwrap_or("127.0.0.1:8765")
@@ -543,21 +537,14 @@ fn connect_and_load(hwnd: HWND, app: &mut AppState) {
         .as_str()
         .unwrap_or_default()
         .to_string();
+    app.allowed_windows_users =
+        serde_json::from_value(hello["allowed_windows_users"].clone()).unwrap_or_default();
     app.profiles = serde_json::from_value(hello["profiles"].clone()).unwrap_or_default();
     app.instances = serde_json::from_value(hello["instances"].clone()).unwrap_or_default();
     app.loading = false;
     app.error = None;
     apply_list(hwnd, app);
     drain_ui_events(hwnd, app);
-
-    if !app.has_password
-        && let Some(client) = app.client.as_mut()
-    {
-        let client_ptr: *mut UiClient = client;
-        if run_password_dialog(hwnd, client_ptr, PasswordMode::Setup).is_some() {
-            app.has_password = true;
-        }
-    }
 }
 
 fn reload(hwnd: HWND, app: &mut AppState) {
@@ -575,6 +562,8 @@ fn reload(hwnd: HWND, app: &mut AppState) {
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
+            app.allowed_windows_users =
+                serde_json::from_value(value["allowed_windows_users"].clone()).unwrap_or_default();
             app.profiles = serde_json::from_value(value["profiles"].clone()).unwrap_or_default();
             app.instances = serde_json::from_value(value["instances"].clone()).unwrap_or_default();
             app.error = None;
@@ -610,14 +599,18 @@ fn poll_service(hwnd: HWND, app: &mut AppState) {
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
+            let allowed_windows_users: Vec<String> =
+                serde_json::from_value(value["allowed_windows_users"].clone()).unwrap_or_default();
             if profiles != app.profiles
                 || instances != app.instances
                 || api_bind != app.api_bind
                 || remote_base_url != app.remote_base_url
+                || allowed_windows_users != app.allowed_windows_users
                 || app.error.is_some()
             {
                 app.api_bind = api_bind;
                 app.remote_base_url = remote_base_url;
+                app.allowed_windows_users = allowed_windows_users;
                 app.profiles = profiles;
                 app.instances = instances;
                 app.error = None;
@@ -826,7 +819,7 @@ fn update_selection_details(hwnd: HWND, app: &AppState) {
     let enabled = [
         (IDC_ADD, connected),
         (IDC_SETTINGS, connected),
-        (IDC_CHANGE_PASSWORD, connected),
+        (IDC_ALLOWED_USERS, connected),
         (IDC_LAUNCH, connected && selected.is_some()),
         (IDC_TERMINATE, connected && selected.is_some() && active),
         (IDC_VFS, connected && selected.is_some() && isolated),
@@ -1590,15 +1583,6 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
             }
         }
         IDC_SETTINGS => {
-            if !app.has_password {
-                message_box(
-                    hwnd,
-                    "Set the sandbox administrator password first.",
-                    "Husk",
-                    MB_OK,
-                );
-                return;
-            }
             if !ensure_admin_grant(hwnd, app) {
                 return;
             }
@@ -1632,28 +1616,22 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
                 }
             }
         }
-        IDC_CHANGE_PASSWORD => {
-            if !app.has_password {
-                if let Some(client) = app.client.as_mut() {
-                    let client_ptr: *mut UiClient = client;
-                    if run_password_dialog(hwnd, client_ptr, PasswordMode::Setup).is_some() {
-                        app.has_password = true;
-                        apply_list(hwnd, app);
-                    }
-                }
-                return;
-            }
+        IDC_ALLOWED_USERS => {
             if !ensure_admin_grant(hwnd, app) {
                 return;
             }
             if let Some(client) = app.client.as_mut() {
                 let client_ptr: *mut UiClient = client;
-                if run_password_dialog(hwnd, client_ptr, PasswordMode::Change).is_some() {
+                let current = app.allowed_windows_users.join(", ");
+                if let Some(value) = run_allowed_users_dialog(hwnd, client_ptr, &current) {
+                    app.allowed_windows_users =
+                        serde_json::from_value(value["allowed_windows_users"].clone())
+                            .unwrap_or_default();
                     message_box(
                         hwnd,
-                        "Sandbox administrator password changed.",
+                        "Allowed Windows users updated.\n\nLeave the list blank to allow any member of the local Administrators group.",
                         "Husk",
-                        MB_OK,
+                        MB_OK | MB_ICONINFORMATION,
                     );
                 }
             }
@@ -1706,7 +1684,7 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
 }
 
 /// Launches a stopped profile or switches to an already-running isolated sandbox. A locked
-/// sandbox prompts for the sandbox administrator password before unlocking and switching.
+/// sandbox prompts for Windows administrator credentials before unlocking and switching.
 fn activate_profile(hwnd: HWND, app: &mut AppState, profile: &Profile) {
     match send_request(
         app,
@@ -1814,7 +1792,7 @@ fn ensure_admin_grant(hwnd: HWND, app: &mut AppState) -> bool {
         return false;
     };
     let client_ptr: *mut UiClient = client;
-    match run_password_dialog(hwnd, client_ptr, PasswordMode::Authenticate) {
+    match run_windows_login_dialog(hwnd, client_ptr) {
         Some(value) => {
             app.grant_expires_at = value.get("grant_expires_at").and_then(Value::as_u64);
             true
@@ -2337,7 +2315,7 @@ fn run_settings_dialog(
     win::set_text(win::hwnd_from_id(hwnd, SETTINGS_BIND), current);
     label(
         hwnd,
-        "Default: 127.0.0.1:8765 (this machine only). Use 0.0.0.0:8765 or a LAN IP to open the per-container remote viewer from another device. HTTP carries the admin password/token: use only a trusted LAN/VPN or TLS reverse proxy. Changes apply immediately.",
+        "Default: 127.0.0.1:8765 (this machine only). Use 0.0.0.0:8765 or a LAN IP to open the per-container remote viewer from another device. HTTP carries Windows administrator credentials/tokens: use only a trusted LAN/VPN or TLS reverse proxy. Changes apply immediately.",
         s(16),
         s(74),
         s(520),
@@ -2454,68 +2432,68 @@ unsafe extern "system" fn settings_wndproc(
     }
 }
 
-// ---------- Password dialog ----------
+// ---------- Windows administrator sign-in dialog ----------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PasswordMode {
-    Setup,
-    Authenticate,
-    Change,
-}
-
-struct PasswordDialogState {
+struct WindowsLoginDialogState {
     client: *mut UiClient,
-    mode: PasswordMode,
     result: Option<Value>,
 }
 
-const PASSWORD_CLASS: &str = "HuskPasswordDialog";
+const WINDOWS_LOGIN_CLASS: &str = "HuskWindowsLoginDialog";
 
-fn run_password_dialog(parent: HWND, client: *mut UiClient, mode: PasswordMode) -> Option<Value> {
-    register_dialog_class(PASSWORD_CLASS, password_wndproc).ok()?;
+fn run_windows_login_dialog(parent: HWND, client: *mut UiClient) -> Option<Value> {
+    register_dialog_class(WINDOWS_LOGIN_CLASS, windows_login_wndproc).ok()?;
     let s = |value: i32| win::dpi_scale(parent, value);
-    let (title, prompts): (&str, Vec<(&str, i32)>) = match &mode {
-        PasswordMode::Setup => (
-            SET_ADMIN_PASSWORD,
-            vec![
-                ("Sandbox administrator password", PW_FIELD1),
-                ("Confirm password", PW_FIELD2),
-            ],
-        ),
-        PasswordMode::Authenticate => (
-            "Sandbox administrator password",
-            vec![("Sandbox administrator password", PW_FIELD1)],
-        ),
-        PasswordMode::Change => (
-            "Change sandbox administrator password",
-            vec![(CURRENT_PASSWORD, PW_FIELD1), (NEW_PASSWORD, PW_FIELD2)],
-        ),
-    };
-    let hwnd = create_dialog(parent, PASSWORD_CLASS, title, s(440), s(280), 0).ok()?;
-    let mut y = s(16);
-    label(hwnd, title, s(16), y, s(408), s(22));
-    y += s(32);
-    for (prompt, id) in &prompts {
-        label(hwnd, prompt, s(16), y, s(408), s(20));
-        y += s(24);
-        edit(hwnd, *id, s(16), y, s(408), s(24), true, false);
-        y += s(32);
-    }
-    label_id(hwnd, "", DLG_ERROR, s(16), s(176), s(408), s(44));
-    button(hwnd, "OK", DLG_OK, s(220), s(232), s(90), s(28), true);
+    let hwnd = create_dialog(
+        parent,
+        WINDOWS_LOGIN_CLASS,
+        "Windows administrator sign-in",
+        s(440),
+        s(316),
+        0,
+    )
+    .ok()?;
+    label(
+        hwnd,
+        "Sign in with a Windows local administrator account",
+        s(16),
+        s(14),
+        s(408),
+        s(22),
+    );
+    label(
+        hwnd,
+        "Windows username (user or PC\\user)",
+        s(16),
+        s(44),
+        s(408),
+        s(20),
+    );
+    edit(hwnd, PW_FIELD1, s(16), s(66), s(408), s(24), false, false);
+    label(hwnd, "Windows password", s(16), s(100), s(408), s(20));
+    edit(hwnd, PW_FIELD2, s(16), s(122), s(408), s(24), true, false);
+    label(
+        hwnd,
+        "Validation is live against Windows, so a changed Windows password takes effect immediately. The account must belong to the local Administrators group.",
+        s(16),
+        s(156),
+        s(408),
+        s(42),
+    );
+    label_id(hwnd, "", DLG_ERROR, s(16), s(200), s(408), s(44));
+    button(hwnd, "OK", DLG_OK, s(220), s(264), s(90), s(28), true);
     button(
         hwnd,
         "Cancel",
         DLG_CANCEL,
         s(322),
-        s(232),
+        s(264),
         s(90),
         s(28),
         false,
     );
-    let state = Box::into_raw(Box::new(PasswordDialogState {
+    let state = Box::into_raw(Box::new(WindowsLoginDialogState {
         client,
-        mode,
         result: None,
     }));
     win::set_user_data(hwnd, state as isize);
@@ -2524,13 +2502,13 @@ fn run_password_dialog(parent: HWND, client: *mut UiClient, mode: PasswordMode) 
     state.result
 }
 
-unsafe extern "system" fn password_wndproc(
+unsafe extern "system" fn windows_login_wndproc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let pointer = win::user_data(hwnd) as *mut PasswordDialogState;
+    let pointer = win::user_data(hwnd) as *mut WindowsLoginDialogState;
     if pointer.is_null() {
         return win::default_proc(hwnd, msg, wparam, lparam);
     }
@@ -2541,7 +2519,7 @@ unsafe extern "system" fn password_wndproc(
                 match id {
                     DLG_OK => {
                         let state = unsafe { &mut *pointer };
-                        password_submit(hwnd, state);
+                        windows_login_submit(hwnd, state);
                     }
                     DLG_CANCEL => {
                         // SAFETY: closing the dialog ends its modal loop.
@@ -2566,38 +2544,23 @@ unsafe extern "system" fn password_wndproc(
     }
 }
 
-fn password_submit(hwnd: HWND, state: &mut PasswordDialogState) {
-    let first = win::get_text_and_wipe(win::hwnd_from_id(hwnd, PW_FIELD1));
-    let mut second = match &state.mode {
-        PasswordMode::Authenticate => String::new(),
-        PasswordMode::Setup | PasswordMode::Change => {
-            win::get_text_and_wipe(win::hwnd_from_id(hwnd, PW_FIELD2))
-        }
-    };
-    let result = match &state.mode {
-        PasswordMode::Setup => {
-            if first != second {
-                Err("Passwords do not match.".to_string())
-            } else {
-                unsafe {
-                    client_request(state.client, "setup_password", json!({"password": first}))
-                }
-            }
-        }
-        PasswordMode::Authenticate => unsafe {
-            client_request(state.client, "authenticate", json!({"password": first}))
-        },
-        PasswordMode::Change => unsafe {
+fn windows_login_submit(hwnd: HWND, state: &mut WindowsLoginDialogState) {
+    let username = win::get_text(win::hwnd_from_id(hwnd, PW_FIELD1));
+    let mut password = win::get_text_and_wipe(win::hwnd_from_id(hwnd, PW_FIELD2));
+    let result = if username.trim().is_empty() {
+        Err("Enter the Windows username.".to_string())
+    } else if password.is_empty() {
+        Err("Enter the Windows password.".to_string())
+    } else {
+        unsafe {
             client_request(
                 state.client,
-                "change_password",
-                json!({"current": first, "new": second}),
+                "authenticate",
+                json!({"username": username.trim(), "password": password}),
             )
-        },
+        }
     };
-    let mut first = first;
-    win::wipe_string(&mut first);
-    win::wipe_string(&mut second);
+    win::wipe_string(&mut password);
     match result {
         Ok(value) => {
             state.result = Some(value);
@@ -2608,12 +2571,158 @@ fn password_submit(hwnd: HWND, state: &mut PasswordDialogState) {
         }
         Err(message) => {
             show_dialog_error(hwnd, DLG_ERROR, &message);
-            let field = win::hwnd_from_id(hwnd, PW_FIELD1);
-            // SAFETY: focus returns to the first password field after a failed attempt.
+            let field = win::hwnd_from_id(hwnd, PW_FIELD2);
+            // SAFETY: focus returns to the password field after a failed attempt.
             unsafe {
                 SetFocus(field);
             }
         }
+    }
+}
+
+// ---------- Allowed Windows users dialog ----------
+
+const ALLOWED_FIELD: i32 = 90;
+
+struct AllowedUsersDialogState {
+    client: *mut UiClient,
+    result: Option<Value>,
+}
+
+const ALLOWED_USERS_CLASS: &str = "HuskAllowedUsersDialog";
+
+fn split_allowed_users(raw: &str) -> Vec<String> {
+    let mut users: Vec<String> = Vec::new();
+    for part in raw.split([',', ';', '\n', '\r']) {
+        let trimmed = part.trim();
+        if !trimmed.is_empty()
+            && !users
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            users.push(trimmed.to_string());
+        }
+    }
+    users
+}
+
+fn run_allowed_users_dialog(parent: HWND, client: *mut UiClient, current: &str) -> Option<Value> {
+    register_dialog_class(ALLOWED_USERS_CLASS, allowed_users_wndproc).ok()?;
+    let s = |value: i32| win::dpi_scale(parent, value);
+    let hwnd = create_dialog(
+        parent,
+        ALLOWED_USERS_CLASS,
+        "Allowed Windows users",
+        s(560),
+        s(260),
+        0,
+    )
+    .ok()?;
+    label(
+        hwnd,
+        "Allowed Windows users (comma-separated)",
+        s(16),
+        s(14),
+        s(520),
+        s(20),
+    );
+    edit(
+        hwnd,
+        ALLOWED_FIELD,
+        s(16),
+        s(38),
+        s(520),
+        s(24),
+        false,
+        false,
+    );
+    win::set_text(win::hwnd_from_id(hwnd, ALLOWED_FIELD), current);
+    label(
+        hwnd,
+        "Use Windows account names such as PC\\Administrator or Administrator. Leave blank to allow any member of the local Administrators group. Each sign-in is validated live against Windows; this list only restricts which local administrators are accepted.",
+        s(16),
+        s(74),
+        s(520),
+        s(64),
+    );
+    label_id(hwnd, "", DLG_ERROR, s(16), s(146), s(520), s(44));
+    button(hwnd, "Save", DLG_OK, s(340), s(210), s(90), s(28), true);
+    button(
+        hwnd,
+        "Cancel",
+        DLG_CANCEL,
+        s(444),
+        s(210),
+        s(90),
+        s(28),
+        false,
+    );
+    let state = Box::into_raw(Box::new(AllowedUsersDialogState {
+        client,
+        result: None,
+    }));
+    win::set_user_data(hwnd, state as isize);
+    win::modal_loop(hwnd, parent);
+    let state = unsafe { Box::from_raw(state) };
+    state.result
+}
+
+unsafe extern "system" fn allowed_users_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let pointer = win::user_data(hwnd) as *mut AllowedUsersDialogState;
+    if pointer.is_null() {
+        return win::default_proc(hwnd, msg, wparam, lparam);
+    }
+    match msg {
+        WM_COMMAND => {
+            let id = win::lo_word(wparam) as i32;
+            if win::hi_word(wparam) == BN_CLICKED {
+                match id {
+                    DLG_OK => {
+                        let state = unsafe { &mut *pointer };
+                        let raw = win::get_text(win::hwnd_from_id(hwnd, ALLOWED_FIELD));
+                        let users = split_allowed_users(&raw);
+                        match unsafe {
+                            client_request(
+                                state.client,
+                                "set_allowed_users",
+                                json!({"users": users}),
+                            )
+                        } {
+                            Ok(value) => {
+                                state.result = Some(value);
+                                // SAFETY: closing the dialog ends its modal loop.
+                                unsafe {
+                                    win::close_modal(hwnd);
+                                }
+                            }
+                            Err(message) => show_dialog_error(hwnd, DLG_ERROR, &message),
+                        }
+                    }
+                    DLG_CANCEL => {
+                        // SAFETY: closing the dialog ends its modal loop.
+                        unsafe {
+                            win::close_modal(hwnd);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            // SAFETY: closing the dialog ends its modal loop.
+            unsafe {
+                win::close_modal(hwnd);
+            }
+            0
+        }
+        WM_CTLCOLORSTATIC => win::static_color_proc(hwnd, msg, wparam, lparam),
+        _ => win::default_proc(hwnd, msg, wparam, lparam),
     }
 }
 

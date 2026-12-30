@@ -369,6 +369,27 @@ fn default_api_bind() -> String {
     "127.0.0.1:8765".to_string()
 }
 
+fn validate_allowed_windows_users(users: &[String]) -> Result<(), String> {
+    let mut normalized: Vec<String> = Vec::with_capacity(users.len());
+    for user in users {
+        let trimmed = user.trim();
+        if trimmed.is_empty() {
+            return Err("allowed Windows user names must not be empty".into());
+        }
+        if trimmed.len() > 256 || trimmed.chars().any(|c| c.is_control()) {
+            return Err(format!("invalid allowed Windows user name: {trimmed}"));
+        }
+        if normalized
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            return Err(format!("duplicate allowed Windows user name: {trimmed}"));
+        }
+        normalized.push(trimmed.to_string());
+    }
+    Ok(())
+}
+
 pub fn validate_remote_base_url(value: &str) -> Result<(), String> {
     let value = value.trim();
     if value.is_empty() {
@@ -420,6 +441,8 @@ pub struct Config {
     #[serde(default)]
     pub remote_base_url: String,
     #[serde(default)]
+    pub allowed_windows_users: Vec<String>,
+    #[serde(default)]
     pub removed_profiles: Vec<RemovedProfile>,
 }
 
@@ -433,6 +456,7 @@ impl Config {
             system_components_version: default_system_components_version(),
             api_bind: default_api_bind(),
             remote_base_url: String::new(),
+            allowed_windows_users: Vec::new(),
             removed_profiles: Vec::new(),
         }
     }
@@ -460,6 +484,7 @@ impl Config {
             );
         }
         validate_remote_base_url(&self.remote_base_url)?;
+        validate_allowed_windows_users(&self.allowed_windows_users)?;
         for profile in &self.profiles {
             profile.validate()?;
         }

@@ -358,6 +358,20 @@ mod tests {
         ));
         bad_base.remote_base_url = "https://vnc.example.com".into();
         assert!(store.save_config(&bad_base).is_ok());
+
+        let mut bad_users = Config::new("S-1-5-21-42".into());
+        bad_users.allowed_windows_users = vec!["".into()];
+        assert!(matches!(
+            store.save_config(&bad_users),
+            Err(ConfigError::Validation(_))
+        ));
+        bad_users.allowed_windows_users = vec!["Admin".into(), "admin".into()];
+        assert!(matches!(
+            store.save_config(&bad_users),
+            Err(ConfigError::Validation(_))
+        ));
+        bad_users.allowed_windows_users = vec!["PC\\Admin".into()];
+        assert!(store.save_config(&bad_users).is_ok());
     }
 
     #[test]

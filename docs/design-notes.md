@@ -253,21 +253,24 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   would require privileged virtual-disk plumbing and break the project's no-VM boundary. The
   single-file `.huskbackup` archive is the supported disk-like image for export/backup/restore.
   **Trap — Do not treat `.huskbackup` as a live mount or move the package root onto a virtual disk.
-- **Decision — The management HTTP API defaults to loopback with administrator-password
-  authentication** (`src/api.rs`, `src/service.rs`, `src/model.rs`). `huskd` binds `127.0.0.1:8765`
-  by default (`Config.api_bind` can be set to another `IP:port`), serves `/openapi.json`, `/docs`
-  (Swagger UI assets from unpkg), `/health`, `/api/applications*`, and `/api/rpc` for the same
-  framed-JSON management methods. Non-public routes require the sandbox administrator password as
-  a Bearer token, use the shared management rate limiter, audit failed attempts, and construct a
-  short-lived synthetic connection grant. **Why — local automation and OpenAPI/Swagger discovery
-  without exposing the management surface by default; an explicit `api_bind` lets a LAN client
-  reach the per-container remote viewer without changing service code. **Trap — Do not bind the
-  listener to a non-loopback address by default, skip rate limiting/auditing, log passwords, or
-  expose remote display without the design below.
+- **Decision — The management HTTP API defaults to loopback with Windows administrator
+  authentication** (`src/api.rs`, `src/auth.rs`, `src/service.rs`, `src/model.rs`). `huskd` binds
+  `127.0.0.1:8765` by default (`Config.api_bind` can be set to another `IP:port`), serves
+  `/openapi.json`, `/docs` (Swagger UI assets from unpkg), `/health`, `/api/applications*`, and
+  `/api/rpc` for the same framed-JSON management methods. Non-public routes require Windows local
+  administrator credentials as HTTP Basic (`username:password`), validate them live against
+  Windows with `LogonUserW` on every request, enforce local Administrators membership plus the
+  optional `allowed_windows_users` list, use the shared management rate limiter, audit failed
+  attempts, and construct a short-lived synthetic connection grant. No Husk password hash is
+  stored; `auth.json` from older releases is ignored. **Why — the Windows administrator password
+  already exists and changes in Windows, so live validation avoids a stale Husk password copy and
+  keeps one authority for who may administer the sandbox. **Trap — Do not cache or store Windows
+  passwords, skip rate limiting/auditing, log credentials, or bind the listener to a non-loopback
+  address by default.
 - **Decision — Each container can be viewed and controlled through a per-container web remote
   viewer, never the host desktop** (`src/session.rs`, `src/service.rs`, `src/api.rs`, `src/remote.rs`).
   `GET /remote/{profile_id}` serves a self-contained HTML canvas viewer; starting a session
-  (administrator password via `POST /api/applications/{id}/remote/start`) issues a per-profile random
+  (Windows administrator credentials via HTTP Basic to `POST /api/applications/{id}/remote/start`) issues a per-profile random
   token and switches to that running isolated instance's `HuskSandbox-*` desktop. The session host
   captures only that desktop via GDI in a worker thread attached to it, diffs 64x64 tiles, encodes
   changed tiles (or a full frame for the initial/dense update) as lossless zlib-compressed RGB

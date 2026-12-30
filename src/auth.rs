@@ -2,213 +2,349 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 
-use argon2::password_hash::{
-    PasswordHash, PasswordHasher, PasswordVerifier, SaltString, errors::Error as PhcError,
-};
-use argon2::{Algorithm, Argon2, Params, Version};
-use serde::{Deserialize, Serialize};
-
-use crate::config::{ConfigError, Store};
-
-/// Password bounds from the design: at least 12 Unicode scalar values, at most 256 bytes.
-pub const MIN_PASSWORD_CHARS: usize = 12;
-pub const MAX_PASSWORD_BYTES: usize = 256;
-
-/// Argon2id parameters fixed by the design.
-pub const ARGON2_MEMORY_KIB: u32 = 64 * 1024;
-pub const ARGON2_TIME_COST: u32 = 3;
-pub const ARGON2_PARALLELISM: u32 = 1;
-pub const SALT_LEN: usize = 16;
-
 pub const RATE_LIMIT_MAX_FAILURES: usize = 5;
 pub const RATE_LIMIT_WINDOW_MS: u64 = 5 * 60 * 1000;
 pub const RATE_LIMIT_BASE_COOLDOWN_MS: u64 = 30 * 1000;
 pub const RATE_LIMIT_MAX_COOLDOWN_MS: u64 = 300 * 1000;
 
-pub const AUTH_SCHEMA_VERSION: u32 = 1;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsUser {
+    pub account: String,
+    pub domain: String,
+    pub is_admin: bool,
+}
+
+impl WindowsUser {
+    pub fn qualified_name(&self) -> String {
+        if self.domain.is_empty() || self.domain == "." {
+            self.account.clone()
+        } else {
+            format!("{}\\{}", self.domain, self.account)
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum AuthError {
-    InvalidPassword(String),
-    WrongPassword,
-    NoPasswordConfigured,
-    AlreadyConfigured,
-    Phc(String),
-    Io(io::Error),
-    Config(ConfigError),
+    InvalidCredentials,
+    NotAuthorized,
+    Windows(String),
 }
 
 impl fmt::Display for AuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AuthError::InvalidPassword(message) => write!(f, "{message}"),
-            AuthError::WrongPassword => write!(f, "password is incorrect"),
-            AuthError::NoPasswordConfigured => {
-                write!(f, "sandbox administrator password is not configured")
+            AuthError::InvalidCredentials => write!(f, "Windows username or password is incorrect"),
+            AuthError::NotAuthorized => {
+                write!(f, "Windows account is not an allowed local administrator")
             }
-            AuthError::AlreadyConfigured => {
-                write!(f, "sandbox administrator password is already configured")
+            AuthError::Windows(message) => {
+                write!(f, "Windows credential validation failed: {message}")
             }
-            AuthError::Phc(error) => write!(f, "password hash error: {error}"),
-            AuthError::Io(error) => write!(f, "io error: {error}"),
-            AuthError::Config(error) => write!(f, "{error}"),
         }
     }
 }
 
 impl std::error::Error for AuthError {}
 
-impl From<io::Error> for AuthError {
-    fn from(value: io::Error) -> Self {
-        AuthError::Io(value)
+pub trait CredentialValidator: Send + Sync {
+    fn validate(&self, username: &str, password: &str) -> Result<WindowsUser, AuthError>;
+}
+
+/// Parses a Windows account name into the user and domain arguments for LogonUserW.
+pub fn parse_windows_username(raw: &str) -> Result<(String, Option<String>), AuthError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(|c| c.is_control()) {
+        return Err(AuthError::InvalidCredentials);
+    }
+    if let Some((domain, user)) = trimmed.split_once('\\') {
+        let domain = domain.trim();
+        let user = user.trim();
+        if domain.is_empty() || user.is_empty() || user.contains('\\') {
+            return Err(AuthError::InvalidCredentials);
+        }
+        return Ok((user.to_string(), Some(domain.to_string())));
+    }
+    if let Some((user, domain)) = trimmed.rsplit_once('@') {
+        if user.is_empty() || domain.is_empty() {
+            return Err(AuthError::InvalidCredentials);
+        }
+        return Ok((trimmed.to_string(), None));
+    }
+    Ok((trimmed.to_string(), Some(".".to_string())))
+}
+
+pub fn allowed_user_matches(entry: &str, user: &WindowsUser) -> bool {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return false;
+    }
+    let (entry_domain, entry_account) = match entry.split_once('\\') {
+        Some((domain, account)) => (Some(domain.trim()), account.trim()),
+        None => (None, entry),
+    };
+    if !entry_account.eq_ignore_ascii_case(&user.account) {
+        return false;
+    }
+    match entry_domain {
+        None => true,
+        Some(domain) => domain == "." || domain.eq_ignore_ascii_case(&user.domain),
     }
 }
 
-impl From<ConfigError> for AuthError {
-    fn from(value: ConfigError) -> Self {
-        AuthError::Config(value)
-    }
+pub struct WindowsCredentialValidator;
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AuthFile {
-    pub schema_version: u32,
-    /// Argon2id PHC string carrying the algorithm, parameters, 16-byte salt, and verifier.
-    pub phc: String,
-}
-
-pub fn validate_password(password: &str) -> Result<(), AuthError> {
-    if password.chars().count() < MIN_PASSWORD_CHARS {
-        return Err(AuthError::InvalidPassword(format!(
-            "password must contain at least {MIN_PASSWORD_CHARS} characters"
-        )));
-    }
-    if password.len() > MAX_PASSWORD_BYTES {
-        return Err(AuthError::InvalidPassword(format!(
-            "password must not exceed {MAX_PASSWORD_BYTES} bytes"
-        )));
-    }
-    Ok(())
-}
-
-fn random_bytes(buffer: &mut [u8]) -> Result<(), AuthError> {
-    #[cfg(windows)]
+fn token_is_administrator(
+    token: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<bool, AuthError> {
+    use crate::launcher::OwnedHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Security::{
+        CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx, SECURITY_MAX_SID_SIZE,
+        SecurityImpersonation, TOKEN_QUERY, TokenImpersonation, WinBuiltinAdministratorsSid,
+    };
+    let mut impersonation: HANDLE = std::ptr::null_mut();
+    // SAFETY: token is an open handle and impersonation is a valid out pointer.
+    if unsafe {
+        DuplicateTokenEx(
+            token,
+            TOKEN_QUERY,
+            std::ptr::null(),
+            SecurityImpersonation,
+            TokenImpersonation,
+            &mut impersonation,
+        )
+    } == 0
     {
-        use windows_sys::Win32::Security::Cryptography::{
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+        return Err(AuthError::Windows(format!(
+            "cannot duplicate token: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: impersonation is a newly opened handle owned by the wrapper.
+    let impersonation = unsafe { OwnedHandle::from_raw(impersonation) }
+        .ok_or_else(|| AuthError::Windows("duplicated token handle is invalid".into()))?;
+    let mut sid_buffer = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut sid_size = SECURITY_MAX_SID_SIZE;
+    // SAFETY: sid_buffer is writable for SECURITY_MAX_SID_SIZE bytes.
+    if unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            std::ptr::null_mut(),
+            sid_buffer.as_mut_ptr() as *mut core::ffi::c_void,
+            &mut sid_size,
+        )
+    } == 0
+    {
+        return Err(AuthError::Windows(
+            "cannot create Administrators group SID".into(),
+        ));
+    }
+    let mut is_member: windows_sys::core::BOOL = 0;
+    // SAFETY: impersonation is open and sid_buffer holds the Administrators SID.
+    if unsafe {
+        CheckTokenMembership(
+            impersonation.raw(),
+            sid_buffer.as_mut_ptr() as *mut core::ffi::c_void,
+            &mut is_member,
+        )
+    } == 0
+    {
+        return Err(AuthError::Windows(format!(
+            "cannot check Administrators membership: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(is_member != 0)
+}
+
+fn token_account(
+    token: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<(String, String), AuthError> {
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, LookupAccountSidW, SID_NAME_USE, TOKEN_USER, TokenUser,
+    };
+    let mut needed = 0u32;
+    // SAFETY: null buffer with zero length queries the required size.
+    unsafe {
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 {
+        return Err(AuthError::Windows(format!(
+            "cannot query token user: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let mut buffer = vec![0u8; needed as usize];
+    // SAFETY: buffer is valid for needed bytes and token is open.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr() as *mut core::ffi::c_void,
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(AuthError::Windows(format!(
+            "cannot read token user: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: buffer holds a TOKEN_USER written by GetTokenInformation.
+    let token_user = unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const TOKEN_USER) };
+    let sid = token_user.User.Sid;
+    let mut name_len = 0u32;
+    let mut domain_len = 0u32;
+    let mut sid_type: SID_NAME_USE = 0;
+    // SAFETY: sid is valid; null buffers query required lengths.
+    unsafe {
+        LookupAccountSidW(
+            std::ptr::null(),
+            sid,
+            std::ptr::null_mut(),
+            &mut name_len,
+            std::ptr::null_mut(),
+            &mut domain_len,
+            &mut sid_type,
+        );
+    }
+    if name_len == 0 {
+        return Err(AuthError::Windows(format!(
+            "cannot look up token account: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let mut name = vec![0u16; name_len as usize];
+    let mut domain = vec![0u16; domain_len.max(1) as usize];
+    // SAFETY: name/domain buffers are valid for their declared sizes.
+    if unsafe {
+        LookupAccountSidW(
+            std::ptr::null(),
+            sid,
+            name.as_mut_ptr(),
+            &mut name_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut sid_type,
+        )
+    } == 0
+    {
+        return Err(AuthError::Windows(format!(
+            "cannot resolve token account: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let account = String::from_utf16_lossy(&name[..(name_len as usize).min(name.len())])
+        .trim_end_matches('\0')
+        .to_string();
+    let domain = String::from_utf16_lossy(&domain[..(domain_len as usize).min(domain.len())])
+        .trim_end_matches('\0')
+        .to_string();
+    Ok((account, domain))
+}
+
+impl CredentialValidator for WindowsCredentialValidator {
+    fn validate(&self, username: &str, password: &str) -> Result<WindowsUser, AuthError> {
+        use crate::launcher::OwnedHandle;
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCOUNT_DISABLED, ERROR_ACCOUNT_LOCKED_OUT, ERROR_ACCOUNT_RESTRICTION,
+            ERROR_INVALID_LOGON_HOURS, ERROR_INVALID_WORKSTATION, ERROR_LOGON_FAILURE,
+            ERROR_PASSWORD_EXPIRED, ERROR_PASSWORD_MUST_CHANGE, HANDLE,
         };
-        // SAFETY: buffer is valid for writes of buffer.len() bytes and the flag requests the
-        // system-preferred RNG, which accepts a null algorithm handle.
-        let status = unsafe {
-            BCryptGenRandom(
-                std::ptr::null_mut(),
-                buffer.as_mut_ptr(),
-                buffer.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        use windows_sys::Win32::Security::{
+            LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, LogonUserW,
+        };
+        if password.contains('\0') {
+            return Err(AuthError::InvalidCredentials);
+        }
+        let (user, domain) = parse_windows_username(username)?;
+        let user_wide = wide(&user);
+        let domain_wide = domain.as_deref().map(wide);
+        let mut password_wide = wide(password);
+        let mut raw_token: HANDLE = std::ptr::null_mut();
+        let domain_ptr = domain_wide
+            .as_deref()
+            .map_or(std::ptr::null(), |value| value.as_ptr());
+        // SAFETY: all strings are NUL-terminated UTF-16 and raw_token is an out pointer.
+        let ok = unsafe {
+            LogonUserW(
+                user_wide.as_ptr(),
+                domain_ptr,
+                password_wide.as_ptr(),
+                LOGON32_LOGON_INTERACTIVE,
+                LOGON32_PROVIDER_DEFAULT,
+                &mut raw_token,
             )
         };
-        if status < 0 {
-            return Err(AuthError::Phc(format!(
-                "BCryptGenRandom failed with status {status:#x}"
-            )));
+        password_wide.fill(0);
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            let code = error.raw_os_error().unwrap_or(0) as u32;
+            return Err(match code {
+                ERROR_LOGON_FAILURE
+                | ERROR_ACCOUNT_RESTRICTION
+                | ERROR_ACCOUNT_DISABLED
+                | ERROR_ACCOUNT_LOCKED_OUT
+                | ERROR_PASSWORD_EXPIRED
+                | ERROR_PASSWORD_MUST_CHANGE
+                | ERROR_INVALID_LOGON_HOURS
+                | ERROR_INVALID_WORKSTATION => AuthError::InvalidCredentials,
+                _ => AuthError::Windows(format!("LogonUserW failed: {error}")),
+            });
         }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        use std::io::Read;
-        let mut file = std::fs::File::open("/dev/urandom")?;
-        file.read_exact(buffer)?;
-        Ok(())
-    }
-}
-
-fn argon2() -> Result<Argon2<'static>, AuthError> {
-    let params = Params::new(
-        ARGON2_MEMORY_KIB,
-        ARGON2_TIME_COST,
-        ARGON2_PARALLELISM,
-        Some(32),
-    )
-    .map_err(|error| AuthError::Phc(error.to_string()))?;
-    Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
-}
-
-pub fn hash_password(password: &str) -> Result<String, AuthError> {
-    validate_password(password)?;
-    let mut salt = [0u8; SALT_LEN];
-    random_bytes(&mut salt)?;
-    let salt = SaltString::encode_b64(&salt).map_err(|error| AuthError::Phc(error.to_string()))?;
-    let hash = argon2()?
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|error| AuthError::Phc(error.to_string()))?;
-    Ok(hash.to_string())
-}
-
-pub fn verify_password(password: &str, phc: &str) -> Result<bool, AuthError> {
-    let parsed =
-        PasswordHash::new(phc).map_err(|error: PhcError| AuthError::Phc(error.to_string()))?;
-    match Argon2::default().verify_password(password.as_bytes(), &parsed) {
-        Ok(()) => Ok(true),
-        Err(PhcError::Password) => Ok(false),
-        Err(error) => Err(AuthError::Phc(error.to_string())),
+        // SAFETY: raw_token is a newly opened handle owned by the wrapper.
+        let token = unsafe { OwnedHandle::from_raw(raw_token) }
+            .ok_or_else(|| AuthError::Windows("LogonUserW returned an invalid token".into()))?;
+        let is_admin = token_is_administrator(token.raw())?;
+        let (account, domain) = token_account(token.raw())?;
+        Ok(WindowsUser {
+            account,
+            domain,
+            is_admin,
+        })
     }
 }
 
-pub fn has_password(store: &Store) -> bool {
-    store.auth_path().is_file()
+#[cfg(test)]
+pub struct TestCredentialValidator {
+    entries: Vec<(String, String, bool)>,
 }
 
-pub fn load_auth(store: &Store) -> Result<Option<AuthFile>, AuthError> {
-    let path = store.auth_path();
-    if !path.exists() {
-        return Ok(None);
+#[cfg(test)]
+impl TestCredentialValidator {
+    pub fn new(entries: &[(&str, &str, bool)]) -> Self {
+        Self {
+            entries: entries
+                .iter()
+                .map(|(user, password, admin)| ((*user).into(), (*password).into(), *admin))
+                .collect(),
+        }
     }
-    let auth: AuthFile = store.load_json(&path)?;
-    if auth.schema_version != AUTH_SCHEMA_VERSION {
-        return Err(AuthError::Phc(format!(
-            "unsupported auth schema version {}",
-            auth.schema_version
-        )));
+}
+
+#[cfg(test)]
+impl CredentialValidator for TestCredentialValidator {
+    fn validate(&self, username: &str, password: &str) -> Result<WindowsUser, AuthError> {
+        let Some((_, _, is_admin)) = self
+            .entries
+            .iter()
+            .find(|(user, pass, _)| user.eq_ignore_ascii_case(username.trim()) && pass == password)
+        else {
+            return Err(AuthError::InvalidCredentials);
+        };
+        let (account, domain) = parse_windows_username(username)?;
+        Ok(WindowsUser {
+            account,
+            domain: domain.unwrap_or_default(),
+            is_admin: *is_admin,
+        })
     }
-    Ok(Some(auth))
-}
-
-fn save_auth(store: &Store, phc: String) -> Result<(), AuthError> {
-    store.save_json(
-        &store.auth_path(),
-        &AuthFile {
-            schema_version: AUTH_SCHEMA_VERSION,
-            phc,
-        },
-    )?;
-    Ok(())
-}
-
-/// First-run setup: refused after `auth.json` exists.
-pub fn setup_password(store: &Store, password: &str) -> Result<(), AuthError> {
-    if store.auth_path().exists() {
-        return Err(AuthError::AlreadyConfigured);
-    }
-    let phc = hash_password(password)?;
-    store.ensure_layout()?;
-    save_auth(store, phc)
-}
-
-/// Change requires the current password; the new verifier replaces the old one only on success.
-pub fn change_password(store: &Store, current: &str, new: &str) -> Result<(), AuthError> {
-    let auth = load_auth(store)?.ok_or(AuthError::NoPasswordConfigured)?;
-    validate_password(new)?;
-    if !verify_password(current, &auth.phc)? {
-        return Err(AuthError::WrongPassword);
-    }
-    let phc = hash_password(new)?;
-    save_auth(store, phc)
-}
-
-pub fn verify_stored_password(store: &Store, password: &str) -> Result<bool, AuthError> {
-    let auth = load_auth(store)?.ok_or(AuthError::NoPasswordConfigured)?;
-    verify_password(password, &auth.phc)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -309,92 +445,43 @@ fn remaining_seconds(until_ms: u64, now_ms: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Store;
-    use std::fs;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0);
-            let path = std::env::temp_dir()
-                .join(format!("husk-auth-{tag}-{}-{nanos}", std::process::id()));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
-    fn password_length_rules() {
-        assert!(validate_password("short").is_err());
-        assert!(validate_password("elevenchars").is_err());
-        assert!(validate_password("twelve chars").is_ok());
-        let too_long = "a".repeat(MAX_PASSWORD_BYTES + 1);
-        assert!(validate_password(&too_long).is_err());
-        let max = "a".repeat(MAX_PASSWORD_BYTES);
-        assert!(validate_password(&max).is_ok());
-        // 12 Unicode scalar values, even with multi-byte characters.
-        assert!(validate_password("éééééééééééé").is_ok());
-    }
-
-    #[test]
-    fn argon2id_hash_and_verify() {
-        let password = "correct horse battery";
-        let phc = hash_password(password).unwrap();
-        assert!(phc.starts_with("$argon2id$v=19$m=65536,t=3,p=1$"));
-        // 16-byte salt encodes to 22 base64 characters without padding.
-        let salt_part = phc.split('$').nth(4).unwrap();
-        assert_eq!(salt_part.len(), 22);
-        assert!(verify_password(password, &phc).unwrap());
-        assert!(!verify_password("wrong password!!", &phc).unwrap());
-
-        // Fresh salt each time.
-        let other = hash_password(password).unwrap();
-        assert_ne!(phc, other);
-    }
-
-    #[test]
-    fn setup_once_and_change_requires_current() {
-        let temp = TempDir::new("change");
-        let store = Store::new(&temp.0);
-        assert!(!has_password(&store));
-
-        let first = "first password 123";
-        setup_password(&store, first).unwrap();
-        assert!(has_password(&store));
+    fn username_parses_local_domain_and_upn_forms() {
+        assert_eq!(
+            parse_windows_username("Administrator").unwrap(),
+            ("Administrator".into(), Some(".".into()))
+        );
+        assert_eq!(
+            parse_windows_username("PC01\\Admin").unwrap(),
+            ("Admin".into(), Some("PC01".into()))
+        );
+        assert_eq!(
+            parse_windows_username("admin@example.com").unwrap(),
+            ("admin@example.com".into(), None)
+        );
         assert!(matches!(
-            setup_password(&store, "another password 1"),
-            Err(AuthError::AlreadyConfigured)
+            parse_windows_username(" "),
+            Err(AuthError::InvalidCredentials)
         ));
-
-        let raw = fs::read_to_string(store.auth_path()).unwrap();
-        assert!(!raw.contains(first));
-        assert!(!raw.contains("another password"));
-        assert!(raw.contains("$argon2id$"));
-
-        let second = "second password 456";
         assert!(matches!(
-            change_password(&store, "wrong current pass", second),
-            Err(AuthError::WrongPassword)
+            parse_windows_username("PC01\\"),
+            Err(AuthError::InvalidCredentials)
         ));
-        assert!(verify_stored_password(&store, first).unwrap());
+    }
 
-        change_password(&store, first, second).unwrap();
-        assert!(!verify_stored_password(&store, first).unwrap());
-        assert!(verify_stored_password(&store, second).unwrap());
-        let raw = fs::read_to_string(store.auth_path()).unwrap();
-        assert!(!raw.contains(second));
+    #[test]
+    fn allowed_user_matching_accepts_bare_or_qualified_local_account() {
+        let user = WindowsUser {
+            account: "Admin".into(),
+            domain: "PC01".into(),
+            is_admin: true,
+        };
+        assert!(allowed_user_matches("admin", &user));
+        assert!(allowed_user_matches("pc01\\ADMIN", &user));
+        assert!(allowed_user_matches(".\\Admin", &user));
+        assert!(!allowed_user_matches("OTHERPC\\Admin", &user));
+        assert!(!allowed_user_matches("Other", &user));
     }
 
     #[test]

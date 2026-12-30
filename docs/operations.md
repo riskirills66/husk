@@ -57,9 +57,9 @@ users, including the owner, reach it through the service rather than directly.
 
 | Path | Contents |
 |---|---|
-| `config.json` | Schema version 1 config: `owner_sid`, profiles, `permitted_read_only_resources`, `system_components_version`, removed-profile tombstones, `cleanup_required` flags. |
+| `config.json` | Schema version 1 config: `owner_sid`, profiles, `permitted_read_only_resources`, `system_components_version`, `api_bind`, `remote_base_url`, `allowed_windows_users`, removed-profile tombstones, `cleanup_required` flags. |
 | `config.json.bak`, `auth.json.bak` | One-deep backups written by `huskd install` and `huskd repair` before the corresponding live files are changed. |
-| `auth.json` | Argon2id PHC verifier for the sandbox administrator password. No plaintext password. |
+| `auth.json` | Legacy Argon2id verifier from older releases; ignored by current Windows-authentication builds. |
 | `secrets.bin` | DPAPI LocalMachine-protected random passwords for dedicated sandbox users, keyed by profile ID. Only decryptable on the same machine. |
 | `state/instances.json` | Launch records for running or locked instances, used for recovery after a service crash or restart. |
 | `state/history.jsonl` | Append-only launch history, one JSON record per ended instance; rotated like the audit log. |
@@ -113,11 +113,14 @@ Explorer's token, registers the service with that owner SID, and adds the Start 
    the service binaries/restarts `huskd` automatically once no sandbox instance is `running` or
    `locked`. The launcher may close briefly at that idle handoff; the helper writes failures to
    `%TEMP%\HuskUpdate-error.log`.
-4. Launch **Husk Sandbox Launcher** from the Start Menu. On the first connection without
-   `auth.json`, the UI asks to set the sandbox administrator password (at least 12 characters, at
-   most 256 bytes). Management actions (profile edits, cleanup, identity changes) require
-   authenticating that password for the connection; the grant lasts five minutes and is revoked
-   when the UI disconnects. Failed attempts are rate-limited and audited.
+4. Launch **Husk Sandbox Launcher** from the Start Menu. There is no Husk-specific password to set:
+   privileged actions prompt for a **Windows local administrator username and password**. Windows
+   validates the credentials live with `LogonUserW` on every sign-in; the password is never stored
+   or hashed by Husk, and a changed Windows password takes effect on the next prompt or HTTP
+   request. The account must be a member of the local Administrators group. **Sandbox → Allowed
+   Windows users...** optionally restricts which local administrators may sign in (blank allows
+   any local Administrator). Grants last five minutes and are revoked when the UI disconnects;
+   failed attempts are rate-limited and audited.
 5. Smoke-test the install: the service should be running, the Start Menu shortcut should open the
    launcher without a console window, and `%ProgramData%\Husk\config.json` plus
    `logs\audit.jsonl` should exist. Create a Launcher-only test profile, launch and terminate it,
@@ -142,9 +145,8 @@ Rollback sequence for a bad release:
    ```
 2. Put back the previous release's `husk.exe`, `huskd.exe`, `husk-session.exe`, and
    `husk_registry.dll` together in the same install directory.
-3. If the bad release changed `config.json` or `auth.json` incompatibly, restore
-   `config.json.bak` / `auth.json.bak` over the live files while the service is stopped. Both are
-   one-deep backups of the previous contents.
+3. If the bad release changed `config.json` incompatibly, restore `config.json.bak` over the live
+   file while the service is stopped. It is a one-deep backup of the previous contents.
 4. Re-register and start the restored release, validating the config first:
    ```powershell
    & 'C:\Program Files\Husk\huskd.exe' repair
@@ -176,21 +178,24 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
 - **Local HTTP API:** while `huskd` is running, OpenAPI is served at
   `http://127.0.0.1:8765/openapi.json` and Swagger UI at `http://127.0.0.1:8765/docs` (Swagger
   assets load from unpkg when online). `/health` and the docs routes are unauthenticated; `/api/*`
-  requires the sandbox administrator password as `Authorization: Bearer <password>` and shares the
-  management rate limiter. `/api/rpc` accepts `{"method":..., "params":...}` for management methods.
+  requires Windows local administrator credentials as HTTP Basic (`Authorization: Basic
+  base64(username:password)`) and validates them live against Windows on every request, sharing
+  the management rate limiter. `/api/rpc` accepts `{"method":..., "params":...}` for management
+  methods. In the launcher, **Sandbox → Allowed Windows users...** edits
+  `allowed_windows_users` (blank allows any local Administrator).
   In the launcher, **Sandbox → Remote / API settings...** edits the listener address
   (`"api_bind"` in `%ProgramData%\Husk\config.json`, default `127.0.0.1:8765`) and the optional
   public VNC URL base (`"remote_base_url"`, for example `https://vnc.example.com`), applying
   listener changes immediately. The public base is used only when copying or displaying the VNC
   URL; point that domain/TLS reverse proxy at the API listener. Set a specific LAN IP or
   `0.0.0.0:8765` only on a trusted network/VPN or behind a TLS reverse proxy, because HTTP carries
-  the admin password/token.
+  the Windows administrator credentials/token.
 - **Per-container web remote viewer:** open
   `http://127.0.0.1:8765/remote/<application-id>` (the unique display name also works, for example
   `/remote/saldo_monitor`; use `http://<lan-ip>:8765/remote/<application-id>` after setting
   `api_bind`). The launcher's **Copy VNC URL** toolbar button and right-click action copy the
-  selected profile's URL (`<remote_base_url>/remote/<profile-id>`, or `http://<api_bind>/remote/<profile-id>` when no public base is set) to the clipboard. Enter the sandbox administrator password; the page opens a WebSocket
-  stream (`/api/applications/<id>/remote/ws?token=...`). The viewer shows one password screen, then
+  selected profile's URL (`<remote_base_url>/remote/<profile-id>`, or `http://<api_bind>/remote/<profile-id>` when no public base is set) to the clipboard. Enter a Windows local administrator username and password; the page opens a WebSocket
+  stream (`/api/applications/<id>/remote/ws?token=...`). The viewer shows one sign-in screen, then
   the remote desktop fills the browser viewport; there are no clipboard buttons because Ctrl+V works
   through the shared Windows clipboard. Framing carries RFB-style binary
   updates with lossless zlib-compressed RGB pixels (64x64 changed tiles, or a full frame initially
@@ -227,9 +232,10 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
 
 ## Backups
 
-- **Automatic**: `huskd.exe install` and `huskd.exe repair` copy an existing `config.json` and
-  `auth.json` to `config.json.bak` and `auth.json.bak` in `%ProgramData%\Husk` before changing
-  them. Each backup is overwritten on the next install/repair, so only one prior version is kept.
+- **Automatic**: `huskd.exe install` and `huskd.exe repair` copy an existing `config.json` (and
+  legacy `auth.json` if present) to `config.json.bak` and `auth.json.bak` in `%ProgramData%\Husk`
+  before changing them. Each backup is overwritten on the next install/repair, so only one prior
+  version is kept.
 - **Not backed up automatically**: `secrets.bin`, `state/instances.json`, `state/history.jsonl`,
   `logs/audit.jsonl`, sandbox directories/hives, AppContainer package folders, and dedicated
   Windows user profiles.
@@ -237,13 +243,17 @@ decrypted on another machine). Rollback with the files above is reversible; a fu
   use a machine/system backup if sandbox package folders and dedicated-user profiles must be
   preserved. Preserve `secrets.bin` with the same machine's DPAPI scope; it cannot be moved to a
   different machine and decrypted.
-- **Restoring the automatic backups**: stop the service, copy `config.json.bak` and/or
-  `auth.json.bak` over the live files, then run `huskd.exe repair` and confirm the service starts
-  and the administrator password is accepted. The unit test
-  `service::tests::backup_and_repair_preflight_and_orphan_cleanup` checks the backup copy and
-  future-schema refusal; no automated live restore test exists.
-- **Forgotten administrator password**: an elevated administrator stops the service, deletes
-  `auth.json`, starts the service, and re-runs first-run setup in the UI. There is no backdoor.
+- **Restoring the automatic backups**: stop the service, copy `config.json.bak` over the live
+  file, then run `huskd.exe repair` and confirm the service starts and Windows administrator
+  sign-in succeeds. The unit test `service::tests::backup_and_repair_preflight_and_orphan_cleanup`
+  checks the backup copy and future-schema refusal; no automated live restore test exists.
+- **Forgotten or changed Windows administrator password**: use the current Windows account
+  password; Husk stores no administrator password and `LogonUserW` checks live credentials on
+  every sign-in and API request. A Windows password change makes the old password fail immediately.
+  If an account is no longer in the allowed list or local Administrators group, sign in with
+  another local administrator and update **Sandbox → Allowed Windows users...**; an elevated
+  administrator can also edit `allowed_windows_users` in `config.json` while the service is stopped.
+  There is no Husk password backdoor.
 
 ## Destructive commands
 

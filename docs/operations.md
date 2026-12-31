@@ -132,8 +132,10 @@ uninstaller shortcuts.
    allowed local Administrator (Windows Hello/PIN works when Windows accepts it). The elevated
    helper's account must be the owner or a local Administrator in **Sandbox → Allowed Windows
    users...** (blank allows any local Administrator). The list is an allowlist, never a grant of
-   administrator rights. Grants last five minutes and are revoked when the UI disconnects;
-   approvals and failures are audited.
+   administrator rights. Switching to or attaching an already-running sandbox screen (**Switch** or
+   **Launch** on an active profile) requires the same grant; the launcher caches
+   `grant_expires_at`, so repeated actions within five minutes do not re-prompt. Grants last five
+   minutes and are revoked when the UI disconnects; approvals and failures are audited.
 5. Smoke-test the install: the service should be running, the Start Menu shortcut should open the
    launcher without a console window, and `%ProgramData%\Husk\config.json` plus
    `logs\audit.jsonl` should exist. Create a Launcher-only test profile, launch and terminate it,

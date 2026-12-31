@@ -134,7 +134,9 @@ the repository loop tests under `scripts/memory` and `scripts/live`.
 2. Select **Add**, choose an executable, and configure its launch mode, identity mode, network
    rules, permitted read-only folders, and optional runtime DLLs. Changes require a UAC approval.
 3. Select the application and choose **Launch**, **Terminate**, **Backup**, **Restore**, **Explorer++
-   VFS**, **Reset**, or **Delete** from the command bar or context menu.
+   VFS**, **Reset**, or **Delete** from the command bar or context menu. Launching a stopped
+   profile is immediate; switching to or attaching an already-running sandbox screen requires UAC
+   approval, reused until the five-minute grant expires.
 4. For automation, open `http://127.0.0.1:8765/docs` for the Swagger UI or
    `http://127.0.0.1:8765/remote/<application-id>` for the web viewer. API and remote login require
    an explicit nonblank `allowed_windows_users` entry for a local administrator account.

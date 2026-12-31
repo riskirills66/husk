@@ -338,13 +338,17 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   `allowed_windows_users` list restricts which accounts); privileged actions launch
   `husk.exe --uac-approve <nonce>` with `ShellExecuteExW(..., "runas")`, and the elevated helper
   records a one-time nonce bound to the launcher's session for 120 seconds. The unprivileged
-  launcher redeems it for a five-minute grant. No Windows password or PIN is handled by the local
-  launcher, so UAC/Windows Hello works for passwordless accounts. Remote HTTP/WebSocket clients
-  cannot trigger local UAC; `POST /api/auth/login` requires a nonblank `allowed_windows_users` list
-  and an enabled local Administrator listed there, validates live with `LogonUserW`, shares the
-  management rate limiter, audits attempts, and returns an in-memory Bearer token. Sessions expire
-  after 5 minutes idle or 6 hours maximum, can be logged out, and are bound to the Windows account;
-  changing the allowed-user list revokes sessions no longer allowed. No Windows password is stored.
+  launcher redeems it for a five-minute grant and caches `grant_expires_at`; switching to or
+  attaching an already-running isolated sandbox screen (`switch`, or `launch` when that profile
+  already has a Running/Locked instance) is grant-gated like settings and unlock, so one UAC
+  approval covers repeated screen attachments until expiry. No Windows password or PIN is handled
+  by the local launcher, so UAC/Windows Hello works for passwordless accounts. Remote
+  HTTP/WebSocket clients cannot trigger local UAC; `POST /api/auth/login` requires a nonblank
+  `allowed_windows_users` list and an enabled local Administrator listed there, validates live
+  with `LogonUserW`, shares the management rate limiter, audits attempts, and returns an in-memory
+  Bearer token. Sessions expire after 5 minutes idle or 6 hours maximum, can be logged out, and
+  are bound to the Windows account; changing the allowed-user list revokes sessions no longer
+  allowed. No Windows password is stored.
   The viewer and Swagger login helper use `/api/auth/login`; `remote_start` issues a per-session
   remote token for the WebSocket. A blank allowed list disables API/remote login while local UAC
   still permits any local Administrator. **Why — UAC/Windows Hello covers local passwordless

@@ -2508,6 +2508,9 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
                 message_box(hwnd, "Select an application first.", "Husk", MB_OK);
                 return;
             };
+            if !ensure_admin_grant(hwnd, app) {
+                return;
+            }
             match send_request(app, "switch", json!({"profile_id": profile.id})) {
                 Ok(_) => reload(hwnd, app),
                 Err(message) => {
@@ -2519,8 +2522,22 @@ fn handle_command_inner(hwnd: HWND, app: &mut AppState, id: i32) {
     }
 }
 
+fn profile_attaches_screen(app: &AppState, profile: &Profile) -> bool {
+    profile.is_isolated()
+        && app.instances.iter().any(|instance| {
+            instance.record.profile_id == profile.id
+                && matches!(
+                    instance.record.state,
+                    InstanceState::Running | InstanceState::Locked
+                )
+        })
+}
+
 /// Launches a stopped profile or switches to an already-running isolated sandbox.
 fn activate_profile(hwnd: HWND, app: &mut AppState, profile: &Profile) {
+    if profile_attaches_screen(app, profile) && !ensure_admin_grant(hwnd, app) {
+        return;
+    }
     match send_request(
         app,
         "launch",
@@ -5144,6 +5161,59 @@ mod tests {
         let unspecified = remote_url("0.0.0.0:8765", "", "profile");
         assert!(unspecified.starts_with("http://"));
         assert!(unspecified.ends_with(":8765/remote/profile"));
+    }
+
+    #[test]
+    fn active_sandbox_screen_attach_is_identified() {
+        let profile = Profile {
+            id: "p1".into(),
+            name: "App".into(),
+            executable: r"C:\App\app.exe".into(),
+            app_id: "app".into(),
+            process_names: vec!["app.exe".into()],
+            helper_rules: vec![],
+            launch_mode: crate::model::LaunchMode::Isolated,
+            identity_mode: Some(crate::model::IdentityMode::ExistingUser),
+            permitted_paths: vec![],
+            runtime_dlls: vec![],
+            network_policy: crate::model::NetworkPolicy::Allow,
+            network_endpoints: vec![],
+            applock: crate::model::AppLockConfig::default(),
+            sandbox_guid: None,
+            dedicated_user_name: None,
+            dedicated_user_sid: None,
+            cleanup_required: false,
+        };
+        let instance = |state| crate::model::Instance {
+            record: crate::model::LaunchRecord {
+                instance_id: "i1".into(),
+                profile_id: "p1".into(),
+                owner_sid: "S-1-5-21-1".into(),
+                session_id: 1,
+                pid: 1,
+                start_time: "2026-01-01T00:00:00Z".into(),
+                launch_mode: crate::model::LaunchMode::Isolated,
+                identity_mode: Some(crate::model::IdentityMode::ExistingUser),
+                identity_sid: None,
+                identity_name: None,
+                appcontainer_sid: None,
+                desktop_name: r"WinSta0\HuskSandbox-test".into(),
+                applock_idle_timeout_ms: 0,
+                applock_enabled: false,
+                state,
+                terminal_status: None,
+            },
+            instance_number: 1,
+            restart_required: false,
+        };
+        let mut app = AppState::new();
+        assert!(!profile_attaches_screen(&app, &profile));
+        app.instances.push(instance(InstanceState::Running));
+        assert!(profile_attaches_screen(&app, &profile));
+        app.instances[0].record.state = InstanceState::Locked;
+        assert!(profile_attaches_screen(&app, &profile));
+        app.instances[0].record.state = InstanceState::Stopped;
+        assert!(!profile_attaches_screen(&app, &profile));
     }
 
     #[test]

@@ -1148,11 +1148,11 @@ impl ServiceCore {
             }
             "set_network" => self.handle_set_network(connection_id, request, now_ms),
             "set_api_bind" => self.handle_set_api_bind(connection_id, request, now_ms),
-            "launch" => self.handle_launch(connection_id, request),
+            "launch" => self.handle_launch(connection_id, request, now_ms),
             "terminate" => self.handle_terminate(connection_id, request),
             "lock" => self.handle_lock(connection_id, request),
             "unlock" => self.handle_unlock(connection_id, request, now_ms),
-            "switch" => self.handle_switch(connection_id, request),
+            "switch" => self.handle_switch(connection_id, request, now_ms),
             "minimize" => self.handle_minimize(connection_id, request),
             "vfs_list" => self.handle_vfs_list(connection_id, request, now_ms),
             "open_vfs_browser" => self.handle_open_vfs_browser(connection_id, request, now_ms),
@@ -2057,7 +2057,10 @@ impl ServiceCore {
         }
     }
 
-    fn handle_switch(&mut self, connection_id: u64, request: &Request) -> Response {
+    fn handle_switch(&mut self, connection_id: u64, request: &Request, now_ms: u64) -> Response {
+        if let Err(error) = self.grants.check(connection_id, now_ms) {
+            return Self::error_response(request.id, error);
+        }
         let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
             return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
         };
@@ -2568,7 +2571,7 @@ impl ServiceCore {
         let _ = self.record_audit(event);
     }
 
-    fn handle_launch(&mut self, connection_id: u64, request: &Request) -> Response {
+    fn handle_launch(&mut self, connection_id: u64, request: &Request, now_ms: u64) -> Response {
         let Some(profile_id) = request.params.get("profile_id").and_then(Value::as_str) else {
             return Response::error(request.id, ErrorCode::Invalid, "profile_id is required");
         };
@@ -2645,6 +2648,14 @@ impl ServiceCore {
             .find(|instance| instance.record.profile_id == profile_id)
             .cloned()
         {
+            let attaches_screen = existing.record.launch_mode == crate::model::LaunchMode::Isolated
+                && matches!(
+                    existing.record.state,
+                    InstanceState::Running | InstanceState::Locked
+                );
+            if attaches_screen && let Err(error) = self.grants.check(connection_id, now_ms) {
+                return Self::error_response(request.id, error);
+            }
             match existing.record.state {
                 InstanceState::Locked => {
                     let Some(index) = self
@@ -5666,6 +5677,77 @@ mod tests {
         assert!(log.contains("\"auth_success\""));
         assert!(log.contains("UAC local management approval granted"));
         assert!(log.contains("local management grant redeemed"));
+    }
+
+    #[test]
+    fn switch_and_attach_require_grant_with_expiry() {
+        let temp = TempDir::new("attach-grant");
+        let store = Store::new(&temp.0);
+        let mut core = ServiceCore::new(OWNER.to_string(), store.clone()).unwrap();
+        core.connections
+            .insert(1, client(OWNER, false, &installed_ui_path()));
+        let now = 9_000_000u64;
+        let switch = Request::new(1, "switch", json!({"profile_id": "missing"}));
+        assert_eq!(
+            core.handle_request(1, &switch, now).error.unwrap().code,
+            ErrorCode::AuthRequired
+        );
+        grant_connection(&mut core, 1, now);
+        assert_eq!(
+            core.handle_request(1, &switch, now).error.unwrap().code,
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            core.handle_request(1, &switch, now + GRANT_TTL_MS)
+                .error
+                .unwrap()
+                .code,
+            ErrorCode::AuthRequired
+        );
+
+        let profile = isolated_profile("p1", "guid-1", IdentityMode::ExistingUser);
+        write_profile_storage(&store, &profile, &temp.0.join("package-p1"), "data");
+        core.config.profiles.push(profile);
+        core.instances.push(Instance {
+            record: crate::model::LaunchRecord {
+                instance_id: "instance-1".into(),
+                profile_id: "p1".into(),
+                owner_sid: OWNER.into(),
+                session_id: 1,
+                pid: 42,
+                start_time: "2026-01-01T00:00:00Z".into(),
+                launch_mode: crate::model::LaunchMode::Isolated,
+                identity_mode: Some(IdentityMode::ExistingUser),
+                identity_sid: None,
+                identity_name: None,
+                appcontainer_sid: None,
+                desktop_name: r"WinSta0\HuskSandbox-test".into(),
+                applock_idle_timeout_ms: 0,
+                applock_enabled: false,
+                state: InstanceState::Running,
+                terminal_status: None,
+            },
+            instance_number: 1,
+            restart_required: false,
+        });
+        let launch = Request::new(2, "launch", json!({"profile_id": "p1", "session_id": 1}));
+        core.grants.revoke(1);
+        assert_eq!(
+            core.handle_request(1, &launch, now).error.unwrap().code,
+            ErrorCode::AuthRequired
+        );
+        grant_connection(&mut core, 1, now);
+        assert_eq!(
+            core.handle_request(1, &launch, now + 1).error.unwrap().code,
+            ErrorCode::SessionUnavailable
+        );
+        assert_eq!(
+            core.handle_request(1, &launch, now + 1 + GRANT_TTL_MS)
+                .error
+                .unwrap()
+                .code,
+            ErrorCode::AuthRequired
+        );
     }
 
     #[test]

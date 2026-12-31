@@ -1269,32 +1269,19 @@ fn revoke_launch_grants(
     }
 }
 
-/// Reads the COFF machine field from a PE file without reading the whole file.
-fn executable_machine(path: &Path) -> Option<u16> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut dos = [0u8; 64];
-    file.read_exact(&mut dos).ok()?;
-    if &dos[..2] != b"MZ" {
-        return None;
+/// Reports whether the created suspended process is a 32-bit (WOW64) target. The file's PE
+/// machine is not authoritative: a .NET AnyCPU image carries an i386 PE32 header but starts
+/// as a 64-bit process on x64 Windows.
+fn process_is_wow64(process: HANDLE) -> Result<bool, LaunchError> {
+    let mut wow64 = 0;
+    // SAFETY: process is an open handle to the created suspended process.
+    if unsafe { windows_sys::Win32::System::Threading::IsWow64Process(process, &mut wow64) } == 0 {
+        return Err(LaunchError::internal(format!(
+            "cannot determine target process architecture: {}",
+            io::Error::last_os_error()
+        )));
     }
-    let pe_offset = u32::from_le_bytes(dos[0x3c..0x40].try_into().ok()?) as u64;
-    file.seek(SeekFrom::Start(pe_offset)).ok()?;
-    let mut coff = [0u8; 6];
-    file.read_exact(&mut coff).ok()?;
-    if &coff[..4] != b"PE\0\0" {
-        return None;
-    }
-    Some(u16::from_le_bytes([coff[4], coff[5]]))
-}
-
-/// Selects the shim matching the executable architecture; i386 uses the 32-bit shim,
-/// every other or unreadable executable uses the 64-bit shim.
-fn shim_file_name(machine: Option<u16>) -> &'static str {
-    match machine {
-        Some(IMAGE_FILE_MACHINE_I386) => SHIM_X86_FILE,
-        _ => SHIM_X64_FILE,
-    }
+    Ok(wow64 != 0)
 }
 
 /// Combines profile-listed runtime DLLs with detected ones, preserving profile order and
@@ -1844,15 +1831,16 @@ fn spawn_process_in_job(
         return Err(error);
     }
     crate::debug_log("spawn: injecting registry shim");
-    let shim_name = shim_file_name(executable_machine(Path::new(&plan.executable)));
-    if package_sid.is_some()
-        && let Err(error) = inject_registry_shim(process.raw(), shim_name)
-    {
-        // SAFETY: process is suspended in the job.
-        unsafe {
-            windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), 1);
+    if package_sid.is_some() {
+        let injected = process_is_wow64(process.raw())
+            .and_then(|target_is_x86| inject_registry_shim(process.raw(), target_is_x86));
+        if let Err(error) = injected {
+            // SAFETY: process is suspended in the job.
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(process.raw(), 1);
+            }
+            return Err(error);
         }
-        return Err(error);
     }
     crate::debug_log("spawn: before_resume callback");
     if let Err(error) = before_resume(process_info.dwProcessId) {
@@ -1894,11 +1882,16 @@ fn spawn_process_in_job(
     })
 }
 
-fn inject_registry_shim(process: HANDLE, shim_name: &str) -> Result<(), LaunchError> {
+fn inject_registry_shim(process: HANDLE, target_is_x86: bool) -> Result<(), LaunchError> {
     let executable = std::env::current_exe()
         .map_err(|error| LaunchError::internal(format!("cannot resolve current exe: {error}")))?;
     let Some(directory) = executable.parent() else {
         return Err(LaunchError::internal("cannot resolve install directory"));
+    };
+    let shim_name = if target_is_x86 {
+        SHIM_X86_FILE
+    } else {
+        SHIM_X64_FILE
     };
     let shim_path = directory.join(shim_name);
     if !shim_path.is_file() {
@@ -1906,7 +1899,7 @@ fn inject_registry_shim(process: HANDLE, shim_name: &str) -> Result<(), LaunchEr
             "{shim_name} is missing; isolated launch fails closed"
         )));
     }
-    let exit_code = run_remote_load_library(process, &shim_path, shim_name == SHIM_X86_FILE)?;
+    let exit_code = run_remote_load_library(process, &shim_path, target_is_x86)?;
     if exit_code == 0 {
         return Err(LaunchError::policy(format!(
             "{shim_name} failed to load in the sandbox process"
@@ -2920,41 +2913,10 @@ mod tests {
     }
 
     #[test]
-    fn shim_file_name_follows_pe_machine() {
-        assert_eq!(shim_file_name(Some(0x14c)), "husk_registry_x86.dll");
-        assert_eq!(shim_file_name(Some(0x8664)), "husk_registry.dll");
-        assert_eq!(shim_file_name(Some(0xaa64)), "husk_registry.dll");
-        assert_eq!(shim_file_name(None), "husk_registry.dll");
-
-        let directory = std::env::temp_dir();
-        let build = |name: &str, machine: u16| -> std::path::PathBuf {
-            let path = directory.join(format!("husk-launcher-{}-{name}.bin", std::process::id()));
-            let mut bytes = vec![0u8; 0x80];
-            bytes[..2].copy_from_slice(b"MZ");
-            bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-            bytes.extend_from_slice(b"PE\0\0");
-            bytes.extend_from_slice(&machine.to_le_bytes());
-            std::fs::write(&path, &bytes).unwrap();
-            path
-        };
-        let x86 = build("x86", 0x14c);
-        let x64 = build("x64", 0x8664);
-        let not_pe = directory.join(format!("husk-launcher-{}-no-pe.bin", std::process::id()));
-        std::fs::write(&not_pe, b"not a PE file").unwrap();
-        assert_eq!(executable_machine(&x86), Some(0x14c));
-        assert_eq!(executable_machine(&x64), Some(0x8664));
-        assert_eq!(executable_machine(&not_pe), None);
-        assert_eq!(
-            shim_file_name(executable_machine(&x86)),
-            "husk_registry_x86.dll"
-        );
-        assert_eq!(
-            shim_file_name(executable_machine(&x64)),
-            "husk_registry.dll"
-        );
-        let _ = std::fs::remove_file(&x86);
-        let _ = std::fs::remove_file(&x64);
-        let _ = std::fs::remove_file(&not_pe);
+    fn current_native_process_is_not_reported_as_wow64() {
+        // SAFETY: GetCurrentProcess returns a valid pseudo-handle usable with IsWow64Process.
+        let current = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+        assert!(!process_is_wow64(current).unwrap());
     }
 
     #[test]

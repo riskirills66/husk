@@ -115,10 +115,12 @@ removed together with the other installed files.
 
 ### Launch shim selection (launcher)
 
-- Read the COFF machine field (`e_lfanew + 4`, little-endian `u16`) of the configured executable.
-  `0x14c` (i386) selects `husk_registry_x86.dll`; every other value (including `0x8664`) selects
-  `husk_registry.dll`. Unreadable/non-PE executable keeps the existing fail-closed path.
-- Target bitness for injection: i386 is 32-bit; x64 is 64-bit. Same-bitness injection keeps today's
+- After process creation, call `IsWow64Process` on the created suspended process:
+  `true` selects `husk_registry_x86.dll`, `false` selects `husk_registry.dll`. The file's COFF
+  machine is not authoritative: a .NET AnyCPU (`ILONLY`, not `32BITREQUIRED`) PE32 image carries
+  an i386 header but starts as a 64-bit process on x64 Windows. A failed `IsWow64Process` call
+  fails closed.
+- Target bitness for injection follows the same result. Same-bitness injection keeps today's
   method (remote `LoadLibraryW` address from the injector's own `kernel32.dll`). Cross-bitness
   injection (x64 launcher → x86 target) resolves `LoadLibraryW` inside the target, then calls it
   with the UTF-16 shim path.
@@ -201,7 +203,7 @@ removed together with the other installed files.
 | Where launch detection happens | `launch_isolated` in `src/launcher.rs`, unioned with profile list | persisting detected paths into `Profile.runtime_dlls` | app updates change imports; config must not mutate on launch |
 | Staged DLL resolution | append staged dir to process `PATH` | `SetDllDirectoryW` in shim init, per-file loader hooks | PATH applies before loader work, is inherited by children, and needs no extra shim hook; standard search order keeps app/system dirs first |
 | 32-bit child injection | resolve `LoadLibraryW` inside the target for cross-bitness injection | patching/hacking WOW64 state or shipping a 32-bit host binary | must work from the x64 `huskd` and from either shim bitness; no extra executable to install and update |
-| Shim architecture selection | PE machine of the executable / `IsWow64Process` of the child | try-load both shims and keep whichever succeeds | deterministic, one attempt, clear error naming the expected file |
+| Shim architecture selection | `IsWow64Process` of the created process / of the child | PE machine of the executable, or try-load both shims and keep whichever succeeds | deterministic, one attempt, clear error naming the expected file; the PE machine misreads .NET AnyCPU PE32 images as 32-bit on x64 |
 | Synthetic handles on x86 | width-derived tag/ID constants | 32-bit-only handle encoding | one code path, 64-bit values stay numerically identical |
 | Dependency closure scope | static + delay imports of install-tree images and protected files | tracing runtime loads through shim logging | static closure closes the known gap with no runtime hook; runtime tracing is a bigger feature |
 | Where detection runs in tests | predicate-injected internal helper | testing against real host system ACLs | deterministic tests on any Windows machine |

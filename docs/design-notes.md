@@ -82,8 +82,10 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   `scripts/build-installer.sh`, `scripts/dist.ts`, `scripts/check_gate.sh`). `husk_registry.dll`
   stays the x64 build;
   `husk_registry_x86.dll` is the same crate built with `--target i686-pc-windows-msvc`, embedded by
-  the installer, and covered by the gate's x86 clippy step. Launch selects the shim by the
-  executable's PE machine (`0x14c` → x86). A suspended WOW64 target has no loader module list
+  the installer, and covered by the gate's x86 clippy step. Launch selects the shim by
+  `IsWow64Process` on the created suspended process; the executable's PE machine is not
+  authoritative because a .NET AnyCPU (`ILONLY`) PE32 image has an i386 header but starts as a
+  64-bit process on x64 Windows. A suspended WOW64 target has no loader module list
   until its loader initializes, so the injector runs a one-byte `ret` thread to complete loader
   initialization without executing application code, then reads the target's PEB32 module list and
   PE export table through `ReadProcessMemory` to resolve the target's own `LoadLibraryW`, which it
@@ -93,7 +95,8 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
   not launch in an isolated profile and 64-bit apps could not start 32-bit helpers. **Trap — Do
   not add executables to the install directory for this, do not write executable shellcode into a
   target process or choose `LoadLibraryW` from the injector's address space for a cross-bitness
-  target, and do not spawn-and-inject a process from a cargo test: Windows Defender quarantines
+  target, do not choose the shim from the file's PE machine (an AnyCPU PE32 image starts as a
+  64-bit process), and do not spawn-and-inject a process from a cargo test: Windows Defender quarantines
   that pattern as process injection, so pure helpers are unit-tested and the live 32-bit launch is
   a manual hand-check. A 32-bit shim cannot create a thread in a 64-bit child; that child is
   terminated and the create fails closed. Loader initialization for a 32-bit target may run its

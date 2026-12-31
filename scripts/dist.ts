@@ -22,6 +22,14 @@ run("cargo", ["build", "--release", "--workspace"]);
 run("cargo", [
 	"build",
 	"--release",
+	"-p",
+	"husk-registry",
+	"--target",
+	"i686-pc-windows-msvc",
+]);
+run("cargo", [
+	"build",
+	"--release",
 	"--manifest-path",
 	"installer/Cargo.toml",
 	"--target-dir",

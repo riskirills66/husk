@@ -79,7 +79,8 @@ Each entry names the decision, the reason it exists, and the trap it prevents:
 
 - **Decision — A second, 32-bit compatibility shim is built, installed, and injected by
   architecture** (`crates/husk-registry/src/lib.rs`, `src/launcher.rs`, `installer/src/main.rs`,
-  `scripts/build-installer.sh`, `scripts/check_gate.sh`). `husk_registry.dll` stays the x64 build;
+  `scripts/build-installer.sh`, `scripts/dist.ts`, `scripts/check_gate.sh`). `husk_registry.dll`
+  stays the x64 build;
   `husk_registry_x86.dll` is the same crate built with `--target i686-pc-windows-msvc`, embedded by
   the installer, and covered by the gate's x86 clippy step. Launch selects the shim by the
   executable's PE machine (`0x14c` → x86). A suspended WOW64 target has no loader module list
